@@ -26,6 +26,7 @@ def refused(cmd):
 ALLOWED = [
     "codesearch search --output json onPageSaveComplete",
     "gerrit api changes/?q=bug:T1&n=5",
+    "gerrit api /r/changes/?q=bug:T1&n=5",
     "analytics pageviews Earth --project en.wikipedia.org",
     "wiki page get Earth --wiki en.wikipedia.org",
     "wiki page info Earth --wiki en.wikipedia.org",
@@ -63,6 +64,17 @@ REFUSED = [
     "phabricator task create",
     # other hosts, unbounded streams, unknown wiki doors
     "api https://example.org/x",
+    # hosts the old suffix list let through but the registry does not approve
+    "api https://commons-query.wikimedia.org/sparql",
+    "api https://someone.toolforge.org/x",
+    "api https://anything.wmcloud.org/x",
+    # gitlab: robots.txt disallows /api/v*; gerrit paths robots.txt disallows
+    "gitlab api projects",
+    "gitlab mr list",
+    "gerrit api a/changes/?q=bug:T1",
+    "gerrit api /r/a/changes/",
+    "gerrit api q/status:open",
+    "gerrit api changes/1/revisions/1/patch?zip",
     "api https://en.wikipedia.org.example.com/x",
     "events tail recentchange",
     "wiki bulk",
@@ -81,6 +93,24 @@ class TestGuard(unittest.TestCase):
         for cmd in REFUSED:
             with self.subTest(cmd=cmd):
                 self.assertTrue(refused(cmd), f"should refuse: {cmd}")
+
+
+class TestPacing(unittest.TestCase):
+    """Codesearch waits 30 s after the last Codesearch call; everything waits 1 s."""
+
+    def test_codesearch_waits_30s(self):
+        stamps = {"*": 100.0, "codesearch": 100.0}
+        self.assertAlmostEqual(mw_agent.wait_for(stamps, "codesearch", 105.0), 25.0)
+
+    def test_other_groups_wait_1s(self):
+        stamps = {"*": 100.0, "codesearch": 100.0}
+        self.assertAlmostEqual(mw_agent.wait_for(stamps, "gerrit", 100.5), 0.5)
+        self.assertEqual(mw_agent.wait_for(stamps, "gerrit", 105.0), 0.0)
+
+    def test_old_float_lock_file(self):
+        self.assertEqual(mw_agent.read_stamps(b"123.5"), {"*": 123.5})
+        self.assertEqual(mw_agent.read_stamps(b""), {})
+        self.assertEqual(mw_agent.read_stamps(b"garbage"), {})
 
 
 if __name__ == "__main__":

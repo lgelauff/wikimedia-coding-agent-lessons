@@ -27,7 +27,7 @@
   ],
 
   "version": 1,
-  "updated": "2026-10-17",
+  "updated": "2026-11-24",
   "scope": "Data connectors + Wikimedia data/compute APIs + docs/tool hosts. Citation-only conference sites are deliberately excluded.",
   "enforced_by": "agent-tooling/policies/webfetch_mandated.py",
   "derived_from": {
@@ -698,6 +698,39 @@
       ],
       "access_policy_ref": "Docs only, no data collection. robots.txt Allow / (2026-11-17). Wikimedia Robot policy pacing: 1 at a time, >=1 s apart, descriptive UA. Only this host, not .toolforge.org (Lodewijk, 2026-11-17: permitted road)",
       "verified": "2026-11"
+    },
+    {
+      "id": "wikimedia-gerrit",
+      "service": "Wikimedia Gerrit, anonymous REST reads only (GET under /r/, not the authenticated /r/a/), via the mw wrapper",
+      "kind": "wikimedia-api",
+      "hosts": ["gerrit.wikimedia.org"],
+      "host_suffixes": [],
+      "protocol": "Gerrit REST (JSON, `)]}'` prefix)",
+      "sources": [
+        "agent-tooling/skills/wikimedia-dev-cli/SKILL.md"
+      ],
+      "access_policy_ref": "Wikimedia Robot policy, rules for other resources (Gerrit named): 1 at a time, >=1 s apart, 15 min pause on 5xx; the policy says to honour every robots.txt directive, so robots-disallowed paths are denied (robots.txt read 2026-11-24: Crawl-delay 1). Read-only; never act on anyone's behalf",
+      "verified": "2026-11",
+      "paths": {
+        "allow": ["/r/*", "/robots.txt"],
+        "deny": ["/r/a/*", "/r/q/*", "/r/login/*", "/r/plugins/gitiles*", "/r/changes/*/revisions/*/patch?*", "/r/changes/*/revisions/*/archive?*"]
+      }
+    },
+    {
+      "id": "wikimedia-codesearch",
+      "service": "MediaWiki Codesearch (Cloud VPS), search API only, <=1 request per 30 s, via the mw wrapper",
+      "kind": "wikimedia-api",
+      "hosts": ["codesearch.wmcloud.org"],
+      "host_suffixes": [],
+      "protocol": "Hound search API (`/<backend>/api/v1/search?q=`)",
+      "sources": [
+        "agent-tooling/skills/wikimedia-dev-cli/SKILL.md"
+      ],
+      "access_policy_ref": "robots.txt (read 2026-11-24): User-agent * Crawl-delay 30, disallows /*/?q= and /*/?action= (the search pages); the API path is not disallowed (our reading). Wikimedia Robot policy says to honour every robots.txt directive, so 30 s between calls, 1 at a time",
+      "verified": "2026-11",
+      "paths": {
+        "allow": ["/*/api/v1/search?*", "/robots.txt"]
+      }
     },
     {
       "id": "github",

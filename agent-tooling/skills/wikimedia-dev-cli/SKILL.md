@@ -7,8 +7,9 @@ description: >-
   be used for something (including a Wiki Replicas tunnel). Read it before any `mw`
   call. Runs `mw` ("a Wikimedia CLI", a-wikimedia-cli.toolforge.org) read-only and
   paced per the Wikimedia Robot policy: Codesearch across core/extensions/puppet/config,
-  Gerrit, GitLab, Phabricator, single reads of any wiki (page source, info, history,
-  Action API, REST), the REST/AQS APIs and the EventStreams catalogue. Near misses:
+  Gerrit, Phabricator, single reads of any wiki (page source, info, history,
+  Action API, REST), the REST/AQS APIs and the EventStreams catalogue (not GitLab:
+  its robots.txt disallows the API). Near misses:
   collecting many pages, revisions or tasks is mediawiki-action-api,
   wikimedia-analytics-api or phabricator-conduit; Enterprise is wikimedia-enterprise.
 ---
@@ -52,8 +53,8 @@ updating the binary is Lodewijk's decision (`mw update` is refused).
 | Tier | Commands | Identity | Rule |
 |---|---|---|---|
 | **A. anonymous reads** (run 2026-11-17/19) | `codesearch search …` ✔; `gerrit api '<GET path>'` ✔ (Gerrit's anonymous `/r/` REST); `analytics pageviews\|top-pages\|edits\|editors\|devices\|…` ✔; `wiki page get\|info\|history\|categories\|diff\|list` ✔; `wiki api <module> -f …` (GET) ✔; `wiki rest get <path>` ✔; `api <rest_v1 path or Wikimedia URL>` (GET) ✔; `events list\|info` ✔; `tools toolviews` (not run) | none (`--anon` forced for `wiki`) | Allowed for single or few reads. Pace per §2. Many pages or a time series over many articles is bulk: use the data-collection skills. |
-| **B. reads that need his login** | `gerrit changes list/comments/messages …` (✘ 401: these always use the authenticated `/r/a/` path); every `gitlab …` command (✘ 404 / "unauthenticated" even on the public `repos/releng/cli`); `phabricator read/view/task list/task read/comments/project/board` (Conduit is token-gated even for reads) | Lodewijk's saved profile | Only after **he** ran `mw <service> auth login` himself. Until then use the tier A route: `gerrit api` for any Gerrit read. See §3. |
-| **C. never** | anything that writes: `create`, `edit`, `assign`, `mv`, `setprio`, `setstatus`, `rmtag`, `paste` create/edit, Gerrit abandon/rebase/submit/edit/wip/topic/reviewers/hashtags, any `gitlab` create/update/delete; `wiki page put/delete/move`, `wiki bulk`, `wiki file`, `wiki ext`, `wiki api` with `--method POST`/`--token`, `wiki rest` other than `get`; `mw api` with a body (`-f` without `-X GET`, `--input`) or a header (`-H`), or to a non-Wikimedia host; `events tail` (unbounded stream); `enterprise *` (needs his account: see wikimedia-enterprise); every `auth login/remove`, `--profile/--username`, `config secrets *`; `mw toolforge shell/cp/job/build/envvar/kubernetes`; `mw cloudvps *`; `mw toolforge replicas tunnel/proxy`, `toolsdb` (see §4); `mw phabricator shell/browse` (interactive) | n/a | Not run by an agent; the wrapper refuses them (tests: `scripts/tests/test_mw_agent.py`). Writes act on someone's behalf in public, and the Toolforge/Cloud VPS commands open SSH as Lodewijk, which agents never do. |
+| **B. reads that need his login** | `gerrit changes list/comments/messages …` (✘ 401: these always use the authenticated `/r/a/` path); `phabricator read/view/task list/task read/comments/project/board` (Conduit is token-gated even for reads) | Lodewijk's saved profile | Only after **he** ran `mw <service> auth login` himself. Until then use the tier A route: `gerrit api` for any Gerrit read. See §3. |
+| **C. never** | anything that writes: `create`, `edit`, `assign`, `mv`, `setprio`, `setstatus`, `rmtag`, `paste` create/edit, Gerrit abandon/rebase/submit/edit/wip/topic/reviewers/hashtags, every `gitlab …` command (gitlab.wikimedia.org's robots.txt disallows `/api/v*` for every agent, and each one failed without a login even on the public `repos/releng/cli`); `wiki page put/delete/move`, `wiki bulk`, `wiki file`, `wiki ext`, `wiki api` with `--method POST`/`--token`, `wiki rest` other than `get`; `mw api` with a body (`-f` without `-X GET`, `--input`) or a header (`-H`), or to a URL the Mandated Services Registry does not approve (host and path); `gerrit api` on a path Gerrit's robots.txt disallows (`a/`, `q/`, patch and archive downloads); `events tail` (unbounded stream); `enterprise *` (needs his account: see wikimedia-enterprise); every `auth login/remove`, `--profile/--username`, `config secrets *`; `mw toolforge shell/cp/job/build/envvar/kubernetes`; `mw cloudvps *`; `mw toolforge replicas tunnel/proxy`, `toolsdb` (see §4); `mw phabricator shell/browse` (interactive) | n/a | Not run by an agent; the wrapper refuses them (tests: `scripts/tests/test_mw_agent.py`). Writes act on someone's behalf in public, and the Toolforge/Cloud VPS commands open SSH as Lodewijk, which agents never do. |
 
 Always pass `--no-interaction` and a machine format (`--output json` where the
 command has it). Never pass `--password`, `--auth-password` or a token on the
@@ -69,16 +70,25 @@ services**:
 - **pause at least 15 min on any 5xx**; honour `429` + `Retry-After`;
 - a descriptive User-Agent per the WMF User-Agent policy.
 
-Codesearch (`codesearch.wmcloud.org`) is a Cloud VPS project; treat it the
-same way. So: run `mw` calls **sequentially, never in parallel or in
+The same policy says to honour every robots.txt directive. Codesearch
+(`codesearch.wmcloud.org`, a Cloud VPS project) has `Crawl-delay: 30`, so
+**Codesearch calls are at least 30 s apart**; the wrapper enforces both
+spacings across processes. Gerrit's robots.txt (`Crawl-delay: 1`) disallows
+`/r/a/`, `/r/q/` and patch/archive downloads; the wrapper refuses those
+`gerrit api` paths. Registry entries: `wikimedia-gerrit`, `wikimedia-codesearch`
+(robots files read 2026-11-24). So: run `mw` calls **sequentially, never in parallel or in
 background fan-out**, with `sleep 1` between calls in any loop, and stop the
 loop on the first 5xx. A loop of more than ~50 calls is bulk collection:
 use phabricator-conduit / the Gerrit REST API via a script with its own pacing
 and caching, or a dump, instead.
 
-User-Agent: **unverified** what `mw` sends; `-vv` logs the URL but not the
-headers (checked 2026-11-17). If it turns out to carry no contact address,
-that is a question for Lodewijk, not something to patch around.
+User-Agent: `mw` v0.36.0 sends `a-wikimedia-cli/0.36.0
+(https://a-wikimedia-cli.toolforge.org/)` (captured 2026-11-24 against a local
+listener, no network). That is the policy's `<client>/<version> (<contact>)`
+form with the tool's website as contact; it names the tool, not our project,
+and has no "bot". Fine for the few interactive reads this skill allows; for
+anything repeated, use the data-collection skills with our own User-Agent.
+The wrapper refuses `-H`, so do not try to override it.
 
 ## 3. Phabricator: whose token
 

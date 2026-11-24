@@ -8,7 +8,12 @@
 - --no-interaction is always added: no telemetry consent or login prompt is
   ever answered by an agent.
 - Calls are spaced >= 1 s apart across processes (Wikimedia Robot policy,
-  "Rules for other resources": concurrency 1, >= 1 s between requests).
+  "Rules for other resources": concurrency 1, >= 1 s between requests), and
+  Codesearch calls >= 30 s apart (its robots.txt `Crawl-delay: 30`; the Robot
+  policy says to honour every robots.txt directive).
+- Absolute URLs given to `mw api` must pass the Mandated Services Registry
+  (policies/webfetch_mandated.decide), hosts and paths, so this wrapper never
+  reaches further than the registry does.
 - Command groups and verbs that write, authenticate, or open SSH are refused
   (see the wikimedia-dev-cli skill, tier C). Exit 2 with the reason.
 
@@ -17,6 +22,7 @@ mwcli-home in the agent hub). The agent hub is AGENT_HUB, else the folder
 `agent` in the home directory.
 """
 import fcntl
+import json
 import os
 import sys
 import time
@@ -25,8 +31,12 @@ AGENT = os.environ.get("AGENT_HUB") or os.path.join(os.path.expanduser("~"), "ag
 MW_BIN = os.environ.get("MW_BIN", os.path.join(AGENT, "bin", "mw"))
 MW_HOME = os.environ.get("MW_AGENT_HOME", os.path.join(AGENT, "mwcli-home"))
 SPACING_S = 1.0
+# Per-group minimum spacing on top of SPACING_S (codesearch.wmcloud.org robots.txt).
+GROUP_SPACING_S = {"codesearch": 30.0}
 
-ALLOWED_GROUPS = {"codesearch", "gerrit", "gitlab", "phabricator", "tools",
+# `gitlab` is not here: gitlab.wikimedia.org's robots.txt disallows /api/v* for every
+# agent, and every `mw gitlab` command needed a login anyway (skill, tier B).
+ALLOWED_GROUPS = {"codesearch", "gerrit", "phabricator", "tools",
                   "analytics", "version", "help", "wiki", "api", "events"}
 # `mw wiki`: only these second words; always anonymous (--anon is added).
 WIKI_ALLOWED = {"page", "api", "rest"}
@@ -54,11 +64,26 @@ DENY_FLAGS = {"--password", "--auth-password", "--auth-user", "--password-stdin"
 # `mw wiki …` and `mw api …`: no request bodies, custom headers, tokens or saved logins.
 WIKI_API_DENY_FLAGS = {"--input", "-H", "--header", "--token", "--profile",
                        "--username", "--password-file", "--realm"}
-# Absolute URLs passed to `mw api` must be on one of these (or a subdomain).
-API_HOSTS = {"wikimedia.org", "wikipedia.org", "wikidata.org", "wiktionary.org",
-             "wikibooks.org", "wikinews.org", "wikiquote.org", "wikisource.org",
-             "wikiversity.org", "wikivoyage.org", "mediawiki.org", "wikifunctions.org",
-             "toolforge.org", "wmcloud.org"}
+# `mw gerrit api` paths that gerrit.wikimedia.org's robots.txt disallows (/r/a/ is the
+# authenticated API, /r/q/ the query UI, patch and archive downloads).
+GERRIT_API_DENY_PREFIXES = ("a/", "q/", "login/", "plugins/gitiles")
+GERRIT_API_DENY_PARTS = ("/patch?", "/archive?")
+
+POLICIES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "policies")
+
+
+def registry_block(url):
+    """Block reason from the Mandated Services Registry for an absolute URL, or None."""
+    sys.path.insert(0, POLICIES)
+    try:
+        import webfetch_mandated
+    finally:
+        sys.path.pop(0)
+    registry = webfetch_mandated.load_registry()
+    if registry is None:
+        return "the Mandated Services Registry is unreadable"
+    return webfetch_mandated.decide(url, registry)
 
 
 def refuse(reason):
@@ -106,9 +131,15 @@ def check(args):
             refuse("mw api: fields select POST unless -X GET is given")
         target = words[1] if len(words) > 1 else ""
         if "://" in target:
-            host = target.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0].lower()
-            if not any(host == s or host.endswith("." + s) for s in API_HOSTS):
-                refuse(f"mw api: host {host!r} is not a Wikimedia API host")
+            reason = registry_block(target)
+            if reason:
+                refuse(f"mw api: {target!r} is not an approved route: {reason}")
+    if words[0] == "gerrit" and len(words) > 2 and words[1] == "api":
+        gpath = words[2].lstrip("/")
+        if gpath.startswith("r/"):
+            gpath = gpath[2:]
+        if gpath.startswith(GERRIT_API_DENY_PREFIXES) or any(p in gpath for p in GERRIT_API_DENY_PARTS):
+            refuse(f"mw gerrit api: {words[2]!r} is a path gerrit's robots.txt disallows")
     if words[0] == "events" and len(words) > 1 and words[1] not in ("list", "info"):
         refuse("mw events: only list/info (tail is an unbounded stream)")
     # `mw gerrit api` / `mw gitlab api` / `mw api` / `mw wiki api`: GET only
@@ -120,19 +151,35 @@ def check(args):
                 refuse("api calls are GET only")
 
 
-def pace():
+def read_stamps(raw):
+    """Last-call times from the lock file: {"*": t, "<group>": t}. Old files hold a float."""
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        return {}
+    if isinstance(data, (int, float)):
+        return {"*": float(data)}
+    return {k: float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def wait_for(stamps, group, now):
+    """Seconds to wait before a call in `group`, given the last-call stamps. Pure."""
+    wait = stamps.get("*", 0.0) + SPACING_S - now
+    if group in GROUP_SPACING_S:
+        wait = max(wait, stamps.get(group, 0.0) + GROUP_SPACING_S[group] - now)
+    return max(wait, 0.0)
+
+
+def pace(group):
     os.makedirs(MW_HOME, exist_ok=True)
     lock_path = os.path.join(MW_HOME, ".mw_agent.lock")
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)  # one mw call at a time across processes
-    try:
-        last = float(os.read(fd, 64) or b"0")
-    except ValueError:
-        last = 0.0
-    wait = last + SPACING_S - time.time()
+    stamps = read_stamps(os.read(fd, 4096))
+    wait = wait_for(stamps, group, time.time())
     if wait > 0:
         time.sleep(wait)
-    return fd
+    return fd, stamps
 
 
 def main():
@@ -140,7 +187,8 @@ def main():
     check(args)
     if not os.access(MW_BIN, os.X_OK):
         refuse(f"{MW_BIN} not installed")
-    fd = pace()
+    group = next((a for a in args if not a.startswith("-")), "")
+    fd, stamps = pace(group)
     env = dict(os.environ, HOME=MW_HOME)
     pid = os.fork()
     if pid == 0:
@@ -150,7 +198,11 @@ def main():
     _, status = os.waitpid(pid, 0)
     os.lseek(fd, 0, 0)
     os.ftruncate(fd, 0)
-    os.write(fd, str(time.time()).encode())
+    now = time.time()
+    stamps["*"] = now
+    if group in GROUP_SPACING_S:
+        stamps[group] = now
+    os.write(fd, json.dumps(stamps).encode())
     os.close(fd)  # releases the lock
     sys.exit(os.waitstatus_to_exitcode(status))
 
