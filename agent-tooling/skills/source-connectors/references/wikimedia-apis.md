@@ -21,6 +21,11 @@ All Wikimedia APIs fall under Wikimedia policy (Lodewijk, 2026-10-20), in this o
    limit, not from the Robot policy.
 3. **robots.txt** governs crawling of pages. It disallows `/w/` and `/api/` for `*`, but the
    Robot policy documents and limits API use, so documented API calls follow (1) and (2).
+   The same holds for Gerrit, GitLab and Phabricator, whose robots.txt files disallow their
+   API paths (`/r/a/`, `/api/v*`, `/api` and `/conduit`): the Robot policy names them under its
+   rules for automated access, so their read APIs are permitted; robots.txt still governs
+   their HTML pages (Lodewijk, 2026-11-24). Hosts the policy does not name keep their
+   robots.txt directives in full: Codesearch's `Crawl-delay: 30` applies.
 
 Our User-Agent comes from `agent-tooling/settings/outbound-identity.json` (project UA, no e-mail
 unless Lodewijk approves).
@@ -57,7 +62,10 @@ live after Lodewijk's yes and a push; **no** = not registered, with the reason.
 | Media files | `upload.wikimedia.org` | original files and thumbnails | none | Robot policy media row: at most 2 concurrent, 25 Mbps; no gzip needed | added 10-20 |
 | Dumps | `dumps.wikimedia.org` | full XML/SQL/JSON dumps | none | dumps' own limits (connector row "Wikimedia public data & archives") | yes |
 | Wikimedia Enterprise | `api.enterprise.wikimedia.com` (+ auth, site) | structured content, snapshots | account + token (skill `wikimedia-enterprise`) | per Enterprise plan | yes |
-| Phabricator (Conduit) | `phabricator.wikimedia.org/api/` | tasks, comments | none for reads | Robot policy "other resources" row | yes, read-only |
+| Phabricator (Conduit) | `phabricator.wikimedia.org/api/` | tasks, comments | token (Conduit), none for task pages | Robot policy "other resources" row | yes, read-only; paths: API, task pages, `/transactions/raw/` |
+| Gerrit REST | `gerrit.wikimedia.org/r/…` (anonymous), `/r/a/…` (authenticated) | changes, reviews, projects | none for `/r/`; `/r/a/` needs Lodewijk's login | "other resources" row | yes since 11-24 (`wikimedia-gerrit`), read-only, via the `mw` wrapper |
+| GitLab REST v4 | `gitlab.wikimedia.org/api/v4/…` | repositories, merge requests | login (no anonymous route found 2026-11-19) | "other resources" row | yes since 11-24 (`wikimedia-gitlab`), read-only |
+| Codesearch | `codesearch.wmcloud.org/<backend>/api/v1/search` | code search across Gerrit repos | none | not named by the policy: robots.txt `Crawl-delay: 30`, so 1 request per 30 s | yes since 11-24 (`wikimedia-codesearch`) |
 | Attribution API (beta) | per the API portal | data for crediting content | unread | unread | no: beta, docs unread |
 | API Sandbox | per wiki `Special:RestSandbox` | human tool for trying requests | n/a | n/a | n/a (for people) |
 

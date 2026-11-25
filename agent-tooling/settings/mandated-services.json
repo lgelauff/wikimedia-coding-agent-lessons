@@ -517,8 +517,11 @@
         "agent-tooling/skills/source-connectors/references/library.md",
         "cowork-skills/wikimedia-data-collection/skills/phabricator-conduit/SKILL.md"
       ],
-      "access_policy_ref": "source-connectors §4 · Wikimedia community infrastructure (read-only, never act on anyone's behalf)",
-      "verified": "2026-09"
+      "access_policy_ref": "source-connectors §4 · Wikimedia community infrastructure (read-only, never act on anyone's behalf). Robot policy, other resources: 1 at a time, >=1 s apart, 15 min pause on 5xx. robots.txt (read 2026-11-24) disallows /api and /conduit and many UI paths; Ruling (Lodewijk, 2026-11-24): the Robot policy names Gerrit, GitLab and Phabricator under its rules for automated access, so their documented read APIs are permitted although robots.txt disallows them, as with the Action API under /w/; robots.txt still governs their HTML pages. Pages: task pages and raw comment text only",
+      "verified": "2026-11",
+      "paths": {
+        "allow": ["/T*", "/transactions/raw/*", "/api/*", "/robots.txt"]
+      }
     },
     {
       "id": "bls-api-v1",
@@ -709,11 +712,27 @@
       "sources": [
         "agent-tooling/skills/wikimedia-dev-cli/SKILL.md"
       ],
-      "access_policy_ref": "Wikimedia Robot policy, rules for other resources (Gerrit named): 1 at a time, >=1 s apart, 15 min pause on 5xx; the policy says to honour every robots.txt directive, so robots-disallowed paths are denied (robots.txt read 2026-11-24: Crawl-delay 1). Read-only; never act on anyone's behalf",
+      "access_policy_ref": "Wikimedia Robot policy, rules for other resources (Gerrit named): 1 at a time, >=1 s apart, 15 min pause on 5xx. robots.txt (read 2026-11-24, Crawl-delay 1) disallows /r/a/, /r/q/ and more; Ruling (Lodewijk, 2026-11-24): the Robot policy names Gerrit, GitLab and Phabricator under its rules for automated access, so their documented read APIs are permitted although robots.txt disallows them, as with the Action API under /w/; robots.txt still governs their HTML pages. The authenticated /r/a/ API needs Lodewijk's own login (wikimedia-dev-cli tier B). Denied: query and login pages, gitiles, patch/archive downloads. Read-only; never act on anyone's behalf",
       "verified": "2026-11",
       "paths": {
         "allow": ["/r/*", "/robots.txt"],
-        "deny": ["/r/a/*", "/r/q/*", "/r/login/*", "/r/plugins/gitiles*", "/r/changes/*/revisions/*/patch?*", "/r/changes/*/revisions/*/archive?*"]
+        "deny": ["/r/q/*", "/r/login/*", "/r/plugins/gitiles*", "/r/changes/*/revisions/*/patch?*", "/r/changes/*/revisions/*/archive?*"]
+      }
+    },
+    {
+      "id": "wikimedia-gitlab",
+      "service": "Wikimedia GitLab, REST API v4 reads only, via the mw wrapper (needs Lodewijk's own login: no anonymous route found)",
+      "kind": "wikimedia-api",
+      "hosts": ["gitlab.wikimedia.org"],
+      "host_suffixes": [],
+      "protocol": "GitLab REST API v4 (JSON)",
+      "sources": [
+        "agent-tooling/skills/wikimedia-dev-cli/SKILL.md"
+      ],
+      "access_policy_ref": "Wikimedia Robot policy, rules for other resources (GitLab named): 1 at a time, >=1 s apart, 15 min pause on 5xx. robots.txt (read 2026-11-24) disallows /api/v* for every agent; Ruling (Lodewijk, 2026-11-24): the Robot policy names Gerrit, GitLab and Phabricator under its rules for automated access, so their documented read APIs are permitted although robots.txt disallows them, as with the Action API under /w/; robots.txt still governs their HTML pages. Read-only; never act on anyone's behalf",
+      "verified": "2026-11",
+      "paths": {
+        "allow": ["/api/v4/*", "/robots.txt"]
       }
     },
     {

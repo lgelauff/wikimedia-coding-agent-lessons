@@ -7,9 +7,8 @@ description: >-
   be used for something (including a Wiki Replicas tunnel). Read it before any `mw`
   call. Runs `mw` ("a Wikimedia CLI", a-wikimedia-cli.toolforge.org) read-only and
   paced per the Wikimedia Robot policy: Codesearch across core/extensions/puppet/config,
-  Gerrit, Phabricator, single reads of any wiki (page source, info, history,
-  Action API, REST), the REST/AQS APIs and the EventStreams catalogue (not GitLab:
-  its robots.txt disallows the API). Near misses:
+  Gerrit, GitLab, Phabricator, single reads of any wiki (page source, info, history,
+  Action API, REST), the REST/AQS APIs and the EventStreams catalogue. Near misses:
   collecting many pages, revisions or tasks is mediawiki-action-api,
   wikimedia-analytics-api or phabricator-conduit; Enterprise is wikimedia-enterprise.
 ---
@@ -53,8 +52,8 @@ updating the binary is Lodewijk's decision (`mw update` is refused).
 | Tier | Commands | Identity | Rule |
 |---|---|---|---|
 | **A. anonymous reads** (run 2026-11-17/19) | `codesearch search …` ✔; `gerrit api '<GET path>'` ✔ (Gerrit's anonymous `/r/` REST); `analytics pageviews\|top-pages\|edits\|editors\|devices\|…` ✔; `wiki page get\|info\|history\|categories\|diff\|list` ✔; `wiki api <module> -f …` (GET) ✔; `wiki rest get <path>` ✔; `api <rest_v1 path or Wikimedia URL>` (GET) ✔; `events list\|info` ✔; `tools toolviews` (not run) | none (`--anon` forced for `wiki`) | Allowed for single or few reads. Pace per §2. Many pages or a time series over many articles is bulk: use the data-collection skills. |
-| **B. reads that need his login** | `gerrit changes list/comments/messages …` (✘ 401: these always use the authenticated `/r/a/` path); `phabricator read/view/task list/task read/comments/project/board` (Conduit is token-gated even for reads) | Lodewijk's saved profile | Only after **he** ran `mw <service> auth login` himself. Until then use the tier A route: `gerrit api` for any Gerrit read. See §3. |
-| **C. never** | anything that writes: `create`, `edit`, `assign`, `mv`, `setprio`, `setstatus`, `rmtag`, `paste` create/edit, Gerrit abandon/rebase/submit/edit/wip/topic/reviewers/hashtags, every `gitlab …` command (gitlab.wikimedia.org's robots.txt disallows `/api/v*` for every agent, and each one failed without a login even on the public `repos/releng/cli`); `wiki page put/delete/move`, `wiki bulk`, `wiki file`, `wiki ext`, `wiki api` with `--method POST`/`--token`, `wiki rest` other than `get`; `mw api` with a body (`-f` without `-X GET`, `--input`) or a header (`-H`), or to a URL the Mandated Services Registry does not approve (host and path); `gerrit api` on a path Gerrit's robots.txt disallows (`a/`, `q/`, patch and archive downloads); `events tail` (unbounded stream); `enterprise *` (needs his account: see wikimedia-enterprise); every `auth login/remove`, `--profile/--username`, `config secrets *`; `mw toolforge shell/cp/job/build/envvar/kubernetes`; `mw cloudvps *`; `mw toolforge replicas tunnel/proxy`, `toolsdb` (see §4); `mw phabricator shell/browse` (interactive) | n/a | Not run by an agent; the wrapper refuses them (tests: `scripts/tests/test_mw_agent.py`). Writes act on someone's behalf in public, and the Toolforge/Cloud VPS commands open SSH as Lodewijk, which agents never do. |
+| **B. reads that need his login** | `gerrit changes list/comments/messages …` (✘ 401: these always use the authenticated `/r/a/` path); every `gitlab …` read (✘ 404 / "unauthenticated" even on the public `repos/releng/cli`); `phabricator read/view/task list/task read/comments/project/board` (Conduit is token-gated even for reads) | Lodewijk's saved profile | Only after **he** ran `mw <service> auth login` himself. Until then use the tier A route: `gerrit api` for any Gerrit read. See §3. |
+| **C. never** | anything that writes: `create`, `edit`, `assign`, `mv`, `setprio`, `setstatus`, `rmtag`, `paste` create/edit, Gerrit abandon/rebase/submit/edit/wip/topic/reviewers/hashtags, any `gitlab` create/update/delete/merge; `wiki page put/delete/move`, `wiki bulk`, `wiki file`, `wiki ext`, `wiki api` with `--method POST`/`--token`, `wiki rest` other than `get`; `mw api` with a body (`-f` without `-X GET`, `--input`) or a header (`-H`), or to a URL the Mandated Services Registry does not approve (host and path); `gerrit api` on a Gerrit page or download rather than a read API path (`q/`, `login/`, gitiles, patch and archive downloads); `events tail` (unbounded stream); `enterprise *` (needs his account: see wikimedia-enterprise); every `auth login/remove`, `--profile/--username`, `config secrets *`; `mw toolforge shell/cp/job/build/envvar/kubernetes`; `mw cloudvps *`; `mw toolforge replicas tunnel/proxy`, `toolsdb` (see §4); `mw phabricator shell/browse` (interactive) | n/a | Not run by an agent; the wrapper refuses them (tests: `scripts/tests/test_mw_agent.py`). Writes act on someone's behalf in public, and the Toolforge/Cloud VPS commands open SSH as Lodewijk, which agents never do. |
 
 Always pass `--no-interaction` and a machine format (`--output json` where the
 command has it). Never pass `--password`, `--auth-password` or a token on the
@@ -75,7 +74,12 @@ The same policy says to honour every robots.txt directive. Codesearch
 **Codesearch calls are at least 30 s apart**; the wrapper enforces both
 spacings across processes. Gerrit's robots.txt (`Crawl-delay: 1`) disallows
 `/r/a/`, `/r/q/` and patch/archive downloads; the wrapper refuses those
-`gerrit api` paths. Registry entries: `wikimedia-gerrit`, `wikimedia-codesearch`
+`gerrit api` page and download paths. The robots.txt files of Gerrit, GitLab and
+Phabricator also disallow their API paths (`/r/a/`, `/api/v*`, `/api`, `/conduit`);
+because the Robot policy names those three under its automated-access rules,
+their read APIs are permitted, as the Action API is under `/w/` (Lodewijk,
+2026-11-24). robots.txt still governs their HTML pages. Registry entries:
+`wikimedia-gerrit`, `wikimedia-gitlab`, `phabricator`, `wikimedia-codesearch`
 (robots files read 2026-11-24). So: run `mw` calls **sequentially, never in parallel or in
 background fan-out**, with `sleep 1` between calls in any loop, and stop the
 loop on the first 5xx. A loop of more than ~50 calls is bulk collection:

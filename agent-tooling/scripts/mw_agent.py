@@ -34,9 +34,10 @@ SPACING_S = 1.0
 # Per-group minimum spacing on top of SPACING_S (codesearch.wmcloud.org robots.txt).
 GROUP_SPACING_S = {"codesearch": 30.0}
 
-# `gitlab` is not here: gitlab.wikimedia.org's robots.txt disallows /api/v* for every
-# agent, and every `mw gitlab` command needed a login anyway (skill, tier B).
-ALLOWED_GROUPS = {"codesearch", "gerrit", "phabricator", "tools",
+# gerrit, gitlab, phabricator: their robots.txt files disallow the API paths, but the
+# Robot policy names these services under its automated-access rules, so read APIs are
+# permitted (Lodewijk, 2026-11-24); robots.txt still governs their HTML pages.
+ALLOWED_GROUPS = {"codesearch", "gerrit", "gitlab", "phabricator", "tools",
                   "analytics", "version", "help", "wiki", "api", "events"}
 # `mw wiki`: only these second words; always anonymous (--anon is added).
 WIKI_ALLOWED = {"page", "api", "rest"}
@@ -64,9 +65,9 @@ DENY_FLAGS = {"--password", "--auth-password", "--auth-user", "--password-stdin"
 # `mw wiki …` and `mw api …`: no request bodies, custom headers, tokens or saved logins.
 WIKI_API_DENY_FLAGS = {"--input", "-H", "--header", "--token", "--profile",
                        "--username", "--password-file", "--realm"}
-# `mw gerrit api` paths that gerrit.wikimedia.org's robots.txt disallows (/r/a/ is the
-# authenticated API, /r/q/ the query UI, patch and archive downloads).
-GERRIT_API_DENY_PREFIXES = ("a/", "q/", "login/", "plugins/gitiles")
+# `mw gerrit api` paths that are pages, not API (robots.txt governs them): the query UI,
+# login, gitiles, and patch and archive downloads.
+GERRIT_API_DENY_PREFIXES = ("q/", "login/", "plugins/gitiles")
 GERRIT_API_DENY_PARTS = ("/patch?", "/archive?")
 
 POLICIES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -139,7 +140,7 @@ def check(args):
         if gpath.startswith("r/"):
             gpath = gpath[2:]
         if gpath.startswith(GERRIT_API_DENY_PREFIXES) or any(p in gpath for p in GERRIT_API_DENY_PARTS):
-            refuse(f"mw gerrit api: {words[2]!r} is a path gerrit's robots.txt disallows")
+            refuse(f"mw gerrit api: {words[2]!r} is a Gerrit page or download, not a read API path")
     if words[0] == "events" and len(words) > 1 and words[1] not in ("list", "info"):
         refuse("mw events: only list/info (tail is an unbounded stream)")
     # `mw gerrit api` / `mw gitlab api` / `mw api` / `mw wiki api`: GET only

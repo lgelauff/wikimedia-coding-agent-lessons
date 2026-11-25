@@ -27,6 +27,9 @@ ALLOWED = [
     "codesearch search --output json onPageSaveComplete",
     "gerrit api changes/?q=bug:T1&n=5",
     "gerrit api /r/changes/?q=bug:T1&n=5",
+    "gerrit api a/changes/?q=bug:T1",           # authenticated read API: permitted (tier B)
+    "gitlab api projects",                      # read API permitted by the Robot policy
+    "gitlab mr list",
     "analytics pageviews Earth --project en.wikipedia.org",
     "wiki page get Earth --wiki en.wikipedia.org",
     "wiki page info Earth --wiki en.wikipedia.org",
@@ -68,12 +71,11 @@ REFUSED = [
     "api https://commons-query.wikimedia.org/sparql",
     "api https://someone.toolforge.org/x",
     "api https://anything.wmcloud.org/x",
-    # gitlab: robots.txt disallows /api/v*; gerrit paths robots.txt disallows
-    "gitlab api projects",
-    "gitlab mr list",
-    "gerrit api a/changes/?q=bug:T1",
-    "gerrit api /r/a/changes/",
+    # gerrit pages and downloads; gitlab writes
     "gerrit api q/status:open",
+    "gerrit api /r/login/",
+    "gitlab mr merge 1",
+    "gitlab api projects -X POST",
     "gerrit api changes/1/revisions/1/patch?zip",
     "api https://en.wikipedia.org.example.com/x",
     "events tail recentchange",
