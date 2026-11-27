@@ -155,6 +155,31 @@
       "id": "route-near-miss-fetch",
       "query": "pull the OpenAlex record and open-access PDF link for doi 10.1145/3313831.3376323",
       "expect_skill": "source-connectors"
+    },
+    {
+      "id": "session-login-repro",
+      "query": "I need you to reproduce the room assignment bug on test2 logged in as the agent superadmin, but the password must not end up in your history",
+      "expect_skill": "session-login"
+    },
+    {
+      "id": "session-login-setup",
+      "query": "set up a login profile so agents can sign in to our staging admin panel on their own without me pasting the password each time",
+      "expect_skill": "session-login"
+    },
+    {
+      "id": "session-login-failed",
+      "query": "the agent login to test2 printed fail: login refused (invalid_credentials), what now?",
+      "expect_skill": "session-login"
+    },
+    {
+      "id": "session-login-nearmiss-enterprise",
+      "query": "get me an access token for the Wikimedia Enterprise API so I can pull the on-demand article JSON",
+      "expect_skill": "wikimedia-enterprise"
+    },
+    {
+      "id": "session-login-nearmiss-browser",
+      "query": "I'm already signed in on staging, just check whether the arguments tab renders blank after the last deploy",
+      "expect_skill": "browser-verify"
     }
   ]
 }

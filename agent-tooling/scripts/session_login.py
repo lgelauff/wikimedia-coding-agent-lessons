@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""session_login.py — sign an agent in to a test environment without the password
+ever reaching the agent.
+
+The password lives in the macOS Keychain. This script reads it, posts the login,
+checks that the session works, and saves the session cookie as a Playwright
+`storage_state` file. It prints only ok / fail lines: never the password, and
+never the cookie value. Agents then open browsers with that file
+(`browser.new_context(storage_state=path)`), so they act signed in without
+having seen any credential.
+
+What this does and does not protect (be honest with the user about it):
+  - It keeps the password out of transcripts BY CONVENTION. Any agent running as
+    the same user could still run `security find-generic-password -w` itself.
+    This is not containment.
+  - The saved session file is itself a credential (a session token). Mode 600,
+    outside every repo. Whether it can be revoked depends on the app: a plain
+    signed cookie with no server-side session stays valid until the account is
+    removed or demoted, or the app's signing key changes.
+
+Profiles live OUTSIDE the repo (this repo is public: no hostnames or account
+names in it): `$AGENT_SESSIONS_DIR/profiles.json`, default
+`~/.config/agent-sessions/profiles.json`:
+
+    {
+      "<profile>": {
+        "base_url": "https://staging.example.org",
+        "login_path": "/admin/login",
+        "account": "agent-test@example.org",
+        "keychain_service": "agent-<profile>",
+        "check_path": "/api/some-endpoint-that-needs-login"
+      }
+    }
+
+Optional per profile: "user_field" (default "username"), "password_field"
+(default "password"), "success_field"/"success_value" (default "status"/"ok":
+the login answers JSON and this field must have this value).
+
+The user stores the password once, in their own terminal (prompts, no echo):
+
+    security add-generic-password -s agent-<profile> -a <account> -w
+
+Usage:
+    session_login.py <profile>           # log in, verify, save session
+    session_login.py --check <profile>   # is everything in place? (no network, no values)
+    session_login.py --list              # profile names and their session files
+
+Exit codes: 0 ok, 1 login or check failed, 2 configuration problem.
+
+Stdlib only; runs on /usr/bin/python3 (3.9).
+"""
+from __future__ import annotations
+
+import argparse
+import http.cookiejar
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TIMEOUT_S = 30
+
+
+def sessions_dir() -> pathlib.Path:
+    d = os.environ.get("AGENT_SESSIONS_DIR")
+    return pathlib.Path(d).expanduser() if d else pathlib.Path.home() / ".config" / "agent-sessions"
+
+
+def state_path(profile: str) -> pathlib.Path:
+    return sessions_dir() / f"{profile}.state.json"
+
+
+class ConfigError(Exception):
+    pass
+
+
+def load_profile(name: str) -> dict:
+    f = sessions_dir() / "profiles.json"
+    try:
+        profiles = json.loads(f.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ConfigError(f"no profiles file at {f}")
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"{f} is not valid JSON: {e}")
+    if name not in profiles:
+        raise ConfigError(f"no profile {name!r} in {f} (have: {', '.join(sorted(profiles)) or 'none'})")
+    p = dict(profiles[name])
+    missing = [k for k in ("base_url", "login_path", "account", "keychain_service", "check_path") if not p.get(k)]
+    if missing:
+        raise ConfigError(f"profile {name!r} is missing: {', '.join(missing)}")
+    p["base_url"] = p["base_url"].rstrip("/")
+    u = urllib.parse.urlparse(p["base_url"])
+    if not (u.scheme == "https" or (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))):
+        raise ConfigError(f"profile {name!r}: base_url must be https (plain http only for localhost)")
+    return p
+
+
+def keychain_password(service: str, account: str) -> str | None:
+    """The password, or None if there is no such Keychain item. Never logged."""
+    r = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w"],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return None
+    return r.stdout.rstrip("\n")
+
+
+def keychain_has(service: str, account: str) -> bool:
+    """Presence only: without -w the value is not printed (we discard output anyway)."""
+    r = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", service, "-a", account],
+        capture_output=True, text=True,
+    )
+    return r.returncode == 0
+
+
+def _opener(jar: http.cookiejar.CookieJar) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+def _storage_state(jar: http.cookiejar.CookieJar, host: str) -> dict:
+    cookies = []
+    for c in jar:
+        # CookieJar files a dotless host such as localhost under "localhost.local".
+        domain = host if c.domain == host + ".local" else c.domain
+        cookies.append({
+            "name": c.name,
+            "value": c.value,
+            "domain": domain,
+            "path": c.path or "/",
+            "expires": float(c.expires) if c.expires else -1,
+            "httpOnly": bool(c.has_nonstandard_attr("HttpOnly") or c.has_nonstandard_attr("httponly")),
+            "secure": bool(c.secure),
+            "sameSite": "Lax",
+        })
+    return {"cookies": cookies, "origins": []}
+
+
+def _write_private(path: pathlib.Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def login(name: str, *, get_password=keychain_password) -> int:
+    p = load_profile(name)
+    password = get_password(p["keychain_service"], p["account"])
+    if not password:
+        print(f"fail: no Keychain item for service {p['keychain_service']!r} and the profile's account. "
+              f"Store it in your own terminal: security add-generic-password "
+              f"-s {p['keychain_service']} -a <account> -w", file=sys.stderr)
+        return 2
+
+    jar = http.cookiejar.CookieJar()
+    op = _opener(jar)
+    body = json.dumps({p.get("user_field", "username"): p["account"],
+                       p.get("password_field", "password"): password}).encode()
+    del password
+    req = urllib.request.Request(p["base_url"] + p["login_path"], data=body, method="POST",
+                                 headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with op.open(req, timeout=TIMEOUT_S) as r:
+            answer = json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as e:
+        print(f"fail: login answered HTTP {e.code}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        print(f"fail: could not reach the login ({type(e).__name__})", file=sys.stderr)
+        return 1
+    except json.JSONDecodeError:
+        print("fail: login did not answer JSON", file=sys.stderr)
+        return 1
+    finally:
+        del body
+
+    field, want = p.get("success_field", "status"), p.get("success_value", "ok")
+    if answer.get(field) != want:
+        # The app's error code (e.g. invalid_credentials) is safe to show; nothing else is.
+        code = answer.get("error")
+        code = code if isinstance(code, str) and len(code) <= 64 else "unknown"
+        print(f"fail: login refused ({code}). Not retrying: repeated failures can lock the account.",
+              file=sys.stderr)
+        return 1
+    if not any(True for _ in jar):
+        print("fail: login said ok but set no cookie", file=sys.stderr)
+        return 1
+
+    check_url = p["base_url"] + p["check_path"]
+    try:
+        with op.open(urllib.request.Request(check_url, headers={"Accept": "application/json"}),
+                     timeout=TIMEOUT_S) as r:
+            final = r.geturl()
+            status = r.status
+            r.read()
+    except urllib.error.HTTPError as e:
+        print(f"fail: signed in, but {p['check_path']} answered HTTP {e.code}; session not saved",
+              file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        print(f"fail: signed in, but the check request failed ({type(e).__name__}); session not saved",
+              file=sys.stderr)
+        return 1
+    if p["login_path"] in urllib.parse.urlparse(final).path:
+        print(f"fail: {p['check_path']} redirected to the login page; session not saved", file=sys.stderr)
+        return 1
+
+    out = state_path(name)
+    _write_private(out, _storage_state(jar, urllib.parse.urlparse(p["base_url"]).hostname or ""))
+    print(f"ok: {name} signed in; {p['check_path']} -> {status}; session saved to {out} (mode 600)")
+    return 0
+
+
+def check(name: str) -> int:
+    p = load_profile(name)
+    has_key = keychain_has(p["keychain_service"], p["account"])
+    sp = state_path(name)
+    print(f"profile {name}: Keychain item {'present' if has_key else 'MISSING'}; "
+          f"session file {'present' if sp.exists() else 'absent'} ({sp})")
+    return 0 if has_key else 1
+
+
+def list_profiles() -> int:
+    f = sessions_dir() / "profiles.json"
+    try:
+        profiles = json.loads(f.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        print(f"no readable profiles file at {f}")
+        return 2
+    for n in sorted(profiles):
+        sp = state_path(n)
+        print(f"{n}\t{sp}\t{'session present' if sp.exists() else 'no session'}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("profile", nargs="?", help="log in with this profile")
+    g.add_argument("--check", metavar="PROFILE", help="report what is in place, without values or network")
+    g.add_argument("--list", action="store_true", help="list profiles and their session files")
+    a = ap.parse_args(argv)
+    try:
+        if a.list:
+            return list_profiles()
+        if a.check:
+            return check(a.check)
+        return login(a.profile)
+    except ConfigError as e:
+        print(f"config: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
