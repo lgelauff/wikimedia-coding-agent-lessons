@@ -26,19 +26,19 @@ The decision logic + rendering live in `scripts/`; this is the wiring.
 2. **Edit** the working copy.
 3. **Classify** the change:
    ```bash
-   python3 "${AGENT_TOOLING_ROOT}/scripts/latex_classify.py" before/main.tex main.tex
+   "${AGENT_TOOLING_ROOT}/scripts/latex_classify.py" before/main.tex main.tex
    ```
    → `content` / `styling` / both. Mixed ⇒ do both views.
 4. **Content view (no compile):**
    ```bash
-   python3 "${AGENT_TOOLING_ROOT}/scripts/latex_diff_html.py" before/main.tex main.tex \
+   "${AGENT_TOOLING_ROOT}/scripts/latex_diff_html.py" before/main.tex main.tex \
        --out .latex-review/content-diff.html
    ```
    Short → it prints the inline `[-old-]{+new+}` diff; show it directly. Long → it
    writes the Wikipedia-style two-column HTML; share the path (don't paste it).
 5. **Styling view (compile + image):**
    ```bash
-   python3 "${AGENT_TOOLING_ROOT}/scripts/latex_visual_diff.py" \
+   "${AGENT_TOOLING_ROOT}/scripts/latex_visual_diff.py" \
        --before before/main.tex --after main.tex --out .latex-review/shots
    ```
    It compiles both, finds the changed pages, and writes `pageN-old.png` /
@@ -46,8 +46,14 @@ The decision logic + rendering live in `scripts/`; this is the wiring.
    If `latexmk`/`pdftoppm`/Pillow are missing, say so — content diffs still work.
 
 ## Allowlist (keep it prompt-free)
-`Bash(python3 *latex_classify.py*)`, `Bash(python3 *latex_diff_html.py*)`,
-`Bash(python3 *latex_visual_diff.py*)`, `Bash(latexmk *)`, `Bash(pdftoppm *)`.
+Allowlist the script paths themselves, with the absolute install path:
+`Bash(<agent-tooling root>/scripts/latex_classify.py *)`,
+`Bash(<agent-tooling root>/scripts/latex_diff_html.py *)`,
+`Bash(<agent-tooling root>/scripts/latex_visual_diff.py *)`, and `Bash(pdftoppm *)`.
+Run the scripts directly as above (they are executable). Never an interpreter wildcard such
+as `python3 *latex_classify.py*`, which matches `python3 -c '<anything>' latex_classify.py`.
+Don't allowlist `latexmk *` either: `latexmk -e` evaluates Perl, and a `latexmkrc` in the
+directory runs too. `latex_visual_diff.py` calls latexmk itself, so the rule isn't needed.
 
 ## Environments
 - **Claude Code:** as above — needs a LaTeX toolchain + poppler + Pillow on PATH.

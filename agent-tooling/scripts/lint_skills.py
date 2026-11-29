@@ -23,7 +23,7 @@ rejected by the Agent Skills API, and in Claude Code an over-long listing loses 
   WARN   bare-script      a fenced shell command runs `x.py` / `scripts/x.py` that is neither
                           bundled with the skill nor prefixed with ${AGENT_TOOLING_ROOT}; from a
                           consuming repo it resolves against that repo's cwd or $PATH
-  WARN   risky-allow      the skill advises allowlisting a `Bash(...)` rule that
+  ERROR  risky-allow      the skill advises allowlisting a `Bash(...)` rule that
                           audit_allowlist.py would flag (an interpreter wildcard such as
                           `Bash(python3 *probe.py*)` matches `python3 -c '...' probe.py`).
                           audit_allowlist only sees settings files, so advice in a skill
@@ -186,7 +186,7 @@ def lint(skill_md: Path) -> list[tuple[str, str, str]]:
         out.append(("WARN", "bare-script", f"`{bare}`"))
     risky = risky_allow(body)
     if risky:
-        out.append(("WARN", "risky-allow", risky))
+        out.append(("ERROR", "risky-allow", risky))
 
     for ref in sorted({a or b for a, b in LINK_RE.findall(body)}):
         rp = d / ref

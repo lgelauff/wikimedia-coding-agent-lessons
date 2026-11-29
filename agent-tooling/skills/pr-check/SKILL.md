@@ -55,9 +55,9 @@ Read `.claude/pr-check.json` in the **consuming repo** (schema: [`pr-check.examp
 
 Run the bundled script once instead of ad-hoc pipelines (the plugin exposes its root as `${AGENT_TOOLING_ROOT}`):
 ```bash
-python3 "${AGENT_TOOLING_ROOT}/scripts/scope.py" --config .claude/pr-check.json [--pr N | --base <ref>]
+"${AGENT_TOOLING_ROOT}/scripts/scope.py" --config .claude/pr-check.json [--pr N | --base <ref>]
 ```
-(Allowlist `Bash(python3 *agent-tooling/scripts/scope.py*)` to make it prompt-free.)
+(To make it prompt-free, allowlist the script path itself, `Bash(<agent-tooling root>/scripts/scope.py *)` with the absolute install path, and run the script directly as above; it is executable. Never `python3 *scope.py*`: that matches `python3 -c '<anything>' scope.py`, so it allows arbitrary code.)
 It returns `{files, flags}`. Branch on the flags for the rest.
 
 **Size gate (also step 0).** Count changed lines (`git -C <repo> diff --shortstat <merge-base>...HEAD`, excluding lock and generated files). Over ~400: report the size, recommend a split, and **ask whether to proceed** before convening the panel. Steps 0–1 may still run. See the playbook for the source of the threshold.

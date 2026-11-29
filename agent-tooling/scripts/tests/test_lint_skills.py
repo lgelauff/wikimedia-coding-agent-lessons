@@ -144,6 +144,12 @@ class CatchesEachRule(unittest.TestCase):
                  "Allowlist these:\n`Bash(python3 *probe.py*)`.\n")
         self.assertIn("risky-allow", rules(skill(self.root, "risky-shape", body=shape)))
 
+    def test_risky_allow_is_an_error_and_script_path_rule_passes(self):
+        p = skill(self.root, "risky-err", body="Allowlist `Bash(python3 *probe.py*)`.\n")
+        self.assertIn(("ERROR", "risky-allow"), {(s, r) for s, r, _ in LINT.lint(p)})
+        ok = "Allowlist `Bash(<agent-tooling root>/scripts/scope.py *)`.\n"
+        self.assertNotIn("risky-allow", rules(skill(self.root, "script-path", body=ok)))
+
     def test_exact_or_counter_example_allow_passes(self):
         exact = "Allowlist `Bash(playwright install chromium)`.\n"
         self.assertNotIn("risky-allow", rules(skill(self.root, "exact", body=exact)))
