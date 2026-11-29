@@ -56,6 +56,10 @@ from something that went wrong that day.
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" --check <profile>   # no network, no values
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" <profile>           # sign in, verify, save
 ```
+Temporary fixture accounts made by `fixture_accounts.py` (staging-verify) sign in with
+`session_login.py --fixture <target>/<username>` instead; their profile comes from the
+pre-agreed targets doc and the fixtures file, not from `profiles.json`.
+
 Then open the browser with the saved state, for example in Playwright:
 `browser.new_context(storage_state="~/.config/agent-sessions/<profile>.state.json")`
 (expand `~` first). Never print, cat, copy or paste the state file; it holds the cookie.

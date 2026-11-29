@@ -120,6 +120,7 @@ python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_vault_ingest \
                     agent-tooling.scripts.tests.test_mw_agent \
                     agent-tooling.scripts.tests.test_session_login \
+                    agent-tooling.scripts.tests.test_fixture_accounts \
                     agent-tooling.hooks.tests.test_fail_closed \
                     agent-tooling.policies.tests.test_webfetch_mandated
 ```

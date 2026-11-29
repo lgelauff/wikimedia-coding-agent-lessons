@@ -180,6 +180,21 @@
       "id": "session-login-nearmiss-browser",
       "query": "I'm already signed in on staging, just check whether the arguments tab renders blank after the last deploy",
       "expect_skill": "browser-verify"
+    },
+    {
+      "id": "staging-verify-fix-live",
+      "query": "PR 412 got deployed to test2 this morning. check on staging that the vote button actually submits now and that it's really running that commit",
+      "expect_skill": "staging-verify"
+    },
+    {
+      "id": "staging-verify-from-pr-check",
+      "query": "pr-check says this needs a staging pass. can you do that pass yourself on the staging wiki with the agent test account instead of me clicking through",
+      "expect_skill": "staging-verify"
+    },
+    {
+      "id": "staging-verify-nearmiss-local",
+      "query": "spin up the local stack and confirm the arguments tab no longer throws a console error",
+      "expect_skill": "browser-verify"
     }
   ]
 }

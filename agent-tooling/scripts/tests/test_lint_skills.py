@@ -130,6 +130,28 @@ class CatchesEachRule(unittest.TestCase):
         prose = "The `scope.py` call does the scoping.\n"
         self.assertNotIn("bare-script", rules(skill(self.root, "prose", body=prose)))
 
+    def test_risky_allow_advice(self):
+        # The defect that shipped in browser-verify: advice to allowlist an interpreter
+        # wildcard, which matches `python3 -c '...' probe.py`.
+        p = skill(self.root, "risky", body="Allowlist `Bash(python3 *probe.py*)` to keep it quiet.\n")
+        self.assertIn("risky-allow", rules(p))
+        p = skill(self.root, "risky-bare", body="Add `Bash(*)` to the allow list.\n")
+        self.assertIn("risky-allow", rules(p))
+        # browser-verify's real shape: an unrelated "never" earlier in the same paragraph,
+        # and the rule list wrapped onto a line without the word "allow".
+        shape = ("Wait on locators, never `networkidle`. Run:\n"
+                 "```bash\npython3 \"${AGENT_TOOLING_ROOT}/scripts/x.py\"\n```\n"
+                 "Allowlist these:\n`Bash(python3 *probe.py*)`.\n")
+        self.assertIn("risky-allow", rules(skill(self.root, "risky-shape", body=shape)))
+
+    def test_exact_or_counter_example_allow_passes(self):
+        exact = "Allowlist `Bash(playwright install chromium)`.\n"
+        self.assertNotIn("risky-allow", rules(skill(self.root, "exact", body=exact)))
+        counter = "Allowlist exact paths; never `Bash(python:*)`-class rules.\n"
+        self.assertNotIn("risky-allow", rules(skill(self.root, "counter", body=counter)))
+        unrelated = "The hook inspects `Bash(python3 *x.py*)` calls.\n"
+        self.assertNotIn("risky-allow", rules(skill(self.root, "unrelated", body=unrelated)))
+
     def test_allow_marker_suppresses_only_named_rule(self):
         body = "<!-- lint: allow bare-script -->\n```bash\nprobe.py\n```\n"
         p = skill(self.root, "allowed", desc="I can do it. Use when x.", body=body)

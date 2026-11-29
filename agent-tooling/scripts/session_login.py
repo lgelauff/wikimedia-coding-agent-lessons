@@ -44,6 +44,16 @@ Usage:
     session_login.py <profile>           # log in, verify, save session
     session_login.py --check <profile>   # is everything in place? (no network, no values)
     session_login.py --list              # profile names and their session files
+    session_login.py --fixture <target>/<username>
+                                         # sign in as a temporary fixture account
+
+Fixture accounts (staging-verify) are made by fixture_accounts.py, not listed in
+profiles.json. --fixture builds the profile from the user's pre-agreed
+`staging-targets.json` (the target's base_url and its "fixture_login" block: login_path,
+check_path and the optional fields above) plus the live entry in
+`fixtures/<target>.json`, and saves the session to
+`fixtures/<target>/<username>.state.json`. It refuses a target whose doc entry does not
+set "fixture_accounts": true, and a username that is not a live fixture account.
 
 Exit codes: 0 ok, 1 login or check failed, 2 configuration problem.
 
@@ -88,15 +98,7 @@ def load_profile(name: str) -> dict:
         raise ConfigError(f"{f} is not valid JSON: {e}")
     if name not in profiles:
         raise ConfigError(f"no profile {name!r} in {f} (have: {', '.join(sorted(profiles)) or 'none'})")
-    p = dict(profiles[name])
-    missing = [k for k in ("base_url", "login_path", "account", "keychain_service", "check_path") if not p.get(k)]
-    if missing:
-        raise ConfigError(f"profile {name!r} is missing: {', '.join(missing)}")
-    p["base_url"] = p["base_url"].rstrip("/")
-    u = urllib.parse.urlparse(p["base_url"])
-    if not (u.scheme == "https" or (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))):
-        raise ConfigError(f"profile {name!r}: base_url must be https (plain http only for localhost)")
-    return p
+    return _check_url(dict(profiles[name]), f"profile {name!r}")
 
 
 def keychain_password(service: str, account: str) -> str | None:
@@ -152,8 +154,49 @@ def _write_private(path: pathlib.Path, data: dict) -> None:
     os.chmod(path, 0o600)
 
 
+def _check_url(p: dict, label: str) -> dict:
+    missing = [k for k in ("base_url", "login_path", "account", "keychain_service", "check_path") if not p.get(k)]
+    if missing:
+        raise ConfigError(f"{label} is missing: {', '.join(missing)}")
+    p["base_url"] = p["base_url"].rstrip("/")
+    u = urllib.parse.urlparse(p["base_url"])
+    if not (u.scheme == "https" or (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))):
+        raise ConfigError(f"{label}: base_url must be https (plain http only for localhost)")
+    return p
+
+
+def load_fixture_profile(spec: str) -> tuple[dict, pathlib.Path]:
+    """Profile and session path for `<target>/<username>`, from the targets doc + fixtures file."""
+    import fixture_accounts as fa  # local import: fixture_accounts imports this module
+    target, sep, username = spec.partition("/")
+    if not sep or not username:
+        raise ConfigError("--fixture takes <target>/<username>")
+    try:
+        entry = fa.load_target(target)
+        live = [e for e in fa.load_entries(target) if e["username"] == username and not e.get("retired_at")]
+    except (fa.ConfigError, fa.Refused) as e:
+        raise ConfigError(str(e))
+    if not live:
+        raise ConfigError(f"{username} is not a live fixture account on {target}")
+    fl = entry.get("fixture_login")
+    if not isinstance(fl, dict):
+        raise ConfigError(f"target {target!r} has no fixture_login block in the targets doc")
+    p = dict(fl)
+    p.update(base_url=entry.get("base_url", ""), account=username,
+             keychain_service=live[0]["keychain_service"])
+    return _check_url(p, f"fixture {spec!r}"), fa.state_path(target, username)
+
+
 def login(name: str, *, get_password=keychain_password) -> int:
-    p = load_profile(name)
+    return _login(load_profile(name), name, state_path(name), get_password=get_password)
+
+
+def login_fixture(spec: str, *, get_password=keychain_password) -> int:
+    p, out = load_fixture_profile(spec)
+    return _login(p, spec, out, get_password=get_password)
+
+
+def _login(p: dict, name: str, out: pathlib.Path, *, get_password=keychain_password) -> int:
     password = get_password(p["keychain_service"], p["account"])
     if not password:
         print(f"fail: no Keychain item for service {p['keychain_service']!r} and the profile's account. "
@@ -214,7 +257,6 @@ def login(name: str, *, get_password=keychain_password) -> int:
         print(f"fail: {p['check_path']} redirected to the login page; session not saved", file=sys.stderr)
         return 1
 
-    out = state_path(name)
     _write_private(out, _storage_state(jar, urllib.parse.urlparse(p["base_url"]).hostname or ""))
     print(f"ok: {name} signed in; {p['check_path']} -> {status}; session saved to {out} (mode 600)")
     return 0
@@ -248,12 +290,15 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("profile", nargs="?", help="log in with this profile")
     g.add_argument("--check", metavar="PROFILE", help="report what is in place, without values or network")
     g.add_argument("--list", action="store_true", help="list profiles and their session files")
+    g.add_argument("--fixture", metavar="TARGET/USERNAME", help="sign in as a temporary fixture account")
     a = ap.parse_args(argv)
     try:
         if a.list:
             return list_profiles()
         if a.check:
             return check(a.check)
+        if a.fixture:
+            return login_fixture(a.fixture)
         return login(a.profile)
     except ConfigError as e:
         print(f"config: {e}", file=sys.stderr)

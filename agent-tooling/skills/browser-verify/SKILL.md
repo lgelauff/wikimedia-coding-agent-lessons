@@ -41,12 +41,12 @@ Ensure Playwright is present (once):
 python3 -c "import playwright" 2>/dev/null || pip install playwright
 python3 -c "import playwright" && playwright install chromium
 ```
-<!-- lint: allow bare-script -->
-Copy [`references/playwright-template.py`](references/playwright-template.py) to a scratch `probe.py`, set `BASE_URL`, and fill one `check(...)` per plan item (login/navigate in SETUP). Keep the console/pageerror/requestfailed listeners — console errors are failures. Wait on locators, never `networkidle`. Run headless:
+Copy [`references/playwright-template.py`](references/playwright-template.py) to `.claude/browser-verify/probe.py` in the consuming repo, set `BASE_URL`, and fill one `check(...)` per plan item (login/navigate in SETUP). Keep the console/pageerror/requestfailed listeners — console errors are failures. Wait on locators, never `networkidle`. Show the probe to the user, then approve it by content and run exactly the approved bytes:
 ```bash
-python3 probe.py    # exit 0 = all checks pass + no console/page errors
+python3 "${AGENT_TOOLING_ROOT}/scripts/script_approval.py" approve .claude/browser-verify/probe.py --note "browser-verify <what>"
+python3 "${AGENT_TOOLING_ROOT}/scripts/script_approval.py" run .claude/browser-verify/probe.py   # exit 0 = all checks pass + no console/page errors
 ```
-Allowlist `Bash(python3 *probe.py*)` and `Bash(playwright install*)` to keep it prompt-free.
+The `approve` prompt is the approval; any edit to the probe needs a fresh one. **Never allowlist an interpreter wildcard** such as `python3 *probe.py*`: it matches `python3 -c '<anything>' probe.py`, so it allows arbitrary code (`audit_allowlist.py` flags it). `playwright install chromium` is allowlistable as that exact text.
 
 For a **pure screenshot** (a screen or a bug, no assertions), skip the probe and call the shared helper: `python3 "${AGENT_TOOLING_ROOT}/scripts/capture.py" --url <route> --out shot.png [--login dev-user-1] [--clip SELECTOR] [--viewport 390x844] [--dark]`. Same shot logic as this template, factored out so other skills share it; saves the PNG + a sidecar with console errors / final URL / sha256.
 
