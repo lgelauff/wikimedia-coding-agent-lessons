@@ -189,8 +189,12 @@ and that it contains **every change in the bundle**:
    it. If the doc has none, ask the user how the deployed commit can be seen, and record
    **unknown** until then.
 2. For each change in the bundle (a PR head SHA or a named commit), check that it is in the
-   deployed history: `git merge-base --is-ancestor <change-sha> <deployed-sha>`. Compare full
-   SHAs, or a prefix of at least 12 characters. Also note deployed commits that are **not**
+   deployed history: `git merge-base --is-ancestor <change-sha> <deployed-sha>`. Many apps
+   show only a short SHA (`git rev-parse --short`). Accept one of at least 7 hex characters
+   if, in a freshly fetched clone, it resolves to exactly one commit
+   (`git rev-parse --verify <short>^{commit}`); compare the full SHA and record both forms.
+   A value that is shorter, not hex (`unknown`, a branch or tag name), ambiguous or not
+   found counts as an **unknown** version. Also note deployed commits that are **not**
    in the bundle: they can explain a failure the bundle did not cause.
 3. Outcomes, per change:
    - **deployed**: tests covering this change may say FIXED-AND-CLEAN or CONFIRMED.
