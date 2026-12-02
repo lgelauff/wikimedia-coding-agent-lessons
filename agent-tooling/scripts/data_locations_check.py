@@ -6,16 +6,23 @@ Usage: data_locations_check.py [PATH_TO_TSV] [--today YYYY-MM-DD] [--no-fs] [--r
 Default TSV: ~/agent/notes/data-locations/DATA-LOCATIONS.tsv  (public-text: ok, documented default, also in AGENTS.md)
 Exit 0 = clean (warnings allowed), 1 = errors found, 2 = file missing or unreadable.
 
-Rules (Lodewijk 2026-10-26, see the README next to the TSV):
-- a copy counts if status=present and it was verified; drive is never the only copy;
-- a toolforge copy counts only with keep_register=yes;
-- paper-output, irreplaceable and pii data need two counting copies.
+Rules: agent-tooling/storage-rules.md (finalized with Lodewijk 2026-11-26).
+- a copy counts if status=present and it was verified byte-level; a toolforge copy only with
+  keep_register=yes; one copy per location, and hf-private + hf-public are ONE location (hf);
+- tier: not recreatable (paper-output, irreplaceable, pii) needs 2 locations; 1-copy tier
+  (input/derived/cache with a TESTED rebuild recipe) needs 1, and the drive alone is enough;
+  tier unknown (no tested recipe) counts as not recreatable at delete time;
+- a rebuild recipe counts only when its text records a test: "tested YYYY-MM-DD: <how, result>"
+  (D-1201-14, Lodewijk 2026-12-02). Any other text, including "(not tested)", is a note, not a recipe;
+- paths under ~/Data_pii are never touched by agents; Lodewijk's own check is the verification.
 
---before-delete (WDR-00 lesson, 2026-11-19): before deleting a copy, count the counting copies
-that would REMAIN. It prints one line per target, "remaining verified copies: … (N)", to go into
-the delete line Lodewijk approves, and exits 1 unless at least two remain and not all on the
-drive, or the dataset is a cache with a rebuild recipe, or a row's note records
-"delete-exception: <ruling>". Exit codes then reflect only the delete gate.
+--before-delete (WDR-00 lesson 2026-11-19; P026 2026-11-25): before deleting a copy, count the
+counting copies that would REMAIN. One line per target:
+  OK    the minimum remains and the copies that make it were verified under 7 days ago;
+  ASK   the minimum remains but a needed check is older than 7 days (WARNING over 30): ask Lodewijk;
+  BLOCK below the minimum, or the target row itself is unverified, or (mac/drive, with --fs) its
+        size on disk differs from the register. A row note "delete-exception: <ruling>" lifts
+        the minimum. Exit 0 only when every target is OK; exit codes then reflect only the gate.
 """
 import argparse
 import csv
@@ -33,21 +40,68 @@ CLASSES = {"paper-output", "irreplaceable", "input", "derived", "cache", "pii"}
 STATUSES = {"present", "moving", "removed"}
 NEEDS_TWO = {"paper-output", "irreplaceable", "pii"}
 DRIVE_ROOT = "/Volumes/Research"
-STALE_DAYS = 30
+FRESH_DAYS = 7     # storage-rules: a check under 7 days old is good enough at delete time
+STALE_DAYS = 30    # older than this: ask with an extra warning; also warned in the overview
+AGENT_DENIED = (os.path.expanduser("~/Data_pii"),)  # public-text: ok (documented denied path)
 MOVING_DAYS = 2
 # verified_at means a byte-level check (P017: size checks were once recorded as verification).
 # t5_bucket_deposit.py verify downloads every bucket file back and sha256-compares it locally
 # (read 2026-11-07, script sha 4912fe40c9a7); its pass line is "BUCKET VERIFIED" (Lodewijk, 2026-11-07).
 # t5_cday_ship.py downloads each shard back and sha256-compares it as it ships, then checks the
 # manifest; its BUCKET.VERIFIED line reads "N files sha256 OK manifest <sha>" (Lodewijk, 2026-11-08).
+# verify_public_deposit.py downloads every manifest file back from the public bucket and sha256-compares
+# it (read 2026-11-27, script sha 35269aefdd20); its pass line is "<where>: N/N verified by sha256", exit 0.
 BYTE_CHECK = re.compile(r"sha\d*sum|shasum|md5|b3sum|rsync\s+[^;]*--checksum|lfs|\bdiff\b|\bcmp\b"
                         r"|t5_bucket_deposit\.py verify\b[^;]*BUCKET VERIFIED"
-                        r"|t5_cday_ship\.py\b[^;]*\d+ files sha256 OK manifest [0-9a-f]{8}", re.I)
+                        r"|t5_cday_ship\.py\b[^;]*\d+ files sha256 OK manifest [0-9a-f]{8}"
+                        r"|verify_public_deposit\.py\b[^;]*?\b(\d+)/\1 verified by sha256(?!, \d+ problem)", re.I)
 DEFAULT_TSV = os.path.expanduser("~/agent/notes/data-locations/DATA-LOCATIONS.tsv")  # public-text: ok (documented default)
 
 
 def parse_date(text):
     return datetime.strptime(text[:10], "%Y-%m-%d").date()
+
+
+def place(row):
+    """The location a copy counts at: HF private and public are one location."""
+    return "hf" if row["location"] in ("hf-private", "hf-public") else row["location"]
+
+
+TESTED_RECIPE = re.compile(r"(?<![\w-])tested \d{4}-\d{2}-\d{2}\b", re.I)
+UNTESTED = re.compile(r"\bnot tested\b|\buntested\b", re.I)
+
+
+def tested_recipe(text):
+    """D-1201-14: rebuild text counts only if it records a dated test and does not say it is untested."""
+    return bool(TESTED_RECIPE.search(text or "")) and not UNTESTED.search(text or "")
+
+
+def has_recipe(ds_rows):
+    return any(tested_recipe(r["rebuild"]) for r in ds_rows)
+
+
+def tier(ds_rows):
+    """'nr' (2 copies), '1c' (1 copy) or 'unknown' (counts as nr when deleting)."""
+    classes = {r["class"] for r in ds_rows}
+    if classes & NEEDS_TWO:
+        return "nr"
+    return "1c" if has_recipe(ds_rows) else "unknown"  # a cache without a recipe is unknown too
+
+
+def denied(path):
+    return any(path == d or path.startswith(d + "/") for d in AGENT_DENIED)
+
+
+def size_on_disk(path):
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            fp = os.path.join(root, f)
+            if not os.path.islink(fp):
+                total += os.path.getsize(fp)
+    return total
 
 
 def byte_checked(row):
@@ -97,7 +151,11 @@ def check(rows, today, check_fs=True):
                           "t5_cday_ship.py … N files sha256 OK manifest <sha>): %r; "
                           "a size check is not verification, does not count" % (where, row["verified_how"]))
 
-        if row["status"] == "present" and check_fs and row["location"] in ("mac", "drive"):
+        if row["status"] == "present" and check_fs and row["location"] in ("mac", "drive") \
+                and denied(row["path"]):
+            warnings.append("%s: not agent-readable (%s); counts on Lodewijk's own check"
+                            % (where, row["path"]))
+        elif row["status"] == "present" and check_fs and row["location"] in ("mac", "drive"):
             link = row["path"].rstrip("/")
             if os.path.islink(link) and not os.path.exists(link):
                 # 2026-11-08: 9 laptop "copies" were links into a failing drive (Lodewijk, D-1108-05).
@@ -125,32 +183,36 @@ def check(rows, today, check_fs=True):
     for ds, ds_rows in sorted(by_id.items()):
         counting = [r for r in ds_rows if counts(r)]
         classes = {r["class"] for r in ds_rows}
-        rebuild = any(r["rebuild"] and r["rebuild"] != "none" for r in ds_rows)
+        t = tier(ds_rows)
         if not any(r["status"] in ("present", "moving") for r in ds_rows):
             continue  # fully retired dataset: history only
         if not counting:
-            if classes <= {"cache"} and rebuild:
+            if classes <= {"cache"} and has_recipe(ds_rows):
                 continue
             errors.append("%s: no counting copy (present + verified%s)" % (
                 ds, "; toolforge needs keep_register=yes" if any(r["location"] == "toolforge" for r in ds_rows) else ""))
             continue
-        if {r["location"] for r in counting} == {"drive"}:
-            errors.append("%s: only counting copy is on the drive; the drive is never the only copy" % ds)
-            continue
-        if classes & NEEDS_TWO and len(counting) < 2:
+        places = sorted({place(r) for r in counting})  # P025: one copy per location; HF is one
+        if t == "nr" and len(places) < 2:
             errors.append("%s: %s needs two counting copies, has %d (%s)" % (
-                ds, "/".join(sorted(classes & NEEDS_TWO)), len(counting), counting[0]["location"]))
-        elif len(counting) < 2 and not rebuild and classes & {"input", "derived"}:
-            warnings.append("%s: single copy (%s) and rebuild=none" % (ds, counting[0]["location"]))
+                ds, "/".join(sorted(classes & NEEDS_TWO)), len(places), ", ".join(places)))
+        elif t == "unknown" and len(places) < 2:
+            untested = any(r["rebuild"] and r["rebuild"] != "none" for r in ds_rows)
+            warnings.append("%s: single copy (%s), tier unknown (%s): owner assigns a "
+                            "tier; counts as not recreatable when deleting" % (
+                                ds, ", ".join(places),
+                                "rebuild text is not a tested recipe ('tested YYYY-MM-DD: ...')" if untested
+                                else "no rebuild recipe"))
     return errors, warnings
 
 
 EXCEPTION = re.compile(r"delete-exception:\s*([^;|]+)", re.I)
 
 
-def before_delete(rows, targets):
+def before_delete(rows, targets, today=None, check_fs=False):
     """For each "dataset_id@location" target: (ok, line). Run after check(), which marks
     rows whose path is gone. All targets are removed together before counting."""
+    today = today or date.today()
     out = []
     gone = set()
     parsed = []
@@ -163,26 +225,57 @@ def before_delete(rows, targets):
         if not sep or not ds_rows:
             out.append((False, "BLOCK %s: no such dataset_id@location in the register" % t))
             continue
-        if not any(r["location"] == loc and r["status"] != "removed" for r in ds_rows):
+        targets_live = [r for r in ds_rows if r["location"] == loc and r["status"] != "removed"]
+        if not targets_live:
             out.append((False, "BLOCK %s: no live row at %s to delete" % (t, loc)))
             continue
-        left = [r for r in ds_rows if (r["dataset_id"], r["location"]) not in gone and counts(r)]
-        names = ", ".join(sorted(r["location"] for r in left)) or "none"
+        left_rows = [r for r in ds_rows if (r["dataset_id"], r["location"]) not in gone and counts(r)]
+        best = {}  # P025: one copy per location (HF is one), the freshest row stands for it
+        for r in left_rows:
+            if place(r) not in best or r["verified_at"] > best[place(r)]["verified_at"]:
+                best[place(r)] = r
+        left = sorted(best.values(), key=lambda r: r["verified_at"], reverse=True)
+        names = ", ".join(sorted(best)) or "none"
         line = "deletes %s @ %s; remaining verified copies: %s (%d)" % (ds, loc, names, len(left))
+        # P026: never approve deleting an object nobody has checked, or one that changed on disk.
+        unchecked = [r for r in targets_live if not byte_checked(r)]
+        if unchecked:
+            out.append((False, "BLOCK " + line + "; the target copy is not verified, so what it holds "
+                        "is unknown: verify it first"))
+            continue
+        moved = None
+        for r in targets_live:
+            if check_fs and r["location"] in ("mac", "drive") and r["bytes"] and not denied(r["path"]) \
+                    and os.path.exists(r["path"]):
+                live = size_on_disk(r["path"])
+                if live != int(r["bytes"]):
+                    moved = "on disk %d B, register %s B" % (live, r["bytes"])
+        if moved:
+            out.append((False, "BLOCK " + line + "; the target changed: " + moved + "; re-verify first"))
+            continue
         exc = next((m.group(1).strip() for r in ds_rows for m in [EXCEPTION.search(r["note"])] if m), None)
-        rebuild = any(r["rebuild"] and r["rebuild"] != "none" for r in ds_rows)
-        cache = {r["class"] for r in ds_rows} <= {"cache"}
-        if len(left) >= 2 and {r["location"] for r in left} != {"drive"}:
-            out.append((True, "OK    " + line))
-        elif cache and rebuild:
-            out.append((True, "OK    " + line + "; cache, rebuildable"))
-        elif exc:
-            out.append((True, "OK    " + line + "; recorded exception: " + exc))
+        tr = tier(ds_rows)
+        need = 1 if tr == "1c" else 2
+        label = {"nr": "not recreatable", "1c": "1-copy tier", "unknown": "tier unknown, counts as not recreatable"}[tr]
+        if {r["class"] for r in ds_rows} <= {"cache"} and has_recipe(ds_rows):
+            need, label = 0, "cache, rebuildable"
+        if len(left) < need and not exc:
+            why = "nothing would remain" if not left else "%d would remain" % len(left)
+            out.append((False, "BLOCK %s; %s, needs %d (%s; or a recorded delete-exception)"
+                        % (line, why, need, label)))
+            continue
+        note = "; recorded exception: " + exc if len(left) < need else "; " + label
+        used = left[:need] if len(left) >= need else left
+        ages = [(today - parse_date(r["verified_at"])).days for r in used]
+        oldest = max(ages) if ages else 0
+        if oldest > STALE_DAYS:
+            out.append((False, "ASK   %s%s; WARNING: a needed check is %d days old (> %d): ask Lodewijk, "
+                        "with this warning, or re-verify" % (line, note, oldest, STALE_DAYS)))
+        elif oldest > FRESH_DAYS:
+            out.append((False, "ASK   %s%s; a needed check is %d days old (> %d): ask Lodewijk or "
+                        "re-verify" % (line, note, oldest, FRESH_DAYS)))
         else:
-            why = "only the drive would remain" if left else "nothing would remain"
-            if len(left) == 1 and left[0]["location"] != "drive":
-                why = "one copy would remain"
-            out.append((False, "BLOCK " + line + "; " + why + ", needs 2 (or a recorded delete-exception)"))
+            out.append((True, "OK    " + line + note))
     return out
 
 
@@ -297,7 +390,7 @@ def main(argv=None):
         return 2
     errors, warnings = check(rows, today, check_fs=not args.no_fs)
     if args.before_delete:
-        results = before_delete(rows, args.before_delete)
+        results = before_delete(rows, args.before_delete, today=today, check_fs=not args.no_fs)
         for _, line in results:
             print(line)
         print("(register: %d errors elsewhere; run without --before-delete to list them)" % len(errors))
