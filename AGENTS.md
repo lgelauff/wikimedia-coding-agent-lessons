@@ -113,6 +113,7 @@ python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_data_locations_check \
                     agent-tooling.scripts.tests.test_check_public_text \
                     agent-tooling.scripts.tests.test_pre_archive_check \
+                    agent-tooling.scripts.tests.test_commit_msg_hook \
                     agent-tooling.scripts.tests.test_focus_guard \
                     agent-tooling.scripts.tests.test_machine_check \
                     agent-tooling.scripts.tests.test_detach_run \

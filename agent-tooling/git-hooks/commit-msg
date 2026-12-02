@@ -1,0 +1,33 @@
+#!/bin/bash
+# commit-msg — reject a "Co-Authored-By: Claude …" trailer.
+#
+# Lodewijk's ruling (2026-10-10, recorded in the agent log): commits made with an agent
+# end with the plain line "Prepared with Claude <model>", never a co-author
+# trailer. Every Claude Code session is re-told by its harness to add
+# "Co-Authored-By: Claude … <noreply@anthropic.com>", so the ruling was ignored
+# for six weeks (PROBLEM-LOG P023). This hook makes it mechanical.
+#
+# Applies in every repo: the convention is machine-wide, unlike pre-push.
+# Install: put this file in the directory core.hooksPath points to.
+# Emergency bypass: git commit --no-verify
+
+MSG_FILE="$1"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+    echo "commit-msg: no message file given" >&2
+    exit 1
+fi
+
+# Lines starting with '#' are stripped by git before the commit is made, so a
+# commented-out template line is not a trailer.
+BAD=$(grep -v '^#' "$MSG_FILE" | tr -d '\r' \
+      | grep -inE '^[[:space:]]*co-authored-by:.*(claude|anthropic)')
+
+if [ -n "$BAD" ]; then
+    echo "Commit blocked: Claude co-author trailer found:" >&2
+    echo "  $BAD" >&2
+    echo "Replace it with the plain last line:  Prepared with Claude <model>" >&2
+    echo "  e.g.  Prepared with Claude Opus 5.5" >&2
+    echo "(Lodewijk, 2026-10-10: never Co-Authored-By. Bypass: git commit --no-verify)" >&2
+    exit 1
+fi
+exit 0
