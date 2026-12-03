@@ -24,16 +24,21 @@ of `var → {type, value}`.
 ## Limits that matter
 - **60-second query timeout** — keep queries selective; filter early, `LIMIT` your
   result set, avoid unbounded `?s ?p ?o`.
-- **Rate-limited per-agent** — one query at a time, small delays; on HTTP 429 back
-  off and retry.
+- **Per client** (User-Agent + IP; WDQS User Manual, read 2026-12-03): 60 s of
+  processing time per 60 s, 30 error queries a minute, at most 5 parallel queries
+  per IP. Over the limit → HTTP 429: wait the `Retry-After` delay; ignoring 429s
+  can get the client temporarily banned. We run one query at a time.
 - Prefer the **`wdt:`/`wd:` truthy** predicates for simple facts; use labels via
   the label service.
 
 ## Pattern
 ```python
-import urllib.parse, urllib.request, json
+import urllib.parse, urllib.request, json, sys
 EP = "https://query.wikidata.org/sparql"
-UA = "WikimediaResearch/1.0 (you@example.org; collecting structured facts)"
+# Our identity: agent-tooling/settings/outbound-identity.json, Wikimedia entries
+# (Lodewijk, 2026-10-20). Keep this literal in sync; a test checks it.
+UA = ("WikimediaAnalysis/1.0 (research bot; https://github.com/lgelauff/wikimedia-analysis) "
+      f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}")
 SPARQL = """
 SELECT ?city ?cityLabel ?population WHERE {
   ?city wdt:P31 wd:Q515 ;          # instance of: city

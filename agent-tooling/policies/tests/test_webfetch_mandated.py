@@ -136,6 +136,20 @@ class TestDecideAgainstRealRegistry(unittest.TestCase):
                     "https://ec.europa.eu/eurostat/api/dissemination/../../web/main/home"]:
             self.assertIsNotNone(P.decide(url, self.registry), f"should deny: {url}")
 
+    def test_wikimedia_ocr_tesseract_on_wikimedia_images_only(self):
+        img = "https%3A%2F%2Fupload.wikimedia.org%2Fwikipedia%2Fcommons%2Fa%2Fab%2FPage.jpg"
+        base = "https://ocr.wmcloud.org/api?"
+        for ok in [base + "engine=tesseract&langs[]=en&image=" + img,
+                   base + "image=" + img + "&engine=tesseract"]:
+            self.assertIsNone(P.decide(ok, self.registry), f"should allow: {ok}")
+        for bad in [base + "engine=google&image=" + img,
+                    base + "engine=transkribus&image=" + img,
+                    base + "engine=tesseract&image=https%3A%2F%2Fexample.org%2Fx.jpg",
+                    base + "image=" + img,                       # engine left to the default
+                    base + "engine=tesseract&image=" + img + "&engine=google",
+                    "https://ocr.wmcloud.org/"]:
+            self.assertIsNotNone(P.decide(bad, self.registry), f"should deny: {bad}")
+
 
 PATH_FIXTURE = {
     "services": [

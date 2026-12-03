@@ -25,6 +25,11 @@ Base: `https://wikimedia.org/api/rest_v1/metrics/...`, GET, JSON.
 Send a descriptive **User-Agent** (required). Path params are slash-delimited;
 **URL-encode article titles** (spaces → `_` then percent-encode `/`).
 
+**Limits** (Wikimedia Robot policy REST rules, read 2026-11-24; Rate limits page,
+read 2026-10-20; full set in `agent-tooling/skills/source-connectors/references/wikimedia-apis.md`): at most 3 concurrent requests and under
+5 a second; 200 requests a minute with a compliant User-Agent, 10 without; on `429`
+wait the `Retry-After` delay. Many articles: one request at a time, 1 s apart.
+
 ## The common series
 - **Per-article pageviews:**
   `/pageviews/per-article/{project}/{access}/{agent}/{article}/{granularity}/{start}/{end}`
@@ -41,8 +46,11 @@ Params: `access` ∈ `all-access|desktop|mobile-web|mobile-app`; `agent` ∈
 
 ## Pattern
 ```python
-import urllib.parse, urllib.request, json, csv
-UA = "WikimediaResearch/1.0 (you@example.org; collecting pageview metrics)"
+import urllib.parse, urllib.request, json, csv, sys
+# Our identity: agent-tooling/settings/outbound-identity.json, Wikimedia entries
+# (Lodewijk, 2026-10-20). Keep this literal in sync; a test checks it.
+UA = ("WikimediaAnalysis/1.0 (research bot; https://github.com/lgelauff/wikimedia-analysis) "
+      f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}")
 def pageviews(project, article, start, end, access="all-access", agent="user"):
     art = urllib.parse.quote(article.replace(" ", "_"), safe="")
     url = ("https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/"

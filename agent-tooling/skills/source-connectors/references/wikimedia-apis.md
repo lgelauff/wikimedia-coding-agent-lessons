@@ -24,8 +24,10 @@ All Wikimedia APIs fall under Wikimedia policy (Lodewijk, 2026-10-20), in this o
    The same holds for Gerrit, GitLab and Phabricator, whose robots.txt files disallow their
    API paths (`/r/a/`, `/api/v*`, `/api` and `/conduit`): the Robot policy names them under its
    rules for automated access, so their read APIs are permitted; robots.txt still governs
-   their HTML pages (Lodewijk, 2026-11-24). Hosts the policy does not name keep their
-   robots.txt directives in full: Codesearch's `Crawl-delay: 30` applies.
+   their HTML pages (Lodewijk, 2026-11-24). Hosts the policy does not name follow the general
+   rule: robots.txt governs pages and its pacing directives apply (Codesearch's
+   `Crawl-delay: 30`), and an API the host itself documents may be used as documented
+   (Wikimedia OCR disallows `/` but documents `/api`).
 
 Our User-Agent comes from `agent-tooling/settings/outbound-identity.json` (project UA, no e-mail
 unless Lodewijk approves).
@@ -65,6 +67,7 @@ live after Lodewijk's yes and a push; **no** = not registered, with the reason.
 | Phabricator (Conduit) | `phabricator.wikimedia.org/api/` | tasks, comments | token (Conduit), none for task pages | Robot policy "other resources" row | yes, read-only; paths: API, task pages, `/transactions/raw/` |
 | Gerrit REST | `gerrit.wikimedia.org/r/…` (anonymous), `/r/a/…` (authenticated) | changes, reviews, projects | none for `/r/`; `/r/a/` needs Lodewijk's login | "other resources" row | yes since 11-24 (`wikimedia-gerrit`), read-only, via the `mw` wrapper |
 | GitLab REST v4 | `gitlab.wikimedia.org/api/v4/…` | repositories, merge requests | login (no anonymous route found 2026-11-19) | "other resources" row | yes since 11-24 (`wikimedia-gitlab`), read-only |
+| Wikimedia OCR | `ocr.wmcloud.org/api` | text from scanned page images on `upload.wikimedia.org` | none | Tesseract engine only, 1 at a time, >= 5 s apart, <= 100 images a day; only documents on a Wikimedia domain (Lodewijk, 2026-12-03) | yes since 12-03 (`wikimedia-ocr`), library row |
 | Codesearch | `codesearch.wmcloud.org/<backend>/api/v1/search` | code search across Gerrit repos | none | not named by the policy: robots.txt `Crawl-delay: 30`, so 1 request per 30 s | yes since 11-24 (`wikimedia-codesearch`) |
 | Attribution API (beta) | per the API portal | data for crediting content | unread | unread | no: beta, docs unread |
 | API Sandbox | per wiki `Special:RestSandbox` | human tool for trying requests | n/a | n/a | n/a (for people) |

@@ -27,6 +27,12 @@ unattended needs a registered bot account, not his personal token (see that skil
 Auth: pass `api.token`. Response: `{result:{data:[{id,phid,fields:{…}}],
 cursor:{after}}}`.
 
+**Limits** (Wikimedia Robot policy, rules for other resources, read 2026-11-24):
+one request at a time, at least 1 s between requests, and a pause of at least
+15 min after any 5xx. robots.txt disallows `/api`, but the Robot policy names
+Phabricator under its automated-access rules, so the read API is permitted
+(Lodewijk, 2026-11-24). Read-only: never call a `*.edit` method.
+
 ## Key methods
 - **`maniphest.search`** — tasks. Constraints: `projects[]`, `statuses[]`,
   `assigned[]`, `authorPHIDs[]`, `priorities[]`, `query` (fulltext),
@@ -42,10 +48,13 @@ cursor:{after}}}`.
 
 ## Pattern
 ```python
-import os, json, urllib.parse, urllib.request, time
+import os, json, urllib.parse, urllib.request, time, sys
 BASE = "https://phabricator.wikimedia.org/api"
 TOK  = os.environ["PHABRICATOR_TOKEN"]          # provided to the task; never hardcode
-UA   = "WikimediaResearch/1.0 (you@example.org; collecting task data)"
+# Our identity: agent-tooling/settings/outbound-identity.json, Wikimedia entries
+# (Lodewijk, 2026-10-20). Keep this literal in sync; a test checks it.
+UA = ("WikimediaAnalysis/1.0 (research bot; https://github.com/lgelauff/wikimedia-analysis) "
+      f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}")
 def conduit(method, **params):
     params["api.token"] = TOK
     rows, after = [], None
@@ -61,7 +70,7 @@ def conduit(method, **params):
         res = d["result"]; rows += res["data"]
         after = res.get("cursor", {}).get("after")
         if not after: break
-        time.sleep(0.3)
+        time.sleep(1)   # Robot policy: >= 1 s between requests, one at a time
     return rows
 # open tasks in a project (resolve the project PHID first via project.search)
 tasks = conduit("maniphest.search",

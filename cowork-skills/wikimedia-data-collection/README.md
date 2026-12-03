@@ -22,8 +22,11 @@ permission model) and doesn't apply in Cowork.
 1. **API-first, never scrape.** If an API exposes the data, use it — don't parse
    article HTML (it's truncated/unstable and wastes the servers' rendering).
 2. **Identify yourself.** Wikimedia's User-Agent policy *requires* a descriptive
-   UA with contact + purpose; generic/empty UAs get blocked. Use:
-   `WikimediaResearch/1.0 (your@email; what you're doing)`.
+   UA (`<client>/<version> (<contact>) <library>/<version>`, bots say "bot");
+   generic/empty UAs get blocked. Ours, from
+   `agent-tooling/settings/outbound-identity.json`:
+   `WikimediaAnalysis/1.0 (research bot; https://github.com/lgelauff/wikimedia-analysis) Python-urllib/<version>`.
+   No e-mail address.
 3. **Be polite.** Honor pagination (`continue` / SPARQL `LIMIT/OFFSET` / Conduit
    cursors), respect rate limits, and on the Action API send **`maxlag=5`** so you
    back off automatically when the cluster is lagged. Add small delays in loops.

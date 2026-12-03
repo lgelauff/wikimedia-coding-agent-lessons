@@ -27,7 +27,7 @@
   ],
 
   "version": 1,
-  "updated": "2026-11-24",
+  "updated": "2026-12-03",
   "scope": "Data connectors + Wikimedia data/compute APIs + docs/tool hosts. Citation-only conference sites are deliberately excluded.",
   "enforced_by": "agent-tooling/policies/webfetch_mandated.py",
   "derived_from": {
@@ -602,7 +602,7 @@
       "protocol": "MediaWiki Action API (`/w/api.php`)",
       "sources": ["cowork-skills/wikimedia-data-collection/skills/mediawiki-action-api/SKILL.md", "agent-tooling/skills/source-connectors/references/wikimedia-apis.md"],
       "access_policy_ref": "mediawiki-action-api · governed by the Wikimedia Robot policy (wikitech, 2026-03-16): unauthenticated, 1 request at a time, under 5 req/s, gzip, honour 429 Retry-After; and Wikimedia APIs/Rate limits (mediawiki.org, 2026-10-15): 200 req/min with a compliant UA, 10 without, at most 3 concurrent. maxlag=5, descriptive UA, paginate on `continue`. robots.txt (Disallow /w/, /api/ for *) governs page crawling, not these documented API calls. wikimania.wikimedia.org added (Lodewijk, 2026-10-20: Wikimania API falls under Wikimedia policy)",
-      "verified": "2026-06"
+      "verified": "2026-11"
     },
     {
       "id": "wikidata-sparql",
@@ -613,7 +613,7 @@
       "protocol": "SPARQL over HTTPS",
       "sources": ["cowork-skills/wikimedia-data-collection/skills/wikidata-sparql/SKILL.md"],
       "access_policy_ref": "wikidata-sparql · 60s query timeout, rate-limited per agent, descriptive UA; Wikimedia Robot policy + Rate limits (see wikimedia-apis.md)",
-      "verified": "2026-06"
+      "verified": "2026-12"
     },
     {
       "id": "wikimedia-analytics",
@@ -624,7 +624,7 @@
       "protocol": "REST (`/api/rest_v1/metrics/...`)",
       "sources": ["cowork-skills/wikimedia-data-collection/skills/wikimedia-analytics-api/SKILL.md"],
       "access_policy_ref": "wikimedia-analytics-api · descriptive UA, no dashboard scraping",
-      "verified": "2026-06"
+      "verified": "2026-11"
     },
 
     {
@@ -733,6 +733,26 @@
       "verified": "2026-11",
       "paths": {
         "allow": ["/api/v4/*", "/robots.txt"]
+      }
+    },
+    {
+      "id": "wikimedia-ocr",
+      "service": "Wikimedia OCR (Toolforge/Cloud VPS tool): Tesseract engine only, images on upload.wikimedia.org only, 1 at a time, >=5 s apart, <=100 images a day unless a human approves more",
+      "kind": "connector",
+      "hosts": ["ocr.wmcloud.org"],
+      "host_suffixes": [],
+      "protocol": "REST (GET /api, JSON)",
+      "sources": [
+        "agent-tooling/skills/source-connectors/references/library.md"
+      ],
+      "access_policy_ref": "source-connectors §4 · Wikimedia community infrastructure. robots.txt (read 2026-12-03) Disallow: / for *, but the tool documents a public API at /api/doc; Lodewijk, 2026-12-03: only for documents on a Wikimedia domain",
+      "verified": "2026-12",
+      "paths": {
+        "allow": ["/api?*engine=tesseract*image=https%3A%2F%2Fupload.wikimedia.org%2F*",
+                  "/api?*image=https%3A%2F%2Fupload.wikimedia.org%2F*engine=tesseract*",
+                  "/api/models*", "/api/available_langs?engine=tesseract*", "/api/tesseract/*",
+                  "/api/doc", "/robots.txt"],
+        "deny": ["/api?*engine=google*", "/api?*engine=transkribus*"]
       }
     },
     {

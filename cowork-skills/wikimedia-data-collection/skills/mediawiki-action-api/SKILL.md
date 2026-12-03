@@ -30,6 +30,14 @@ Collecting many pages or revisions stays here.
 (auto-backoff when the cluster is lagged — retry after the returned wait), and a
 descriptive `User-Agent` header (required — see README).
 
+**Limits** (Wikimedia Robot policy, read 2026-11-24; Rate limits page, read 2026-10-20;
+the full set is in `agent-tooling/skills/source-connectors/references/wikimedia-apis.md`):
+- one request at a time, under 5 requests a second, unauthenticated;
+- 200 requests a minute with a compliant User-Agent, 10 without;
+- a request that takes over 1 s to serve: wait 5 s before the next;
+- on `429` wait the `Retry-After` delay; batch with `titles=A|B|C` and generators
+  instead of one request per page; bulk comes from dumps, not this API.
+
 ## The common collections
 - **Wikitext of a page:** `action=query&prop=revisions&rvprop=content&rvslots=main&titles=<Title>`
 - **Revision history:** `prop=revisions&rvprop=ids|timestamp|user|comment&rvlimit=max` (paginate via `continue`)
@@ -47,9 +55,12 @@ minimize round-trips. Add a small delay between pages.
 
 ## Minimal run (Python stdlib — no pip needed)
 ```python
-import urllib.parse, urllib.request, json, time
+import urllib.parse, urllib.request, json, time, sys
 API = "https://en.wikipedia.org/w/api.php"
-UA  = "WikimediaResearch/1.0 (you@example.org; collecting article metadata)"
+# Our identity: agent-tooling/settings/outbound-identity.json, Wikimedia entries
+# (Lodewijk, 2026-10-20). Keep this literal in sync; a test checks it.
+UA = ("WikimediaAnalysis/1.0 (research bot; https://github.com/lgelauff/wikimedia-analysis) "
+      f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}")
 def query(**params):
     params.update(format="json", formatversion=2, maxlag=5)
     out, cont = [], {}
@@ -60,7 +71,7 @@ def query(**params):
         d = json.load(urllib.request.urlopen(req, timeout=30))
         out.append(d.get("query", {}))
         if "continue" not in d: break
-        cont = d["continue"]; time.sleep(0.5)
+        cont = d["continue"]; time.sleep(1)   # well under 200/min, one at a time
     return out
 # e.g. category members → write deliverable to /outputs/
 pages = [p["title"] for r in query(list="categorymembers",
