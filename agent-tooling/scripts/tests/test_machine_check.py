@@ -33,6 +33,12 @@ def swap(pct, total=10240.0):
     return f"total = {total:.2f}M  used = {total * pct / 100:.2f}M  free = {total * (100 - pct) / 100:.2f}M  (encrypted)\n"
 
 
+def mp(pct):
+    """`memory_pressure -Q` as printed on the Mac (2026-12-03)."""
+    return ("The system has 8589934592 (524288 pages with a page size of 16384).\n"
+            f"System-wide memory free percentage: {pct}%\n")
+
+
 VM_STAT = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:        65536.\n"
            "Pages active:      1000.\nPages inactive:    32768.\nPages speculative: 32768.\n")  # 130k pages = 2 GiB
 
@@ -40,7 +46,7 @@ VM_STAT = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages fr
 class Fake(M.System):
     """Canned command output keyed by argv[0] (+ argv[1] where needed). Unlisted commands fail (None)."""
 
-    def __init__(self, tmp, *, swap_pct=40, pressure="1", device="en0", gateway="192.168.1.1",
+    def __init__(self, tmp, *, swap_pct=40, free_pct=40, pressure="1", device="en0", gateway="192.168.1.1",
                  ssid="HomeNet", listed=(), nwi="", free_disk_gib=100, ports=PORTS, mac=True,
                  route=True, meminfo=None):
         super().__init__(home=tmp, metered_file=Path(tmp) / "metered-networks.txt")
@@ -51,7 +57,10 @@ class Fake(M.System):
         self.cmds = {}
         if mac:
             self.cmds[("sysctl", "-n", "vm.swapusage")] = swap(swap_pct)
-            self.cmds[("sysctl", "-n", "kern.memorystatus_vm_pressure_level")] = pressure + "\n"
+            if free_pct is not None:
+                self.cmds[("memory_pressure", "-Q")] = mp(free_pct)
+            if pressure is not None:
+                self.cmds[("sysctl", "-n", "kern.memorystatus_vm_pressure_level")] = pressure + "\n"
             self.cmds[("vm_stat",)] = VM_STAT
             if route:
                 self.cmds[("route", "-n", "get", "default")] = \
@@ -83,19 +92,46 @@ class Base(unittest.TestCase):
         return Fake(self.tmp, **kw)
 
     def gate(self, kind, *args, **kw):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = M.main(["--gate", kind, *args], sysm=self.fake(**kw))
+        self.stderr = err.getvalue()
         return rc, out.getvalue()
 
 
 class TestMemory(Base):
     def test_swap_pressure_free_ram(self):
-        m = M.check_memory(self.fake(swap_pct=82, pressure="2"))
+        m = M.check_memory(self.fake(swap_pct=82, free_pct=27, pressure="2"))
+        self.assertEqual(m["free_pct"], 27.0)
         self.assertAlmostEqual(m["swap_pct"], 82.0, places=1)
         self.assertEqual(m["pressure"], "warn")
         self.assertAlmostEqual(m["free_ram_gib"], 2.0, places=2)
         self.assertAlmostEqual(m["swap_total_gib"], 10.0, places=2)
+
+    def test_memory_pressure_free_pct_parsing(self):
+        self.assertEqual(M.parse_memory_pressure(mp(30)), 30.0)
+        self.assertEqual(M.parse_memory_pressure("System-wide memory free percentage: 7.5%"), 7.5)
+        self.assertIsNone(M.parse_memory_pressure("The system has 8589934592 pages\n"))
+        self.assertIsNone(M.parse_memory_pressure(None))
+
+    def test_macos_without_swap_sysctl_still_reads_free_pct(self):
+        f = self.fake(free_pct=31)
+        del f.cmds[("sysctl", "-n", "vm.swapusage")]
+        m = M.check_memory(f)
+        self.assertEqual(m["free_pct"], 31.0)
+        self.assertIsNone(m["swap_pct"])
+
+    def test_unreadable_memory_pressure_is_unknown(self):
+        m = M.check_memory(self.fake(free_pct=None, pressure=None))
+        self.assertIsNone(m["free_pct"])
+        self.assertIsNone(m["pressure"])
+        self.assertIsNotNone(m["swap_pct"])
+
+    def test_linux_free_pct_is_available_over_total(self):
+        info = "MemTotal:  8388608 kB\nMemAvailable:    2097152 kB\n"
+        self.assertEqual(M.check_memory(self.fake(mac=False, meminfo=info))["free_pct"], 25.0)
+        self.assertIsNone(M.parse_meminfo("MemAvailable:    2097152 kB\n")[2])
+        self.assertIsNone(M.parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n")[2])
 
     def test_no_swap_configured_is_zero_percent(self):
         self.assertEqual(M.parse_swapusage("total = 0.00M  used = 0.00M  free = 0.00M")[0], 0.0)
@@ -111,6 +147,7 @@ class TestMemory(Base):
         m = M.check_memory(self.fake(mac=False))
         self.assertIsNone(m["swap_pct"])
         self.assertIsNone(m["free_ram_gib"])
+        self.assertIsNone(m["free_pct"])
 
 
 class TestConnection(Base):
@@ -205,16 +242,37 @@ class TestGate(Base):
     def test_big_transfer_ok_on_unmetered(self):
         self.assertEqual(self.gate("big-transfer")[0], 0)
 
-    def test_big_transfer_ignores_swap_stop_but_cautions(self):
-        self.assertEqual(self.gate("big-transfer", swap_pct=95)[0], 1)
+    def test_big_transfer_never_stops_on_memory_but_cautions(self):
+        self.assertEqual(self.gate("big-transfer", free_pct=5)[0], 1)
+        self.assertEqual(self.gate("big-transfer", pressure="4")[0], 1)
 
-    def test_heavy_local_stops_on_swap_over_90(self):
-        rc, out = self.gate("heavy-local", swap_pct=91)
+    def test_high_swap_with_free_memory_does_not_gate(self):
+        # The lesson's case: swap used/total at 88-97% while memory_pressure reports 26-32% free.
+        for kind in ("heavy-local", "big-transfer", "light"):
+            self.assertEqual(self.gate(kind, swap_pct=97, free_pct=26)[0], 0, kind)
+
+    def test_heavy_local_stops_below_free_floor(self):
+        rc, out = self.gate("heavy-local", free_pct=9)
         self.assertEqual(rc, 2)
-        self.assertIn("swap", out)
+        self.assertIn("free memory is 9.0% (< 10%)", out)
 
-    def test_heavy_local_swap_exactly_at_threshold_is_not_stop(self):
-        self.assertEqual(self.gate("heavy-local", swap_pct=90)[0], 1)
+    def test_free_floors_at_exact_threshold(self):
+        self.assertEqual(self.gate("heavy-local", free_pct=10)[0], 1)  # not < 10, but < 20
+        self.assertEqual(self.gate("heavy-local", free_pct=20)[0], 0)  # not < 20
+        self.assertEqual(self.gate("heavy-local", free_pct=19.9)[0], 1)
+
+    def test_critical_pressure_stops_heavy_local_and_no_gate(self):
+        rc, out = self.gate("heavy-local", pressure="4", free_pct=40)
+        self.assertEqual(rc, 2)
+        self.assertIn("pressure is critical", out)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(M.main([], sysm=self.fake(pressure="4")), 2)
+
+    def test_warn_pressure_cautions(self):
+        rc, out = self.gate("heavy-local", pressure="2", free_pct=40)
+        self.assertEqual(rc, 1)
+        self.assertIn("pressure is warn", out)
+        self.assertEqual(self.gate("light", pressure="2")[0], 1)
 
     def test_heavy_local_stops_on_low_disk(self):
         rc, out = self.gate("heavy-local", free_disk_gib=14.9)
@@ -224,22 +282,32 @@ class TestGate(Base):
     def test_heavy_local_ignores_connection(self):
         self.assertEqual(self.gate("heavy-local", gateway="172.20.10.1")[0], 0)
 
-    def test_caution_over_85(self):
-        self.assertEqual(self.gate("heavy-local", swap_pct=86)[0], 1)
-        self.assertEqual(self.gate("heavy-local", swap_pct=84)[0], 0)
-
     def test_light_never_stops(self):
-        rc, _ = self.gate("light", swap_pct=99, free_disk_gib=1, gateway="172.20.10.1")
+        rc, _ = self.gate("light", free_pct=2, pressure="4", free_disk_gib=1, gateway="172.20.10.1")
         self.assertEqual(rc, 1)  # caution only
         self.assertEqual(self.gate("light")[0], 0)
 
     def test_thresholds_are_flags(self):
-        self.assertEqual(self.gate("heavy-local", "--stop-swap-pct", "50", swap_pct=60)[0], 2)
+        self.assertEqual(self.gate("heavy-local", "--stop-free-pct", "50", free_pct=40)[0], 2)
         self.assertEqual(self.gate("heavy-local", "--min-free-disk-gib", "5", free_disk_gib=10)[0], 0)
-        self.assertEqual(self.gate("heavy-local", "--caution-swap-pct", "30", swap_pct=40)[0], 1)
+        self.assertEqual(self.gate("heavy-local", "--caution-free-pct", "50", free_pct=40)[0], 1)
+        self.assertEqual(self.gate("heavy-local", "--caution-free-pct", "5", free_pct=15)[0], 0)
+
+    def test_deprecated_swap_flags_are_accepted_noops(self):
+        rc, _ = self.gate("heavy-local", "--stop-swap-pct", "50", "--caution-swap-pct", "30", swap_pct=60)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.stderr.splitlines()), 1)
+        self.assertIn("--caution-swap-pct and --stop-swap-pct ignored (deprecated)", self.stderr)
+        self.gate("heavy-local")
+        self.assertEqual(self.stderr, "")
 
     def test_unreadable_memory_does_not_stop_heavy_local(self):
         self.assertEqual(self.gate("heavy-local", mac=False)[0], 0)
+        self.assertEqual(self.gate("heavy-local", free_pct=None, pressure=None, swap_pct=99)[0], 0)
+        f = self.fake()
+        f.cmds[("memory_pressure", "-Q")] = "unexpected output\n"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(M.main(["--gate", "heavy-local"], sysm=f), 0)
 
 
 class TestOutput(Base):
