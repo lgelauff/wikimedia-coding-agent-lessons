@@ -46,6 +46,8 @@ Usage:
     session_login.py --list              # profile names and their session files
     session_login.py --fixture <target>/<username>
                                          # sign in as a temporary fixture account
+    session_login.py --dev-login <target>/<username>
+                                         # sign in through a signed dev-login link
 
 Fixture accounts (staging-verify) are made by fixture_accounts.py, not listed in
 profiles.json. --fixture builds the profile from the user's pre-agreed
@@ -54,6 +56,29 @@ check_path and the optional fields above) plus the live entry in
 `fixtures/<target>.json`, and saves the session to
 `fixtures/<target>/<username>.state.json`. It refuses a target whose doc entry does not
 set "fixture_accounts": true, and a username that is not a live fixture account.
+
+Dev-login (staging-verify): some staging apps let a fixed set of test users sign in by
+opening a signed link, `/dev/login/<username>?token=<secret>`, instead of the real
+(often third-party OAuth) sign-in. The token is a per-user secret that works like a
+password, so it lives in the Keychain the same way (service from the doc, account =
+username). `--dev-login <target>/<username>` reads two docs the user wrote, both in
+$AGENT_SESSIONS_DIR:
+
+  staging-targets.json   the target's base_url; refused if its host is a production host
+                         or its first label does not match label_pattern
+  test-users.json        {"targets": {"<target>": {
+                            "login": {"kind": "dev-login",
+                                      "path": "/dev/login/{username}?token={secret}",
+                                      "keychain_service": "...",
+                                      "check_path": "/api/v1/session",
+                                      "check_user_field": "data.user.username",
+                                      "version_field": "data.gitVersion"},   (optional)
+                            "users": [{"username": "..."}, ...]}}}
+
+It opens the link without following the redirect, requires a 302/303 that stays on the
+target and sets a cookie, then requires `check_path` to answer JSON whose
+`check_user_field` equals the username. The session goes to
+`devlogin/<target>/<username>.state.json`. The link is never printed, not even on failure.
 
 Exit codes: 0 ok, 1 login or check failed, 2 configuration problem.
 
@@ -262,6 +287,148 @@ def _login(p: dict, name: str, out: pathlib.Path, *, get_password=keychain_passw
     return 0
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # surface the 3xx as an HTTPError instead
+        return None
+
+
+def _read_doc(name: str) -> dict:
+    f = sessions_dir() / name
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ConfigError(f"no {name} at {f}; the user writes it, not an agent")
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"{f} is not valid JSON: {e}")
+    if not isinstance(data, dict):
+        raise ConfigError(f"{f} must hold a JSON object")
+    return data
+
+
+def _dig(obj, dotted: str):
+    for part in dotted.split("."):
+        if not isinstance(obj, dict) or part not in obj:
+            return None
+        obj = obj[part]
+    return obj
+
+
+def dev_login_state_path(target: str, username: str) -> pathlib.Path:
+    return sessions_dir() / "devlogin" / target / f"{username}.state.json"
+
+
+def load_dev_login(spec: str) -> dict:
+    """Everything --dev-login needs, from the two user-written docs. Raises ConfigError."""
+    import re
+    target, sep, username = spec.partition("/")
+    if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", target or "") \
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", username or ""):
+        raise ConfigError("--dev-login takes <target>/<username> (letters, digits, _ . - only)")
+
+    targets = _read_doc("staging-targets.json")
+    entry = (targets.get("targets") or {}).get(target)
+    if not isinstance(entry, dict):
+        raise ConfigError(f"target {target!r} is not in the pre-agreed staging-targets.json")
+    base = _check_url({"base_url": entry.get("base_url", ""), "login_path": "-", "account": "-",
+                       "keychain_service": "-", "check_path": "-"}, f"target {target!r}")["base_url"]
+    host = (urllib.parse.urlparse(base).hostname or "").lower()
+    prod = {h.lower() for h in targets.get("production_hosts", []) if isinstance(h, str)}
+    if host in prod:
+        raise ConfigError(f"target {target!r} points at a production host; refused")
+    pat = targets.get("label_pattern")
+    if pat and not re.search(pat, host.split(".")[0]):
+        raise ConfigError(f"target {target!r}: host label does not match label_pattern; refused")
+
+    users_doc = _read_doc("test-users.json")
+    t = (users_doc.get("targets") or {}).get(target)
+    if not isinstance(t, dict):
+        raise ConfigError(f"target {target!r} is not in test-users.json")
+    lg = t.get("login")
+    if not isinstance(lg, dict) or lg.get("kind") != "dev-login":
+        raise ConfigError(f"test-users.json: {target!r} has no login block of kind dev-login")
+    missing = [k for k in ("path", "keychain_service", "check_path", "check_user_field") if not lg.get(k)]
+    if missing:
+        raise ConfigError(f"test-users.json: {target!r} login block is missing: {', '.join(missing)}")
+    path = lg["path"]
+    if not path.startswith("/") or "{username}" not in path or "{secret}" not in path:
+        raise ConfigError("test-users.json: login path must start with / and contain {username} and {secret}")
+    if not str(lg["check_path"]).startswith("/"):
+        raise ConfigError("test-users.json: check_path must start with /")
+    names = [u.get("username") for u in t.get("users", []) if isinstance(u, dict)]
+    if username not in names:
+        raise ConfigError(f"{username!r} is not a listed test user for {target!r} (have: {', '.join(map(str, names)) or 'none'})")
+    return {"target": target, "username": username, "base_url": base, "host": host,
+            "path": path, "keychain_service": lg["keychain_service"],
+            "check_path": lg["check_path"], "check_user_field": lg["check_user_field"],
+            "version_field": lg.get("version_field")}
+
+
+def login_dev(spec: str, *, get_secret=keychain_password) -> int:
+    c = load_dev_login(spec)
+    secret = get_secret(c["keychain_service"], c["username"])
+    if not secret:
+        print(f"fail: no Keychain item for service {c['keychain_service']!r}, account {c['username']!r}. "
+              f"Store it in your own terminal: security add-generic-password -U "
+              f"-s {c['keychain_service']} -a {c['username']} -w", file=sys.stderr)
+        return 2
+    url = c["base_url"] + c["path"].format(username=urllib.parse.quote(c["username"], safe=""),
+                                            secret=urllib.parse.quote(secret, safe=""))
+    del secret
+
+    jar = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), _NoRedirect())
+    try:
+        with op.open(urllib.request.Request(url), timeout=TIMEOUT_S) as r:
+            code, location = r.status, None
+    except urllib.error.HTTPError as e:
+        code, location = e.code, e.headers.get("Location")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        print(f"fail: could not reach the dev-login route ({type(e).__name__})", file=sys.stderr)
+        return 1
+    finally:
+        del url
+
+    hint = {403: "wrong token (the route is on)", 404: "route off, or unknown user",
+            429: "rate-limited; wait before trying again"}.get(code, "")
+    if code not in (302, 303):
+        print(f"fail: dev-login answered HTTP {code}{' — ' + hint if hint else ''}; "
+              f"expected a redirect. Not retrying.", file=sys.stderr)
+        return 1
+    dest = urllib.parse.urlparse(urllib.parse.urljoin(c["base_url"] + "/", location or ""))
+    if (dest.hostname or "").lower() != c["host"]:
+        print("fail: dev-login redirected off the target host; session not saved", file=sys.stderr)
+        return 1
+    if not any(True for _ in jar):
+        print("fail: dev-login redirected but set no cookie", file=sys.stderr)
+        return 1
+
+    try:
+        with op.open(urllib.request.Request(c["base_url"] + c["check_path"],
+                                            headers={"Accept": "application/json"}), timeout=TIMEOUT_S) as r:
+            answer = json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as e:
+        print(f"fail: signed in, but {c['check_path']} answered HTTP {e.code}; session not saved", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        print(f"fail: signed in, but the check request failed ({type(e).__name__}); session not saved",
+              file=sys.stderr)
+        return 1
+    except json.JSONDecodeError:
+        print(f"fail: {c['check_path']} did not answer JSON; session not saved", file=sys.stderr)
+        return 1
+    if _dig(answer, c["check_user_field"]) != c["username"]:
+        print(f"fail: {c['check_path']} does not show {c['username']} as signed in; session not saved",
+              file=sys.stderr)
+        return 1
+
+    out = dev_login_state_path(c["target"], c["username"])
+    _write_private(out, _storage_state(jar, c["host"]))
+    version = _dig(answer, c["version_field"]) if c.get("version_field") else None
+    vtxt = f"; version {version}" if isinstance(version, str) and len(version) <= 64 else ""
+    print(f"ok: {c['username']} signed in on {c['target']}{vtxt}; session saved to {out} (mode 600)")
+    return 0
+
+
 def check(name: str) -> int:
     p = load_profile(name)
     has_key = keychain_has(p["keychain_service"], p["account"])
@@ -291,8 +458,12 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--check", metavar="PROFILE", help="report what is in place, without values or network")
     g.add_argument("--list", action="store_true", help="list profiles and their session files")
     g.add_argument("--fixture", metavar="TARGET/USERNAME", help="sign in as a temporary fixture account")
+    g.add_argument("--dev-login", metavar="TARGET/USERNAME",
+                   help="sign in through a staging app's signed dev-login link")
     a = ap.parse_args(argv)
     try:
+        if a.dev_login:
+            return login_dev(a.dev_login)
         if a.list:
             return list_profiles()
         if a.check:

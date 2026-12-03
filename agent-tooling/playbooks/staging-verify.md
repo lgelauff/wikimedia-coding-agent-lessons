@@ -333,6 +333,18 @@ Keychain or a real staging host, so confirm the first real fixture sign-in befor
 run. session-login's sign-in posts JSON; an app whose login is an HTML form needs the
 probe to sign in through the page with `fill()` instead.
 
+**Dev-login users** (added 2026-12-03, tested offline only). When the app's real sign-in is
+a third-party OAuth flow, driving it would leave the test environment. An app may instead
+offer a fixed set of test users behind a signed link (`/dev/login/<user>?token=<HMAC>`).
+`session_login.py --dev-login <target>/<username>` signs in that way. Its settings come from
+`test-users.json`, which the user writes beside the targets doc: the login path template,
+Keychain service, `check_path` and `check_user_field`, and the users the agent may act as.
+Each token sits in the Keychain (account = username), and the target must still pass the
+targets doc's production-host and label checks. These users are not purpose-made in the
+fixture sense: they are shared, already exist, and may carry state from earlier checks
+(joined consultations, votes). The plan says which state each test needs and how it was
+checked. The OAuth sign-in itself is then not covered by the run; say so in the report.
+
 Refuse outright, whatever the approval, any check that would:
 - reach a real person (an email, a notification, a message, a mention, a page they watch);
 - write to a production system the staging host talks to (a shared mail relay, a

@@ -74,6 +74,13 @@ Use the session-login skill with a profile listed under the target's `accounts`:
 Open the browser with the saved storage state; check the signed-in name and role match the
 doc. One refused login, then stop.
 
+Where the real sign-in would leave the test environment (third-party OAuth) and the app has a
+signed dev-login route, sign in with a user listed in the user's `test-users.json` instead:
+```bash
+/usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" --dev-login <target>/<username>
+```
+Record the real sign-in flow as not covered by the run.
+
 **Fixture accounts** (only where the doc sets `fixture_accounts: true`) are temporary:
 created in the setup, retired in the same run's teardown. Follow the playbook's storage
 table:

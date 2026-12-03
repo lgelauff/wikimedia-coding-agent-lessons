@@ -60,6 +60,16 @@ Temporary fixture accounts made by `fixture_accounts.py` (staging-verify) sign i
 `session_login.py --fixture <target>/<username>` instead; their profile comes from the
 pre-agreed targets doc and the fixtures file, not from `profiles.json`.
 
+**Dev-login** (a staging app whose fixed test users sign in through a signed link,
+`/dev/login/<user>?token=…`, instead of a third-party OAuth sign-in) uses
+`session_login.py --dev-login <target>/<username>`. The user writes `test-users.json` beside
+the targets doc (login path, Keychain service, `check_path`, `check_user_field`, the users)
+and stores each user's token in the Keychain, account = username. The link works as a
+password: it is never printed, pasted or opened through the browser tools. The script opens
+it without following the redirect, checks the session names that user, and saves it to
+`devlogin/<target>/<username>.state.json`. A 403 is a wrong token, a 404 a route that is off
+or a user the app does not know; one failure, then stop (the route is rate-limited).
+
 Then open the browser with the saved state, for example in Playwright:
 `browser.new_context(storage_state="~/.config/agent-sessions/<profile>.state.json")`
 (expand `~` first). Never print, cat, copy or paste the state file; it holds the cookie.
