@@ -345,6 +345,14 @@ fixture sense: they are shared, already exist, and may carry state from earlier 
 (joined consultations, votes). The plan says which state each test needs and how it was
 checked. The OAuth sign-in itself is then not covered by the run; say so in the report.
 
+**Standing sign-in permission.** A dev-login sign-in writes on a shared target: it creates
+or updates that user's participant row. It therefore needs approval unless the target's
+entry in `test-users.json` carries a `standing_permission` block with `"sign_in": true`. The
+user writes that block, never an agent, so it counts as written-down standing permission. It
+covers signing up or signing in as a listed user on that target, and nothing else: every
+write after sign-in (joining, consenting, voting) still needs per-item approval typed in the
+session.
+
 Refuse outright, whatever the approval, any check that would:
 - reach a real person (an email, a notification, a message, a mention, a page they watch);
 - write to a production system the staging host talks to (a shared mail relay, a
