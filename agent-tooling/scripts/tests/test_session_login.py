@@ -131,7 +131,10 @@ DEV_COOKIE = "devsession-cookie-value-789"
 
 
 class _DevApp(http.server.BaseHTTPRequestHandler):
-    redirect_to = "/"  # tests override to probe off-host redirects
+    redirect_to = "/"      # tests override to probe off-host redirects
+    status = 302           # tests set 200 to probe "answered but did not redirect"
+    set_cookie = True      # tests clear it to probe "redirected but set no cookie"
+    session_user = None    # tests set it to probe "the session names someone else"
 
     def log_message(self, *a):
         pass
@@ -147,13 +150,16 @@ class _DevApp(http.server.BaseHTTPRequestHandler):
                 self.send_response(403)
                 self.end_headers()
                 return
-            self.send_response(302)
+            self.send_response(type(self).status)
             self.send_header("Location", type(self).redirect_to)
-            self.send_header("Set-Cookie", f"session={DEV_COOKIE}.{user}; Path=/; HttpOnly")
+            if type(self).set_cookie:
+                self.send_header("Set-Cookie", f"session={DEV_COOKIE}.{user}; Path=/; HttpOnly")
             self.end_headers()
         elif self.path == "/api/v1/session":
             cookie = self.headers.get("Cookie") or ""
             user = cookie.rsplit(".", 1)[-1] if DEV_COOKIE in cookie else None
+            if user and type(self).session_user:
+                user = type(self).session_user
             data = {"state": "authenticated" if user else "anonymous", "gitVersion": "abc1234"}
             if user:
                 data["user"] = {"username": user}
@@ -168,7 +174,8 @@ class _DevApp(http.server.BaseHTTPRequestHandler):
 
 class DevLoginTests(unittest.TestCase):
     def setUp(self):
-        _DevApp.redirect_to = "/"
+        _DevApp.redirect_to, _DevApp.status = "/", 302
+        _DevApp.set_cookie, _DevApp.session_user = True, None
         self.srv = http.server.HTTPServer(("127.0.0.1", 0), _DevApp)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.tmp = tempfile.TemporaryDirectory()
@@ -265,6 +272,128 @@ class DevLoginTests(unittest.TestCase):
         rc, _, err = self._run("stg/dev-user-1", token=None)
         self.assertEqual(rc, 2)
         self.assertIn("security add-generic-password", err)
+
+    # The next three are the guards mutation testing showed untested (review defect 8).
+
+    def test_session_naming_another_user_is_refused(self):
+        _DevApp.session_user = "dev-user-2"
+        rc, _, err = self._run("stg/dev-user-1")
+        self.assertEqual(rc, 1)
+        self.assertIn("does not show dev-user-1", err)
+        self.assertFalse(self._state("dev-user-1").exists())
+
+    def test_answer_without_redirect_is_refused(self):
+        _DevApp.status = 200
+        rc, _, err = self._run("stg/dev-user-1")
+        self.assertEqual(rc, 1)
+        self.assertIn("HTTP 200", err)
+        self.assertIn("expected a redirect", err)
+        self.assertFalse(self._state("dev-user-1").exists())
+
+    def test_redirect_without_cookie_is_refused(self):
+        _DevApp.set_cookie = False
+        rc, _, err = self._run("stg/dev-user-1")
+        self.assertEqual(rc, 1)
+        self.assertIn("set no cookie", err)
+        self.assertFalse(self._state("dev-user-1").exists())
+
+    def test_default_label_pattern_applies_when_doc_has_none(self):
+        # Review defect 5: with no label_pattern in the doc there used to be no check at all.
+        self._write_targets(label_pattern=None)
+        rc, _, err = self._run("stg/dev-user-1")
+        self.assertEqual(rc, 2)
+        self.assertIn("label_pattern", err)
+
+    def test_invalid_url_error_never_prints_the_link(self):
+        import http.client
+        from unittest import mock
+
+        def boom(self_, req, *a, **k):
+            raise http.client.InvalidURL(f"bad url {req.full_url}")
+        with mock.patch.object(sl.urllib.request.OpenerDirector, "open", boom):
+            rc, out, err = self._run("stg/dev-user-1")
+        self.assertEqual(rc, 1)
+        self.assertIn("InvalidURL", err)
+        self.assertNotIn(TOKEN, out + err)
+
+
+class TargetTests(unittest.TestCase):
+    """Profile sign-in with --target, and the read-only --check-target report (defect 6)."""
+
+    def setUp(self):
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), _App)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name) / "sessions"
+        self.dir.mkdir()
+        self._old_env = os.environ.get("AGENT_SESSIONS_DIR")
+        os.environ["AGENT_SESSIONS_DIR"] = str(self.dir)
+        self.base = f"http://127.0.0.1:{self.srv.server_port}"
+        (self.dir / "profiles.json").write_text(json.dumps({"demo": {
+            "base_url": self.base, "login_path": "/admin/login", "account": "agent@example.org",
+            "keychain_service": "agent-demo", "check_path": "/api/check"}}))
+        self.write(accounts=[{"profile": "demo", "role": "participant", "purpose": "agent testing"}])
+
+    def write(self, production=(), **entry):
+        doc = {"production_hosts": list(production), "label_pattern": "^(127|staging)$",
+               "targets": {"stg": dict({"base_url": self.base}, **entry)}}
+        (self.dir / "staging-targets.json").write_text(json.dumps(doc))
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        if self._old_env is None:
+            os.environ.pop("AGENT_SESSIONS_DIR", None)
+        else:
+            os.environ["AGENT_SESSIONS_DIR"] = self._old_env
+        self.tmp.cleanup()
+
+    def _main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = sl.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_listed_profile_on_the_target_signs_in(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = sl.login("demo", target="stg", get_password=lambda s, a: PASSWORD)
+        self.assertEqual(rc, 0, err.getvalue())
+
+    def test_profile_not_listed_under_accounts_is_refused(self):
+        self.write(accounts=[{"profile": "someone-else"}])
+        with self.assertRaisesRegex(sl.TargetRefused, "not listed under accounts"):
+            sl.login("demo", target="stg", get_password=lambda s, a: PASSWORD)
+        self.assertFalse((self.dir / "demo.state.json").exists())
+
+    def test_profile_on_another_host_is_refused(self):
+        self.write(accounts=["demo"], base_url="https://staging.example.org")
+        with self.assertRaisesRegex(sl.TargetRefused, "not on target"):
+            sl.login("demo", target="stg", get_password=lambda s, a: PASSWORD)
+
+    def test_profile_on_a_production_host_is_refused_even_without_target(self):
+        self.write(production=["127.0.0.1"], accounts=["demo"])
+        with self.assertRaisesRegex(sl.TargetRefused, "production"):
+            sl.login("demo", get_password=lambda s, a: PASSWORD)
+
+    def test_target_flag_needs_a_profile(self):
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                sl.main(["--check-target", "stg", "--target", "stg"])
+
+    def test_check_target_report_is_read_only_and_says_refused(self):
+        rc, out, _ = self._main("--check-target", "stg")
+        self.assertEqual(rc, 0)
+        self.assertIn("target stg: ok", out)
+        self.assertIn("demo (role participant; purpose agent testing)", out)
+        self.assertIn("kind            shared", out)
+        self.write(production=["127.0.0.1"])
+        rc, out, _ = self._main("--check-target", "stg")
+        self.assertEqual(rc, 1)
+        self.assertIn("REFUSED", out)
+        rc, _, err = self._main("--check-target", "nope")
+        self.assertEqual(rc, 1)
+        self.assertFalse(any(self.dir.glob("*.state.json")))
 
 
 if __name__ == "__main__":
