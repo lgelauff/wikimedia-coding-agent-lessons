@@ -400,7 +400,9 @@ def run(p: dict) -> int:
                 rec["ok"] = False
                 rec["error"] = f"COULD-NOT-RUN: {state['left']}"
             log["steps"].append(rec)
-            print(f"[{'PASS' if rec['ok'] else 'FAIL'}] {i} {op} {rec.get('name') or ''}"
+            # Fallback label: the op's own value (selector, path, check), never a typed "value".
+            label = rec.get("name") or str(s[op])[:60]
+            print(f"[{'PASS' if rec['ok'] else 'FAIL'}] {i} {op} {label}"
                   + (f" — {rec['error']}" if rec.get("error") else ""))
             if state["left"]:
                 rc = 3
