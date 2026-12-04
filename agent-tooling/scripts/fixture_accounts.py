@@ -16,8 +16,13 @@ purpose-made accounts the user creates:
           inside the probe's own process: `fill(page, selector, target, username)`.
   retire  deletes the Keychain item and the session file and marks the entry retired.
           Removing the account in the app is a UI step the agent does first; say so
-          with --app-removed, or the entry stays listed as a leftover.
+          with --app-removed, or the entry stays a LEFTOVER: it keeps its slot under
+          fixture_max and `list` flags it. Run `retire --app-removed` again on a leftover
+          once the app account is gone. A username is never reused, retired or not.
   list    the entries for a target, live first. Never a value.
+
+The target must pass session_login.check_target (step 0: pre-agreed, not production,
+staging label) before anything is created or filled.
 
 Files, all under $AGENT_SESSIONS_DIR (default ~/.config/agent-sessions):
   staging-targets.json     the user's pre-agreed targets doc. READ ONLY here: an entry is
@@ -90,17 +95,12 @@ def load_target(target: str) -> dict:
     """The target's entry in the user's pre-agreed doc; refuses unless fixtures are allowed."""
     if not NAME_RE.match(target):
         raise ConfigError(f"target name {target!r} must match {NAME_RE.pattern}")
-    doc = _sl.sessions_dir() / "staging-targets.json"
     try:
-        data = json.loads(doc.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise ConfigError(f"no pre-agreed targets doc at {doc}; the user writes it, not an agent")
-    except json.JSONDecodeError as e:
-        raise ConfigError(f"{doc} is not valid JSON: {e}")
-    targets = data.get("targets", {}) if isinstance(data, dict) else {}
-    entry = targets.get(target)
-    if not isinstance(entry, dict):
-        raise Refused(f"target {target!r} is not in the pre-agreed targets doc")
+        entry = _sl.check_target(target)["entry"]  # step 0: same check as every sign-in path
+    except _sl.TargetRefused as e:
+        raise Refused(str(e))
+    except _sl.ConfigError as e:
+        raise ConfigError(str(e))
     if entry.get("fixture_accounts") is not True:
         raise Refused(f"target {target!r} does not allow fixture accounts (fixture_accounts is not true)")
     return entry
@@ -114,7 +114,15 @@ def load_entries(target: str) -> list[dict]:
         data = json.loads(f.read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         raise ConfigError(f"{f} is not valid JSON: {e}")
-    return list(data.get("accounts", []))
+    accounts = data.get("accounts", []) if isinstance(data, dict) else None
+    if not isinstance(accounts, list) or not all(isinstance(e, dict) and "username" in e for e in accounts):
+        raise ConfigError(f"{f} must hold {{\"accounts\": [{{\"username\": ...}}, ...]}}")
+    return list(accounts)
+
+
+def is_leftover(e: dict) -> bool:
+    """Retired here, but nobody confirmed the account is gone from the app."""
+    return bool(e.get("retired_at")) and not e.get("app_removed")
 
 
 def save_entries(target: str, entries: list[dict]) -> None:
@@ -149,13 +157,17 @@ def new(target: str, label: str, *, role: str = "lowest", run: str = "",
         raise ConfigError(f"label {label!r} must match {LABEL_RE.pattern}")
     username = f"agent-test-{(today or _dt.date.today()).strftime('%Y%m%d')}-{label}"
     entries = load_entries(target)
-    live = [e for e in entries if not e.get("retired_at")]
-    if any(e["username"] == username for e in live):
-        raise Refused(f"{username} is already live on {target}; retire it or use another label")
+    if any(e["username"] == username for e in entries):
+        # Never reuse a username, even a retired one: an app account under that name may
+        # still exist, and the new run would inherit its state.
+        raise Refused(f"{username} was already used on {target}; use another label")
+    # Leftovers (retired here, not confirmed gone from the app) still occupy a slot.
+    held = [e for e in entries if not e.get("retired_at") or is_leftover(e)]
     cap = entry.get("fixture_max", DEFAULT_MAX)
-    if len(live) >= cap:
-        raise Refused(f"{target} already has {len(live)} live fixture accounts (fixture_max {cap}); "
-                      f"retire leftovers first")
+    if len(held) >= cap:
+        raise Refused(f"{target} already has {len(held)} live or leftover fixture accounts "
+                      f"(fixture_max {cap}); remove leftovers in the app, then "
+                      f"`retire --app-removed`")
     service = keychain_service(target)
     password = secrets.token_urlsafe(PASSWORD_BYTES)
     ok = store(service, username, password)
@@ -196,9 +208,19 @@ def retire(target: str, username: str, *, app_removed: bool = False, delete=keyc
     if not NAME_RE.match(target):
         raise ConfigError(f"target name {target!r} must match {NAME_RE.pattern}")
     entries = load_entries(target)
+    leftover = [e for e in entries if e["username"] == username and is_leftover(e)]
+    if leftover and app_removed:
+        # A leftover whose app account was removed later: record that, nothing else to do.
+        leftover[0]["app_removed"] = True
+        leftover[0]["app_removed_at"] = _now()
+        save_entries(target, entries)
+        print(f"ok: {username} on {target} marked removed from the app")
+        return 0
     match = [e for e in entries if e["username"] == username and not e.get("retired_at")]
     if not match:
-        print(f"fail: {username} is not a live fixture account on {target}", file=sys.stderr)
+        why = ("already retired; it is a LEFTOVER until you remove it in the app and pass "
+               "--app-removed" if leftover else "not a live fixture account")
+        print(f"fail: {username} on {target}: {why}", file=sys.stderr)
         return 1
     e = match[0]
     deleted = delete(e["keychain_service"], username)
@@ -228,7 +250,7 @@ def list_entries(target: str) -> int:
         elif e.get("app_removed"):
             state = "retired"
         else:
-            state = "retired locally; app account may remain"
+            state = "LEFTOVER: retired locally; app account may remain"
         print(f"{e['username']}\t{e['email']}\t{e.get('role', '')}\trun={e.get('run', '')}\t{state}")
     if not entries:
         print(f"no fixture accounts recorded for {target}")

@@ -81,8 +81,10 @@ class _Base(unittest.TestCase):
         self._env.stop()
         self.tmp.cleanup()
 
-    def write_targets(self, targets):
-        (self.dir / "staging-targets.json").write_text(json.dumps({"targets": targets}))
+    def write_targets(self, targets, **doc):
+        # No label_pattern by default: the playbook's default applies (sandbox1, staging pass).
+        doc["targets"] = targets
+        (self.dir / "staging-targets.json").write_text(json.dumps(doc))
 
     def new(self, label="facilitator2", target="sandbox1"):
         return run(fa.new, target, label, role="participant", run="r1", today=DAY, store=self.kc.store)
@@ -216,6 +218,78 @@ class FillRetireTests(_Base):
         run(fa.retire, "sandbox1", "agent-test-20261129-a1", app_removed=True, delete=self.kc.delete)
         self.assertEqual(self.new("a3")[0], 0)
 
+    def test_leftover_keeps_its_slot_and_is_flagged(self):
+        # Review defect 7: retire without --app-removed used to free the slot silently.
+        self.new("a1")
+        self.new("a2")
+        run(fa.retire, "sandbox1", "agent-test-20261129-a1", delete=self.kc.delete)
+        code, _, _ = self.new("a3")
+        self.assertIsInstance(code, fa.Refused)
+        self.assertIn("leftover", str(code))
+        _, out, _ = run(fa.list_entries, "sandbox1")
+        self.assertIn("LEFTOVER", out)
+
+    def test_leftover_can_be_marked_app_removed_later(self):
+        self.new("a1")
+        self.new("a2")
+        user = "agent-test-20261129-a1"
+        run(fa.retire, "sandbox1", user, delete=self.kc.delete)
+        code, out, _ = run(fa.retire, "sandbox1", user, app_removed=True, delete=self.kc.delete)
+        self.assertEqual(code, 0)
+        self.assertIn("marked removed", out)
+        _, out, _ = run(fa.list_entries, "sandbox1")
+        self.assertNotIn("LEFTOVER", out)
+        self.assertEqual(self.new("a3")[0], 0)                # the slot is free again
+        # a leftover is not retired twice without --app-removed
+        run(fa.retire, "sandbox1", "agent-test-20261129-a2", delete=self.kc.delete)
+        code, _, err = run(fa.retire, "sandbox1", "agent-test-20261129-a2", delete=self.kc.delete)
+        self.assertEqual(code, 1)
+        self.assertIn("LEFTOVER", err)
+
+    def test_username_is_never_reused_even_after_retirement(self):
+        self.new()
+        run(fa.retire, "sandbox1", USER, app_removed=True, delete=self.kc.delete)
+        code, _, _ = self.new()
+        self.assertIsInstance(code, fa.Refused)
+        self.assertIn("already used", str(code))
+
+    def test_fixtures_file_that_is_not_an_object_is_a_config_error(self):
+        f = fa.fixtures_file("sandbox1")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("[]")
+        code, _, _ = self.new()
+        self.assertIsInstance(code, fa.ConfigError)
+
+
+class StepZeroTests(_Base):
+    """Review defects 5/6: fixtures used to skip the production and label checks."""
+
+    def test_production_host_is_refused_for_new_and_fill(self):
+        self.write_targets(self.targets, production_hosts=["sandbox1.example.org"])
+        code, _, _ = self.new()
+        self.assertIsInstance(code, fa.Refused)
+        self.assertIn("production", str(code))
+        self.assertEqual(self.kc.items, {})
+
+    def test_also_in_env_production_host_is_refused(self):
+        t = {"sandbox1": dict(self.targets["sandbox1"], also_in_env=["api.example.org"])}
+        self.write_targets(t, production_hosts=["api.example.org"])
+        self.assertIsInstance(self.new()[0], fa.Refused)
+
+    def test_default_label_pattern_applies_when_doc_has_none(self):
+        self.write_targets({"prod1": {"base_url": "https://www.example.org", "fixture_accounts": True}})
+        code, _, _ = self.new(target="prod1")
+        self.assertIsInstance(code, fa.Refused)
+        self.assertIn("label_pattern", str(code))
+
+    def test_a_later_label_counts_but_the_tld_does_not(self):
+        self.assertTrue(sl.staging_label_ok("app.staging.example.org", sl.DEFAULT_LABEL_PATTERN))
+        self.assertTrue(sl.staging_label_ok("test2.example.org", sl.DEFAULT_LABEL_PATTERN))
+        self.assertFalse(sl.staging_label_ok("example.dev", sl.DEFAULT_LABEL_PATTERN))
+        self.assertFalse(sl.staging_label_ok("www.example.org", sl.DEFAULT_LABEL_PATTERN))
+        self.assertFalse(sl.staging_label_ok("staging", sl.DEFAULT_LABEL_PATTERN))
+        self.assertFalse(sl.staging_label_ok("staging-prod.example.org", sl.DEFAULT_LABEL_PATTERN))
+
 
 class _App(http.server.BaseHTTPRequestHandler):
     password = None
@@ -248,9 +322,10 @@ class SessionLoginFixtureTests(_Base):
         super().setUp()
         self.srv = http.server.HTTPServer(("127.0.0.1", 0), _App)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.write_targets({"local1": {
+        self.local1 = {"local1": {
             "base_url": f"http://127.0.0.1:{self.srv.server_port}", "fixture_accounts": True,
-            "fixture_login": {"login_path": "/login", "check_path": "/api/me"}}})
+            "fixture_login": {"login_path": "/login", "check_path": "/api/me"}}}
+        self.write_targets(self.local1, label_pattern="^127$")
 
     def tearDown(self):
         self.srv.shutdown()
@@ -280,10 +355,24 @@ class SessionLoginFixtureTests(_Base):
         run(fa.retire, "local1", USER, app_removed=True, delete=self.kc.delete)
         code, _, _ = run(sl.login_fixture, f"local1/{USER}", get_password=self.kc.get)
         self.assertIsInstance(code, sl.ConfigError)
-        self.write_targets({"local1": {"base_url": "https://x.example.org", "fixture_accounts": True}})
+        self.write_targets({"local1": {"base_url": "https://staging.example.org", "fixture_accounts": True}})
         self.new("b1", target="local1")
         code, _, _ = run(sl.login_fixture, "local1/agent-test-20261129-b1", get_password=self.kc.get)
         self.assertIsInstance(code, sl.ConfigError)
+        self.assertIn("fixture_login", str(code))
+
+    def test_fixture_login_refuses_a_target_that_became_production(self):
+        # The account was made while the target was fine; the sign-in checks step 0 again.
+        self.assertEqual(self.new(target="local1")[0], 0)
+        _App.password = self.password("local1")
+        self.write_targets(self.local1, label_pattern="^127$", production_hosts=["127.0.0.1"])
+        code, _, _ = run(sl.login_fixture, f"local1/{USER}", get_password=self.kc.get)
+        self.assertIsInstance(code, sl.ConfigError)
+        self.assertIn("production", str(code))
+        self.write_targets(self.local1)                       # default label pattern: 127.0.0.1 fails
+        code, _, _ = run(sl.login_fixture, f"local1/{USER}", get_password=self.kc.get)
+        self.assertIn("label_pattern", str(code))
+        self.assertFalse(fa.state_path("local1", USER).exists())
 
 
 if __name__ == "__main__":

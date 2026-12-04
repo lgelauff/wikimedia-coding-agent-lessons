@@ -42,12 +42,22 @@ The user stores the password once, in their own terminal (prompts, no echo):
 
 Usage:
     session_login.py <profile>           # log in, verify, save session
+    session_login.py <profile> --target <target>
+                                         # the same, after staging-verify's step 0 for <target>
     session_login.py --check <profile>   # is everything in place? (no network, no values)
+    session_login.py --check-target <target>
+                                         # step-0 report for a staging target (no network)
     session_login.py --list              # profile names and their session files
     session_login.py --fixture <target>/<username>
                                          # sign in as a temporary fixture account
     session_login.py --dev-login <target>/<username>
                                          # sign in through a signed dev-login link
+
+Step 0 (staging-verify), one function for every path (check_target): the target is in the
+user's staging-targets.json, its base_url is https, neither it nor an also_in_env host is in
+production_hosts, and some host label other than the top-level domain matches
+label_pattern (default DEFAULT_LABEL_PATTERN below). --fixture, --dev-login and
+<profile> --target all run it; a plain <profile> sign-in still refuses a production host.
 
 Fixture accounts (staging-verify) are made by fixture_accounts.py, not listed in
 profiles.json. --fixture builds the profile from the user's pre-agreed
@@ -64,8 +74,7 @@ password, so it lives in the Keychain the same way (service from the doc, accoun
 username). `--dev-login <target>/<username>` reads two docs the user wrote, both in
 $AGENT_SESSIONS_DIR:
 
-  staging-targets.json   the target's base_url; refused if its host is a production host
-                         or its first label does not match label_pattern
+  staging-targets.json   the target's base_url; refused unless step 0 holds (above)
   test-users.json        {"targets": {"<target>": {
                             "login": {"kind": "dev-login",
                                       "path": "/dev/login/{username}?token={secret}",
@@ -91,6 +100,7 @@ import http.cookiejar
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import urllib.error
@@ -111,6 +121,86 @@ def state_path(profile: str) -> pathlib.Path:
 
 class ConfigError(Exception):
     pass
+
+
+class TargetRefused(ConfigError):
+    """The target fails a step-0 check (not pre-agreed, production, label, account)."""
+
+
+# The playbook's default; the targets doc may override it with "label_pattern".
+DEFAULT_LABEL_PATTERN = r"^(staging|stage|test|dev|qa|sandbox|preview)[0-9-]*$"
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def staging_label_ok(host: str, pattern: str) -> bool:
+    """True if ANY dot-separated label of `host`, not counting the top-level domain, matches.
+
+    `test2.example.org` and `app.staging.example.org` pass the default; `example.dev` does
+    not (only the TLD says dev), and neither does a bare `localhost` (it has no label
+    besides the last one).
+    """
+    labels = host.lower().split(".")[:-1]
+    return any(re.search(pattern, label) for label in labels)
+
+
+def _account_roles(entry: dict) -> dict[str, dict]:
+    """The target's `accounts`, as {profile: {purpose, role, ...}}. Accepts a dict keyed by
+    profile, or a list of profile names or of objects with a "profile" field."""
+    acc = entry.get("accounts") or []
+    if isinstance(acc, dict):
+        return {str(k): (v if isinstance(v, dict) else {}) for k, v in acc.items()}
+    out: dict[str, dict] = {}
+    for a in acc if isinstance(acc, list) else []:
+        if isinstance(a, str):
+            out[a] = {}
+        elif isinstance(a, dict) and a.get("profile"):
+            out[str(a["profile"])] = a
+    return out
+
+
+def _account_names(entry: dict) -> list[str]:
+    return list(_account_roles(entry))
+
+
+def check_target(target: str, *, profile: str | None = None) -> dict:
+    """Step 0 of staging-verify, shared by every sign-in path and the drive script.
+
+    Refuses (TargetRefused) unless `target` is in the user's staging-targets.json with an
+    https base_url whose host is not a production host and has a label matching
+    label_pattern (default DEFAULT_LABEL_PATTERN). With `profile`, the profile must also be
+    listed under the target's `accounts`. Returns the facts the callers need.
+    """
+    if not _NAME_RE.fullmatch(target or "") or ".." in target:
+        raise ConfigError(f"target name {target!r} must be letters, digits, _ . - only")
+    doc = _read_doc("staging-targets.json")
+    entry = (doc.get("targets") or {}).get(target)
+    if not isinstance(entry, dict):
+        raise TargetRefused(f"target {target!r} is not in the pre-agreed staging-targets.json")
+    base = _check_url({"base_url": entry.get("base_url", ""), "login_path": "-", "account": "-",
+                       "keychain_service": "-", "check_path": "-"}, f"target {target!r}")["base_url"]
+    host = (urllib.parse.urlparse(base).hostname or "").lower()
+    prod = {h.lower() for h in doc.get("production_hosts", []) if isinstance(h, str)}
+    also = [str(h).lower() for h in entry.get("also_in_env", []) if isinstance(h, str)]
+    for h in [host, *also]:
+        if h in prod:
+            raise TargetRefused(f"target {target!r} includes a production host; refused")
+    pattern = doc.get("label_pattern") or DEFAULT_LABEL_PATTERN
+    if not staging_label_ok(host, pattern):
+        raise TargetRefused(f"target {target!r}: no host label matches label_pattern; refused")
+    if profile is not None and profile not in _account_names(entry):
+        raise TargetRefused(f"profile {profile!r} is not listed under accounts for target {target!r}")
+    return {"target": target, "entry": entry, "base_url": base, "host": host,
+            "also_in_env": also, "kind": entry.get("kind") or "shared",
+            "production_hosts": sorted(prod)}
+
+
+def production_hosts() -> set[str]:
+    """The doc's production_hosts, or an empty set when there is no targets doc."""
+    try:
+        doc = _read_doc("staging-targets.json")
+    except ConfigError:
+        return set()
+    return {h.lower() for h in doc.get("production_hosts", []) if isinstance(h, str)}
 
 
 def load_profile(name: str) -> dict:
@@ -197,7 +287,7 @@ def load_fixture_profile(spec: str) -> tuple[dict, pathlib.Path]:
     if not sep or not username:
         raise ConfigError("--fixture takes <target>/<username>")
     try:
-        entry = fa.load_target(target)
+        entry = fa.load_target(target)  # runs check_target: step 0 holds here too
         live = [e for e in fa.load_entries(target) if e["username"] == username and not e.get("retired_at")]
     except (fa.ConfigError, fa.Refused) as e:
         raise ConfigError(str(e))
@@ -212,8 +302,23 @@ def load_fixture_profile(spec: str) -> tuple[dict, pathlib.Path]:
     return _check_url(p, f"fixture {spec!r}"), fa.state_path(target, username)
 
 
-def login(name: str, *, get_password=keychain_password) -> int:
-    return _login(load_profile(name), name, state_path(name), get_password=get_password)
+def load_profile_for(name: str, target: str | None = None) -> dict:
+    """The profile, refused if its host is a production host; with `target`, step 0 as well:
+    the target passes check_target, lists this profile under `accounts`, and the profile's
+    host is the target's host or one of its also_in_env hosts."""
+    p = load_profile(name)
+    host = (urllib.parse.urlparse(p["base_url"]).hostname or "").lower()
+    if host in production_hosts():
+        raise TargetRefused(f"profile {name!r} points at a production host; refused")
+    if target is not None:
+        t = check_target(target, profile=name)
+        if host != t["host"] and host not in t["also_in_env"]:
+            raise TargetRefused(f"profile {name!r} is not on target {target!r}'s host; refused")
+    return p
+
+
+def login(name: str, *, target: str | None = None, get_password=keychain_password) -> int:
+    return _login(load_profile_for(name, target), name, state_path(name), get_password=get_password)
 
 
 def login_fixture(spec: str, *, get_password=keychain_password) -> int:
@@ -319,25 +424,13 @@ def dev_login_state_path(target: str, username: str) -> pathlib.Path:
 
 def load_dev_login(spec: str) -> dict:
     """Everything --dev-login needs, from the two user-written docs. Raises ConfigError."""
-    import re
     target, sep, username = spec.partition("/")
     if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", target or "") \
             or not re.fullmatch(r"[A-Za-z0-9_.-]+", username or ""):
         raise ConfigError("--dev-login takes <target>/<username> (letters, digits, _ . - only)")
 
-    targets = _read_doc("staging-targets.json")
-    entry = (targets.get("targets") or {}).get(target)
-    if not isinstance(entry, dict):
-        raise ConfigError(f"target {target!r} is not in the pre-agreed staging-targets.json")
-    base = _check_url({"base_url": entry.get("base_url", ""), "login_path": "-", "account": "-",
-                       "keychain_service": "-", "check_path": "-"}, f"target {target!r}")["base_url"]
-    host = (urllib.parse.urlparse(base).hostname or "").lower()
-    prod = {h.lower() for h in targets.get("production_hosts", []) if isinstance(h, str)}
-    if host in prod:
-        raise ConfigError(f"target {target!r} points at a production host; refused")
-    pat = targets.get("label_pattern")
-    if pat and not re.search(pat, host.split(".")[0]):
-        raise ConfigError(f"target {target!r}: host label does not match label_pattern; refused")
+    t0 = check_target(target)
+    base, host = t0["base_url"], t0["host"]
 
     users_doc = _read_doc("test-users.json")
     t = (users_doc.get("targets") or {}).get(target)
@@ -382,7 +475,10 @@ def login_dev(spec: str, *, get_secret=keychain_password) -> int:
             code, location = r.status, None
     except urllib.error.HTTPError as e:
         code, location = e.code, e.headers.get("Location")
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+    except Exception as e:  # noqa: BLE001 — deliberately broad, see below
+        # Anything else raised while opening the link (http.client.InvalidURL, a ValueError
+        # from a malformed URL, ...) can carry the link, and so the token, in its message or
+        # traceback. Print the type only and drop the exception.
         print(f"fail: could not reach the dev-login route ({type(e).__name__})", file=sys.stderr)
         return 1
     finally:
@@ -438,6 +534,45 @@ def check(name: str) -> int:
     return 0 if has_key else 1
 
 
+def check_target_report(target: str) -> int:
+    """Read-only step-0 report for a target, so an agent never reads ~/.config itself.
+    No network, no secret values (the docs hold none: tokens and passwords are in the
+    Keychain)."""
+    try:
+        t = check_target(target)
+    except TargetRefused as e:
+        print(f"REFUSED: {e}")
+        return 1
+    e = t["entry"]
+    print(f"target {target}: ok (pre-agreed; not a production host; host label matches)")
+    print(f"  base_url        {t['base_url']}")
+    print(f"  also_in_env     {', '.join(t['also_in_env']) or 'none'}")
+    print(f"  kind            {t['kind']}" + ("" if t["kind"] == "shared" else
+                                             f" (sandbox_basis lines: {len(e.get('sandbox_basis') or [])})"))
+    roles = _account_roles(e)
+    for name, r in roles.items():
+        print(f"  account         {name} (role {r.get('role', '?')}; purpose {r.get('purpose', '?')})")
+    if not roles:
+        print("  account         none listed")
+    print(f"  version         {e.get('version_url') or 'not set'}"
+          + (f" field {e['version_field']}" if e.get("version_field") else ""))
+    print(f"  api_shortcuts   {', '.join(e.get('api_shortcuts') or []) or 'none'}")
+    print(f"  fixtures        {'allowed, max ' + str(e.get('fixture_max', 10)) if e.get('fixture_accounts') is True else 'not allowed'}")
+    print(f"  pacing          {e.get('max_requests_per_minute', 30)}/min, concurrency {e.get('concurrency', 1)}")
+    print(f"  approved_on     {e.get('approved_on') or 'not recorded'}")
+    try:
+        users = ((_read_doc("test-users.json").get("targets") or {}).get(target) or {})
+    except ConfigError:
+        users = {}
+    names = [u.get("username") for u in users.get("users", []) if isinstance(u, dict)]
+    if names:
+        sp = users.get("standing_permission") if isinstance(users.get("standing_permission"), dict) else {}
+        print(f"  dev-login users {', '.join(map(str, names))}"
+              f"; standing_permission.sign_in {'true' if sp.get('sign_in') is True else 'not set'}"
+              " (OPEN: whether this counts is Lodewijk's decision; see the playbook)")
+    return 0
+
+
 def list_profiles() -> int:
     f = sessions_dir() / "profiles.json"
     try:
@@ -460,17 +595,26 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--fixture", metavar="TARGET/USERNAME", help="sign in as a temporary fixture account")
     g.add_argument("--dev-login", metavar="TARGET/USERNAME",
                    help="sign in through a staging app's signed dev-login link")
+    g.add_argument("--check-target", metavar="TARGET",
+                   help="read-only step-0 report for a staging target (no network, no values)")
+    ap.add_argument("--target", metavar="TARGET",
+                    help="with a profile: also require step 0 for this staging target "
+                         "(pre-agreed, not production, label, profile listed under accounts)")
     a = ap.parse_args(argv)
+    if a.target and not a.profile:
+        ap.error("--target goes with a profile sign-in")
     try:
         if a.dev_login:
             return login_dev(a.dev_login)
+        if a.check_target:
+            return check_target_report(a.check_target)
         if a.list:
             return list_profiles()
         if a.check:
             return check(a.check)
         if a.fixture:
             return login_fixture(a.fixture)
-        return login(a.profile)
+        return login(a.profile, target=a.target)
     except ConfigError as e:
         print(f"config: {e}", file=sys.stderr)
         return 2
