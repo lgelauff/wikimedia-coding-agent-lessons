@@ -85,11 +85,11 @@ class FenceTests(unittest.TestCase):
 class StepValidationTests(_Base):
     def test_valid_steps_pass(self):
         self.assertEqual(self.errs([
-            {"goto": "/c/303-test", "name": "open"},
+            {"goto": "/c/agent-test-20261204-room", "name": "open"},
             {"click": "role=button[name=\"Join\"]"},
             {"fill": "#title", "value": "agent-test-20261204-x"},
             {"dialogs": "accept"},
-            {"expect_text": "h1", "text": "303"},
+            {"expect_text": "h1", "text": "room"},
             {"api": "GET /api/v1/consultations/23"},
             {"screenshot": "after-join"},
             {"goto": "https://assets.staging.example.org/x"},
