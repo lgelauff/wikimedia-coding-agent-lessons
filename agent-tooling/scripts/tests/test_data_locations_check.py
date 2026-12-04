@@ -18,6 +18,9 @@ spec.loader.exec_module(dlc)
 TODAY = date(2026, 10, 26)
 
 
+TESTED = "tested 2026-10-01: rerun job 49, 3/3 sha256 equal"
+
+
 def row(**kw):
     base = {c: "" for c in dlc.COLUMNS}
     base.update(dataset_id="p/ds", project="p", owner="X", what="w", **{"class": "input"},
@@ -42,17 +45,34 @@ class Rules(unittest.TestCase):
         e, _ = run([row(), row(location="hf-bucket")])
         self.assertTrue(any("unknown location 'hf-bucket'" in x for x in e))
 
-    def test_drive_only_is_error(self):
-        e, _ = run([row(location="drive"), row(location="mac", status="removed")])
-        self.assertTrue(any("only counting copy is on the drive" in x for x in e))
+    def test_drive_alone_by_tier(self):
+        # storage-rules 2026-11-26: the drive alone is enough for 1-copy data.
+        e, w = run([row(location="drive", rebuild=TESTED), row(location="mac", status="removed")])
+        self.assertEqual((e, w), ([], []))
+        # tier unknown (no recipe): warned, not an error in the overview
+        e, w = run([row(location="drive")])
+        self.assertEqual(e, [])
+        self.assertTrue(any("tier unknown" in x for x in w))
+        # not recreatable: drive alone is an error
+        e, _ = run([row(location="drive", **{"class": "irreplaceable"})])
+        self.assertTrue(any("needs two counting copies, has 1 (drive)" in x for x in e))
+
+    def test_hf_private_and_public_are_one_location(self):
+        e, _ = run([row(location="hf-private", **{"class": "irreplaceable"}),
+                    row(location="hf-public", **{"class": "irreplaceable"})])
+        self.assertTrue(any("needs two counting copies, has 1 (hf)" in x for x in e))
+        e, _ = run([row(location="hf-public", **{"class": "irreplaceable"}),
+                    row(location="drive", **{"class": "irreplaceable"})])
+        self.assertEqual(e, [])
 
     def test_drive_plus_hague_ok(self):
         e, _ = run([row(location="drive"), row(location="hague")])
         self.assertEqual(e, [])
 
     def test_toolforge_off_register_does_not_count(self):
-        e, _ = run([row(location="drive"), row(location="toolforge", keep_register="no")])
-        self.assertTrue(any("drive" in x for x in e))
+        e, _ = run([row(location="drive", **{"class": "irreplaceable"}),
+                    row(location="toolforge", keep_register="no", **{"class": "irreplaceable"})])
+        self.assertTrue(any("has 1 (drive)" in x for x in e))
 
     def test_toolforge_on_register_counts(self):
         e, _ = run([row(location="drive"), row(location="toolforge", keep_register="yes")])
@@ -100,14 +120,40 @@ class Rules(unittest.TestCase):
             e, _ = run([row(verified_how=how), row(location="hf-private")])
             self.assertEqual(len([x for x in e if "no byte-level check" in x]), 1, how)
 
+    def test_public_deposit_verify_accepted_only_with_full_pass_line(self):
+        ok = "verify_public_deposit.py (S027 package): downloaded back, 5/5 verified by sha256, exit 0"
+        e, _ = run([row(verified_how=ok), row(location="hf-private")])
+        self.assertEqual(e, [], ok)
+        for how in ("verify_public_deposit.py", "verify_public_deposit.py: 4/5 verified by sha256",
+                    "verify_public_deposit.py: 5/5 verified by sha256, 1 problem(s)",
+                    "5/5 verified by sha256", "verify_public_deposit.py; 5/5 verified by sha256"):
+            e, _ = run([row(verified_how=how), row(location="hf-private")])
+            self.assertEqual(len([x for x in e if "no byte-level check" in x]), 1, how)
+
     def test_unverified_copy_does_not_count(self):
         e, w = run([row(verified_at="")])
         self.assertTrue(any("no counting copy" in x for x in e))
         self.assertTrue(any("never verified" in x for x in w))
 
     def test_rebuildable_cache_needs_no_copy(self):
-        e, _ = run([row(**{"class": "cache"}, verified_at="", rebuild="script.py from p/in")])
+        e, _ = run([row(**{"class": "cache"}, verified_at="", rebuild="tested 2026-10-01: script.py from p/in, output identical")])
         self.assertEqual(e, [])
+
+    def test_untested_recipe_does_not_count(self):
+        # D-1201-14 (2026-12-02): any rebuild text used to count as a recipe, so an untested
+        # "rerun job 49" put single copies in the 1-copy tier and let the gate free them.
+        for text in ("rerun job 49", "rebuild from sources (not tested)", "untested: tested 2026-10-01 idea"):
+            e, w = run([row(location="drive", rebuild=text), row(location="mac", status="removed")])
+            self.assertEqual(e, [], text)
+            self.assertTrue(any("tier unknown (rebuild text is not a tested recipe" in x for x in w), text)
+            self.assertFalse(dlc.has_recipe([row(rebuild=text)]), text)
+        # an untested cache recipe no longer excuses a cache with no counting copy
+        e, _ = run([row(**{"class": "cache"}, verified_at="", rebuild="script.py from p/in")])
+        self.assertTrue(any("no counting copy" in x for x in e))
+        # a dated test counts
+        self.assertTrue(dlc.has_recipe([row(rebuild=TESTED)]))
+        self.assertTrue(dlc.has_recipe([row(rebuild="Tested 2026-11-30: refetch 280/280 EXACT")]))
+        self.assertFalse(dlc.has_recipe([row(rebuild="spot-tested EXACT on sample")]))
 
     def test_stale_verification_warns(self):
         _, w = run([row(verified_at="2026-08-01"), row(location="hf-private")])
@@ -146,7 +192,7 @@ class Cli(unittest.TestCase):
     def test_exit_codes(self):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(dlc.main([self.write(dlc.COLUMNS, [row(), row(location="hf-private")]), "--no-fs", "--today", "2026-10-26"]), 0)
-            self.assertEqual(dlc.main([self.write(dlc.COLUMNS, [row(location="drive")]), "--no-fs", "--today", "2026-10-26"]), 1)
+            self.assertEqual(dlc.main([self.write(dlc.COLUMNS, [row(location="drive", **{"class": "pii"})]), "--no-fs", "--today", "2026-10-26"]), 1)
             self.assertEqual(dlc.main([self.write(dlc.COLUMNS[:-1], []), "--no-fs"]), 2)
             self.assertEqual(dlc.main(["/nonexistent/x.tsv"]), 2)
 
@@ -266,16 +312,16 @@ class Registry(unittest.TestCase):
 class BeforeDelete(unittest.TestCase):
     """WDR-00 2026-11-19: the hague delete guard checked "verified elsewhere", left 9 items drive-only."""
 
-    def gate(self, rows, *targets):
-        run(rows)
-        return dlc.before_delete(rows, list(targets))
+    def gate(self, rows, *targets, today=TODAY, fs=False):
+        dlc.check(rows, today, check_fs=fs)
+        return dlc.before_delete(rows, list(targets), today=today, check_fs=fs)
 
     def test_the_cold_case_is_blocked(self):
         # hague + drive, delete hague: only the drive would remain (the 2026-11-19 failure)
         [(ok, line)] = self.gate([row(), row(location="drive")], "p/ds@hague")
         self.assertFalse(ok)
         self.assertIn("remaining verified copies: drive (1)", line)
-        self.assertIn("only the drive would remain", line)
+        self.assertIn("1 would remain, needs 2 (tier unknown", line)
 
     def test_two_remaining_ok_and_count_printed(self):
         [(ok, line)] = self.gate([row(), row(location="drive"), row(location="mac")], "p/ds@hague")
@@ -289,6 +335,19 @@ class BeforeDelete(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("(1)", line)
 
+    def test_duplicate_rows_at_one_location_count_once(self):
+        # P025 (2026-11-25): panel_78d had two mac rows; "remaining: hague, mac, mac (3)".
+        rows = [row(), row(location="mac"), row(location="mac", path="/y")]
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertFalse(ok)
+        self.assertIn("remaining verified copies: mac (1)", line)
+        [(ok, line)] = self.gate(rows + [row(location="drive")], "p/ds@drive")
+        self.assertIn("remaining verified copies: hague, mac (2)", line)
+
+    def test_paper_output_two_rows_one_location_is_error(self):
+        e, _ = run([row(**{"class": "paper-output"}), row(**{"class": "paper-output"}, path="/y")])
+        self.assertTrue(any("needs two counting copies, has 1" in x for x in e))
+
     def test_targets_deleted_together(self):
         rows = [row(), row(location="mac"), row(location="drive")]
         res = self.gate(rows, "p/ds@hague", "p/ds@mac")
@@ -299,7 +358,7 @@ class BeforeDelete(unittest.TestCase):
         [(ok, line)] = self.gate(rows, "p/ds@hague")
         self.assertTrue(ok)
         self.assertIn("D-1119-03", line)
-        [(ok, _)] = self.gate([row(**{"class": "cache"}, rebuild="make cache")], "p/ds@hague")
+        [(ok, _)] = self.gate([row(**{"class": "cache"}, rebuild="tested 2026-10-01: make cache, identical")], "p/ds@hague")
         self.assertTrue(ok)
         # a cache with rebuild=none (articletopic-cache) is still blocked
         [(ok, _)] = self.gate([row(**{"class": "cache"}), row(**{"class": "cache"}, location="drive")], "p/ds@hague")
@@ -310,9 +369,76 @@ class BeforeDelete(unittest.TestCase):
         self.assertFalse(self.gate([row()], "p/ds@mac")[0][0])
         self.assertFalse(self.gate([row()], "p/ds")[0][0])
 
+    def test_one_copy_tier_may_leave_the_drive_alone(self):
+        rows = [row(rebuild=TESTED), row(location="drive", rebuild=TESTED)]
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertTrue(ok, line)
+        self.assertIn("1-copy tier", line)
+
+    def test_untested_recipe_blocks_freeing_the_last_hague_copy(self):
+        rows = [row(rebuild="rerun job 49"), row(location="drive", rebuild="rerun job 49")]
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertFalse(ok, line)
+        self.assertIn("tier unknown", line)
+
+    def test_unknown_tier_needs_two(self):
+        [(ok, line)] = self.gate([row(), row(location="mac")], "p/ds@hague")
+        self.assertFalse(ok)
+        self.assertIn("tier unknown", line)
+
+    def test_hf_counts_once_at_delete(self):
+        rows = [row(**{"class": "irreplaceable"}), row(location="hf-private", **{"class": "irreplaceable"}),
+                row(location="hf-public", **{"class": "irreplaceable"})]
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertFalse(ok)
+        self.assertIn("remaining verified copies: hf (1)", line)
+
+    def test_stale_remaining_copy_means_ask(self):
+        # storage-rules: remaining checks under 7 days; older -> ask; over 30 -> ask with a warning
+        rows = [row(), row(location="drive", verified_at="2026-10-12"), row(location="mac")]
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertFalse(ok)
+        self.assertTrue(line.startswith("ASK"), line)
+        self.assertIn("14 days", line)
+        self.assertNotIn("WARNING", line)
+        rows[1]["verified_at"] = "2026-09-01"
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertIn("WARNING", line)
+        # a fresh spare copy is enough: the freshest two decide
+        rows.append(row(location="github"))
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertTrue(ok, line)
+
+    def test_unverified_target_is_blocked(self):
+        # P026 (2026-11-25): the gate approved deleting an object nobody had checked.
+        rows = [row(verified_at="", verified_how=""), row(location="drive"), row(location="mac")]
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertFalse(ok)
+        self.assertIn("target copy is not verified", line)
+
+    def test_target_size_must_match_disk(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "a").write_bytes(b"x" * 60)
+        (d / "b").write_bytes(b"x" * 40)
+        rows = [row(location="mac", path=str(d)), row(location="drive", path=str(d)), row(location="hague")]
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertTrue(ok, line)
+        rows[0]["bytes"] = "999"
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertFalse(ok)
+        self.assertIn("on disk 100 B, register 999 B", line)
+
+    def test_agent_denied_paths_are_not_touched(self):
+        # ~/Data_pii: Lodewijk's own check counts; agents never stat it.
+        r = row(location="mac", path=dlc.AGENT_DENIED[0] + "/polis/x", **{"class": "pii"})
+        e, w = dlc.check([r, row(location="hague", **{"class": "pii"})], TODAY, check_fs=True)
+        self.assertEqual(e, [])
+        self.assertFalse(any("path missing" in x for x in w))
+        self.assertTrue(any("not agent-readable" in x for x in w))
+
     def test_cli_exit_reflects_only_the_gate(self):
         f = Cli.write(None, dlc.COLUMNS, [row(), row(location="drive"), row(location="mac"),
-                                          row(dataset_id="p/bad", location="drive")])
+                                          row(dataset_id="p/bad", location="drive", **{"class": "pii"})])
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(dlc.main([f, "--no-fs", "--today", "2026-10-26", "--before-delete", "p/ds@hague"]), 0)
