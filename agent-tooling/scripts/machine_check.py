@@ -9,12 +9,16 @@ degrades to "unknown" elsewhere instead of failing.
   machine_check.py --gate big-transfer       # also decide: >500 MB through the Mac
   machine_check.py --gate heavy-local        #   local job >2 GB RAM or long CPU
   machine_check.py --gate light              #   everything else (never stops)
-      [--json] [--caution-swap-pct 85] [--stop-swap-pct 90] [--min-free-disk-gib 15]
+      [--json] [--caution-free-pct 20] [--stop-free-pct 10] [--min-free-disk-gib 15]
       [--metered-file FILE]                  # default ~/agent/state/metered-networks.txt
+      --caution-swap-pct / --stop-swap-pct are still accepted but ignored (deprecated).
 
 Items
-  memory      swap used % (sysctl vm.swapusage), pressure level, free RAM (vm_stat, free + inactive
-              + speculative pages). Linux: /proc/meminfo.
+  memory      free memory % (`memory_pressure -Q`, "System-wide memory free percentage"), pressure
+              level (sysctl kern.memorystatus_vm_pressure_level), free RAM (vm_stat, free + inactive
+              + speculative pages), swap used % (sysctl vm.swapusage; information only: macOS grows
+              and shrinks the swap file, so used/total reads high on a healthy machine).
+              Linux: /proc/meminfo, free % = MemAvailable / MemTotal.
   disk        free GiB on the home volume.
   connection  metered / unmetered / unknown, with the evidence. Metered if ANY of: the default
               gateway is in 172.20.10.0/28 (iPhone Personal Hotspot); the primary interface is an
@@ -24,10 +28,13 @@ Items
               not listed). Anything else is unknown. MAC addresses, IPs and SSIDs are never printed.
 
 Exit (gate or not): 0 ok, 1 caution, 2 stop — stop and ask Lodewijk in chat.
-  big-transfer  2 if connection is metered or unknown;       1 if swap > caution
-  heavy-local   2 if swap > stop or free disk < minimum;     1 if swap > caution
-  light         never 2;                                     1 if swap > caution
+  "memory caution" = pressure warn or critical, or free memory % < caution floor.
+  big-transfer  2 if connection is metered or unknown;                          1 on memory caution
+  heavy-local   2 if pressure critical, free memory % < stop floor,
+                  or free disk < minimum;                                       1 on memory caution
+  light         never 2;                                                        1 on memory caution
   (no gate)     as heavy-local, connection not considered.
+  A value that cannot be read never stops or cautions a job on its own.
 """
 import argparse
 import ipaddress
@@ -104,30 +111,41 @@ def parse_vm_stat_free(out):
     return pages * int(ps.group(1)) / GIB
 
 
+def parse_memory_pressure(out):
+    """`memory_pressure -Q` -> the "System-wide memory free percentage: 30%" figure, or None."""
+    m = re.search(r"System-wide memory free percentage:\s*(\d+(?:\.\d+)?)\s*%", out or "")
+    return float(m.group(1)) if m else None
+
+
 def parse_meminfo(text):
-    """Linux: (swap_pct, swap_used_gib, swap_total_gib, available_gib); None parts if absent."""
+    """Linux: (swap, available_gib, free_pct). swap = (pct, used_gib, total_gib); None parts if absent.
+    free_pct = MemAvailable / MemTotal."""
     kb = {k: int(v) for k, v in re.findall(r"^(\w+):\s+(\d+) kB", text or "", re.M)}
     swap = None
     if "SwapTotal" in kb and "SwapFree" in kb:
         total, used = kb["SwapTotal"], kb["SwapTotal"] - kb["SwapFree"]
         swap = (100.0 * used / total if total else 0.0, used / 1024 ** 2, total / 1024 ** 2)
     free = kb["MemAvailable"] / 1024 ** 2 if "MemAvailable" in kb else None
-    return swap, free
+    free_pct = 100.0 * kb["MemAvailable"] / kb["MemTotal"] if kb.get("MemTotal") and "MemAvailable" in kb else None
+    return swap, free, free_pct
 
 
 def check_memory(sysm):
-    swap = free = pressure = None
+    swap = free = pressure = free_pct = None
     out = sysm.run(["sysctl", "-n", "vm.swapusage"])
-    if out:
-        swap = parse_swapusage(out)
+    mp = sysm.run(["memory_pressure", "-Q"])
+    if out or mp:
+        swap = parse_swapusage(out) if out else None
+        free_pct = parse_memory_pressure(mp)
         lvl = sysm.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
         if lvl and lvl.strip().isdigit():
             pressure = PRESSURE.get(int(lvl), f"level {int(lvl)}")
         vm = sysm.run(["vm_stat"])
         free = parse_vm_stat_free(vm) if vm else None
     else:
-        swap, free = parse_meminfo(sysm.read("/proc/meminfo"))
-    return {"swap_pct": None if swap is None else round(swap[0], 1),
+        swap, free, free_pct = parse_meminfo(sysm.read("/proc/meminfo"))
+    return {"free_pct": None if free_pct is None else round(free_pct, 1),
+            "swap_pct": None if swap is None else round(swap[0], 1),
             "swap_used_gib": None if swap is None else round(swap[1], 2),
             "swap_total_gib": None if swap is None else round(swap[2], 2),
             "pressure": pressure,
@@ -223,22 +241,27 @@ def check_connection(sysm):
 
 
 # -- verdict -----------------------------------------------------------------------------------
-def decide(report, kind, caution_swap, stop_swap, min_disk):
+def decide(report, kind, caution_free, stop_free, min_disk):
     """(exit_code, reason). Unreadable values never stop a job on their own, except the
-    connection for big-transfer, where 'unknown' is a stop by design."""
-    swap = report["memory"]["swap_pct"]
+    connection for big-transfer, where 'unknown' is a stop by design. Swap is not consulted."""
+    free = report["memory"]["free_pct"]
+    pressure = report["memory"]["pressure"]
     disk = report["disk"]["free_gib"]
     conn = report["connection"]["class"]
     if kind == "big-transfer" and conn != "unmetered":
         return 2, (f"connection is {conn}: ask Lodewijk before moving >500 MB through this Mac "
                    f"({'; '.join(report['connection']['evidence'])})")
     if kind in (None, "heavy-local"):
-        if swap is not None and swap > stop_swap:
-            return 2, f"swap is {swap:.1f}% (> {stop_swap:g}%): ask Lodewijk before a heavy local run"
+        if pressure == "critical":
+            return 2, "memory pressure is critical: ask Lodewijk before a heavy local run"
+        if free is not None and free < stop_free:
+            return 2, f"free memory is {free:.1f}% (< {stop_free:g}%): ask Lodewijk before a heavy local run"
         if disk is not None and disk < min_disk:
             return 2, f"only {disk:.1f} GiB free on the home volume (< {min_disk:g}): ask Lodewijk first"
-    if swap is not None and swap > caution_swap:
-        return 1, f"swap is {swap:.1f}% (> {caution_swap:g}%): keep it small, no new heavy work"
+    if pressure in ("warn", "critical"):
+        return 1, f"memory pressure is {pressure}: keep it small, no new heavy work"
+    if free is not None and free < caution_free:
+        return 1, f"free memory is {free:.1f}% (< {caution_free:g}%): keep it small, no new heavy work"
     return 0, "ok"
 
 
@@ -250,8 +273,9 @@ def fmt(v, unit="", nd=1):
 def lines(report):
     m, d, c = report["memory"], report["disk"], report["connection"]
     out = [
-        f"memory: swap {fmt(m['swap_pct'], '%')} ({fmt(m['swap_used_gib'])}/{fmt(m['swap_total_gib'])} GiB), "
-        f"pressure {m['pressure'] or 'unknown'}, free RAM {fmt(m['free_ram_gib'])} GiB",
+        f"memory: free {fmt(m['free_pct'], '%')}, pressure {m['pressure'] or 'unknown'}, "
+        f"free RAM {fmt(m['free_ram_gib'])} GiB, swap {fmt(m['swap_pct'], '%')} "
+        f"({fmt(m['swap_used_gib'])}/{fmt(m['swap_total_gib'])} GiB, information only)",
         f"disk: {fmt(d['free_gib'])} GiB free on the home volume",
         f"connection: {c['class']}: " + "; ".join(c["evidence"]),
     ]
@@ -265,14 +289,21 @@ def main(argv=None, sysm=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--gate", choices=KINDS)
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--caution-swap-pct", type=float, default=85)
-    ap.add_argument("--stop-swap-pct", type=float, default=90)
+    ap.add_argument("--caution-free-pct", type=float, default=20)
+    ap.add_argument("--stop-free-pct", type=float, default=10)
+    ap.add_argument("--caution-swap-pct", type=float, help="deprecated, ignored")
+    ap.add_argument("--stop-swap-pct", type=float, help="deprecated, ignored")
     ap.add_argument("--min-free-disk-gib", type=float, default=15)
     ap.add_argument("--metered-file", default=str(DEFAULT_METERED))
     a = ap.parse_args(argv)
+    old = [f for f, v in (("--caution-swap-pct", a.caution_swap_pct), ("--stop-swap-pct", a.stop_swap_pct))
+           if v is not None]
+    if old:
+        print(f"machine_check.py: {' and '.join(old)} ignored (deprecated): the memory gate uses "
+              "--caution-free-pct / --stop-free-pct, free memory from memory_pressure", file=sys.stderr)
     sysm = sysm or System(metered_file=a.metered_file)
     report = {"memory": check_memory(sysm), "disk": check_disk(sysm), "connection": check_connection(sysm)}
-    code, reason = decide(report, a.gate, a.caution_swap_pct, a.stop_swap_pct, a.min_free_disk_gib)
+    code, reason = decide(report, a.gate, a.caution_free_pct, a.stop_free_pct, a.min_free_disk_gib)
     report["gate"] = {"kind": a.gate, "exit": code, "reason": reason} if a.gate else None
     if a.json:
         report["exit"] = code
