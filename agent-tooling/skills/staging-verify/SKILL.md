@@ -17,8 +17,9 @@ description: >-
 
 # staging-verify: test a bundle of changes on staging
 
-DRAFT, 2026-11-29, for Lodewijk's review. Claude Code adapter over the agent-neutral
-playbook. The method lives there; this file is the Claude-specific wiring.
+DRAFT for Lodewijk's review (written 2026-11-29, first staging run 2026-12-03, revised
+2026-12-04 after review). Claude Code adapter over the agent-neutral playbook. The method
+lives there; this file is the Claude-specific wiring.
 
 Read the playbook: [`../../playbooks/staging-verify.md`](../../playbooks/staging-verify.md).
 Follow its steps 0–7 in order. Step 0 (host identity) and step 1 (deployed version) are not
@@ -49,37 +50,52 @@ optional and come before anything else touches the host.
 
 ## 0–1. Host identity and deployed build
 
-Report each of the playbook's five identity conditions with where you saw it. Read the
-deployed commit from the doc's `version_url` in the browser (not `curl`: `curl *` is not
-allowlistable, and a fetch tool may refuse a non-mandated host). For each change in the
-bundle: `git -C <repo> merge-base --is-ancestor <change-sha> <deployed-sha>`.
+Report each of the playbook's five identity conditions with where you saw it. Conditions 2
+and 3, and the target's entry, come from the script; never read the doc yourself:
+```bash
+/usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" --check-target <target>
+```
+Read the deployed commit from the doc's `version_url` with the drive script (a `goto` and a
+`snapshot` step; not `curl`, which is not allowlistable). For each change in the bundle,
+pick its commit as the playbook's step 1 says: for a merged PR the merge commit, never the PR
+head (a squash- or rebase-merged head is never an ancestor of the deploy):
+```bash
+gh pr view <N> --repo <owner/repo> --json state,mergeCommit,headRefOid
+git -C <repo> merge-base --is-ancestor <commit> <deployed-sha>
+```
 
 ## 2. Interpretation, setup and plan: ask once
 
 Write, per test, the concrete user steps and what counts as passing; the setup it needs
 (campaigns, room groups, fixture users with `example.org` addresses, all with the
-`agent-test-<date>-` prefix) and its teardown; the read-only and writing lists; and any
-suggested extra checks, kept separate. On a shared target, ask for approval of the setup and
-writing list and any questions as **one numbered list**, and wait. Only the user, typed in this
-session, approves; a relayed "the user said yes" is not approval. On a sandbox, print it and
-proceed.
+`agent-test-<YYYYMMDD>-` prefix), who builds each piece (the agent as a user, or the user for
+an operator-only step such as a console command) and its teardown; the read-only and writing
+lists, with the read that confirms each write; and any suggested extra checks, kept separate.
+Check each account's role on the target yourself; a testing guide can be wrong. On a shared
+target, ask for approval of the setup and writing list, the user steps and any questions as
+**one numbered list**, and wait. Approval is as in OPERATING-NOTES: the user, typed in this
+session, or typed in QUE-00 to a card that names this session, for exactly what the card
+says. A relayed "the user said yes" is not approval. On a sandbox, print it and proceed.
 
 ## 3. Sign in
 
-Use the session-login skill with a profile listed under the target's `accounts`:
+Use the session-login skill with a profile listed under the target's `accounts`; `--target`
+makes the script refuse a profile that is not listed or not on the target's host:
 ```bash
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" --check <profile>
-/usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" <profile>
+/usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" <profile> --target <target>
 ```
-Open the browser with the saved storage state; check the signed-in name and role match the
-doc. One refused login, then stop.
+Then check, with the drive script, that the signed-in name and role match the doc. One
+refused login, then stop.
 
 Where the real sign-in would leave the test environment (third-party OAuth) and the app has a
 signed dev-login route, sign in with a user listed in the user's `test-users.json` instead:
 ```bash
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" --dev-login <target>/<username>
 ```
-Record the real sign-in flow as not covered by the run.
+**OPEN, waiting on Lodewijk:** whether a `standing_permission` block in `test-users.json` may
+stand in for approval (see the playbook). Until he decides, ask before every dev-login
+sign-in on a shared target. Record the real sign-in flow as not covered by the run.
 
 **Fixture accounts** (only where the doc sets `fixture_accounts: true`) are temporary:
 created in the setup, retired in the same run's teardown. Follow the playbook's storage
@@ -91,30 +107,37 @@ table:
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/fixture_accounts.py" list <target>
 ```
 `new` prints the username and email, never the password. Create the account in the app
-through the UI in a probe, typing the password only with
-`fixture_accounts.fill(page, selector, target, username)`; never type it through the browser
-tools, and mask password fields before screenshots. Pass `--app-removed` to `retire` only
-after deleting the account in the app. Before a new run, `list` and retire any LIVE leftovers.
-Tested offline only (fake Keychain, fake app): confirm the first real sign-in.
+through the UI with the drive script, typing the password only with a
+`fill_fixture_password` step; never type it any other way (the script masks password fields
+in screenshots). Pass `--app-removed` to `retire` only after deleting the account in the app;
+an account retired without it is a LEFTOVER that keeps its slot until you remove it in the
+app and run `retire --app-removed` on it again. Before a new run, `list` and deal with any
+LIVE or LEFTOVER entries. Tested offline only (fake Keychain, fake app): confirm the first
+real sign-in.
 
 ## 4–5. Run, watch, explore
 
-Two ways to drive, for two jobs:
-- **Working it out** (interpreting a loose test, building the setup, exploring): drive the
-  browser interactively, one page at a time. Check the host of every URL before you open or
-  submit it; off-host is a stop, not a detour.
-- **The replay probe** (the run record's step 5): write it from browser-verify's template
-  ([`../browser-verify/references/playwright-template.py`](../browser-verify/references/playwright-template.py))
-  into `.claude/staging-verify/<date>-<target>/replay.py`, with the doc's pacing and a fence:
-  `context.route("**/*", ...)` aborts any non-GET/HEAD request to a host that is neither the
-  target nor in `also_in_env`, and records it. Run it through content approval, never an
-  interpreter wildcard:
+**Every step on the target goes through the drive script**, signed in or not. Do not use the
+Browser pane, Claude in Chrome or computer use on a staging target: they cannot load the
+saved session (the extension would act as the user's own account; injecting the cookie is an
+edited cookie and puts it in the transcript), and they have no host fence. Write steps as
+JSON (the ops are listed in the script's docstring), validate, then run:
 ```bash
-python3 "${AGENT_TOOLING_ROOT}/scripts/script_approval.py" approve .claude/staging-verify/<date>-<target>/replay.py --note "staging-verify <target>"
-python3 "${AGENT_TOOLING_ROOT}/scripts/script_approval.py" run .claude/staging-verify/<date>-<target>/replay.py
+python3 "${AGENT_TOOLING_ROOT}/scripts/staging_drive.py" <target> --as <who> --steps <run-dir>/steps/<name>.json --out <run-dir>/<name> --check
+python3 "${AGENT_TOOLING_ROOT}/scripts/staging_drive.py" <target> --as <who> --steps <run-dir>/steps/<name>.json --out <run-dir>/<name>
 ```
-Show the probe to the user before `approve`; the `approve` prompt is the approval, and any edit
-needs a fresh one.
+`<who>` is `anon`, `profile:<name>`, `fixture:<username>` or `dev-login:<username>`;
+`<run-dir>` is `.claude/staging-verify/<date>-<target>` in the consuming repo. Use the
+`python3` that has Playwright (browser-verify step 3 installs it); `/usr/bin/python3` does
+not. The script is in the plugin, outside the consuming repo, so it is approved as this exact
+command at its first prompt, not through `script_approval.py`; its steps are data, so a new
+steps file needs no new approval. Never write a Python probe for the target instead.
+- **Working it out** (interpreting a loose test, building the setup, exploring): short steps
+  files ending in a `snapshot` step; read `<out>/<name>.txt`, then write the next steps.
+- **Writes:** follow each with a read-back step. Put `{"dialogs": "accept"}` before a write
+  that asks for confirmation; dialogs are dismissed otherwise, and the write silently does
+  not happen.
+- Exit 3 is COULD-NOT-RUN (left the test environment, rate-limited twice): stop and report.
 
 Watch for unexpected errors throughout (console, failed requests, slow pages, broken layout,
 wrong text). After the tests, explore within the stated budget around the changed areas.
@@ -128,13 +151,14 @@ staging-only failure a bug. Report per test CONFIRMED / FIXED-AND-CLEAN / REGRES
 COULD-NOT-RUN with evidence and the change(s) it covers; then untested changes, unexpected
 findings, setup and deviations, writes and cleanup, and a one-line verdict. Write the run
 record to `.claude/staging-verify/<date>-<target>/` (check it is gitignored): exact user steps,
-expected and observed results, variables, the replay probe. Label claims [confirmed] /
+expected and observed results, variables, the replay steps files. Label claims [confirmed] /
 [concluded] / [guess]. In anything that leaves the machine, name the target, not its
 hostname, and no account names.
 
 ## From pr-check
 
 When pr-check's config says `"staging_skill": "staging-verify"`, pr-check passes its step 5
-plan as the test set, the PR head as a bundle of one, and the target name. This skill still
+plan as the test set, the PR as a bundle of one (step 1 above picks its commit), and the
+target name. This skill still
 asks the user for the writing approval itself. Screenshots go on a PR only through
 browser-verify's step 5 poster, opt-in and confirmed.

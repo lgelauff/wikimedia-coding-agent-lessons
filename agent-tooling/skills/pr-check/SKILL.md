@@ -49,7 +49,7 @@ Read `.claude/pr-check.json` in the **consuming repo** (schema: [`pr-check.examp
 | `reviewers` | the generalist (`senior-engineer`) only |
 | `report_dir` | `.claude/pr-check`, subject to the ignore check in §6 |
 | `e2e_skill` | step 5 uses the cheapest decisive reproduction (parse or unit check, `browser-verify` against a stack the user starts). If the runtime flag fired and nothing can drive the stack, record step 5 as **skipped — no e2e mechanism configured**; that triggers the staging recommendation (playbook step 6) |
-| `staging_skill` | recommend the human staging pass in prose — which screens, which accounts, what to look for — without naming a skill |
+| `staging_skill` | recommend the human staging pass in prose — which screens, which accounts, what to look for — without naming a skill. Set it to `staging-verify` to hand the pass to that skill (§5) |
 
 ## 3. Scope (playbook step 0)
 
@@ -78,7 +78,7 @@ It returns `{files, flags}`. Branch on the flags for the rest.
 
 - **Security (step 4):** only if `SENSITIVE`. Run `/security-review`. **Apply `sensitive_patterns` to code paths only.** On #450 the flag fired on the words "log in", "OAuth" and "session" inside translated message strings and docs (`ATTRIBUTION.md`, `qqq.json`) — a false positive that costs a whole security pass. `scope.py` skips lines added to any path matching the config's `sensitive_exclude` globs: list i18n catalogues, docs and changelogs there (the example config does). If the config has no `sensitive_exclude`, say in the verdict that the sweep covered text as well as code.
 - **Local verification (step 5):** if `RUNTIME` or any reproducible finding. Use the config's `e2e_skill` for stack lifecycle, but feed it the **finding-driven plan** from step 5, not generic happy-path flows. Reproduction can be cheap (e.g. `node --check` on an extracted inline script) — don't spin up the full stack when a parse/unit check is decisive. For visual/UI flows, run **`browser-verify`** (headless screenshots of the relevant screens). If the user wants those screenshots **on the PR**, browser-verify's step 5 posts them as a comment — opt-in and confirmed, never automatic.
-- **Staging (step 6):** recommend the config's `staging_skill` per the playbook's criteria.
+- **Staging (step 6):** recommend the config's `staging_skill` per the playbook's criteria. When it is `staging-verify`, the recommendation is a hand-off, not a run: name the skill, the target name from the consuming repo's `.claude/staging-verify.json`, the PR as a bundle of one (its merge commit once merged, else its head SHA), and the step-5 finding-driven plan as the test set. Do not start it: its writing-check approval belongs to the user in the session that runs it (staging-verify playbook, "Plugging into pr-check").
 
 ## 6. Verdict + handoff file
 

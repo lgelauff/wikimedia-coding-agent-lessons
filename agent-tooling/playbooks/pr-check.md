@@ -53,7 +53,7 @@ Run them in parallel, then a **cross-review** round where each confirms / disput
    - **(b) Exercise + time the touched pathways.** Confirm behavior and capture basic performance (response time, obvious N+1 / extra-round-trip / slow-fallback signs). Performance matters: regressions hide in fallback paths that all unit tests pass through.
    Reproduced → hard blocker. Asserted-but-not-reproducible → downgrade to "flagged, not reproduced." Slow-but-correct → call it out with timing.
 
-**6. Human-staging recommendation.** Advise a person-driven staging pass when: the change hits live-backend behavior local verification can't reproduce; it's an accessibility/screen-reader change needing human judgment; the runtime flag fired but step 5 was skipped/failed; or it changes irreversible/identity-exposing flows. Otherwise state plainly that none is needed.
+**6. Human-staging recommendation.** Advise a person-driven staging pass when: the change hits live-backend behavior local verification can't reproduce; it's an accessibility/screen-reader change needing human judgment; the runtime flag fired but step 5 was skipped/failed; or it changes irreversible/identity-exposing flows. Otherwise state plainly that none is needed. If the project's staging mechanism is an agent-run pass (the `staging-verify` playbook), the recommendation names it and hands over the target, the bundle and the step-5 plan as its test set; it never starts that pass itself, and checks needing human judgment (screen readers, wording, identity flows) stay with a person.
 
 ## Why the steps are shaped this way
 

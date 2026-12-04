@@ -1,17 +1,18 @@
 ---
 name: browser-verify
 description: >-
-  Find out whether a page actually works, by driving a real headless browser. Use
-  whenever someone reports UI behaviour and wants it confirmed or disproved — "the
-  arguments tab is blank on staging", "is this fix live", "did that break
-  anything", "test the UI locally", "confirm this bug still reproduces" — or hands
-  you specific things to try in the running app. Use it INSTEAD of reading the
-  code and reasoning about it: inspecting the source is the obvious move and it
-  cannot tell you what the browser did, because the failures that reach a user are
-  the ones the code looks fine for — a silent JS error, a route that renders
-  unstyled, a cached bundle. This reproduces or verifies in headless Chromium and
-  checks the adjacent paths a fix most plausibly broke. Lighter than a full PR
-  gate; pairs with pr-check's local-verification step.
+  Find out whether a page actually works on a LOCAL stack, by driving a real headless
+  browser. Use whenever someone reports UI behaviour on their own machine and wants it
+  confirmed or disproved — "the arguments tab is blank on my local build", "did that
+  break anything", "test the UI locally", "confirm this bug still reproduces on the dev
+  server" — or hands you specific things to try in the locally running app. Use it
+  INSTEAD of reading the code and reasoning about it: inspecting the source is the
+  obvious move and it cannot tell you what the browser did, because the failures that
+  reach a user are the ones the code looks fine for — a silent JS error, a route that
+  renders unstyled, a cached bundle. This reproduces or verifies in headless Chromium
+  and checks the adjacent paths a fix most plausibly broke. Lighter than a full PR
+  gate; pairs with pr-check's local-verification step. Near miss: anything on a remote
+  staging, test or preview host ("is the fix live on staging") is staging-verify.
 ---
 
 # browser-verify — headless browser verification

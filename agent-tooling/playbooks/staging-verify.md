@@ -8,12 +8,13 @@ purpose-made account acting only as a user, rules for data other people share, m
 someone else's server, and staying inside the test environment. An adapter (for example a
 Claude skill) supplies the host-specific wiring.
 
-DRAFT, 2026-11-29, for Lodewijk's review. No staging run has used it yet. The rules trace to
+DRAFT, for Lodewijk's review. Written 2026-11-29; first used on a shared staging target on
+2026-12-03; revised 2026-12-04 after an independent review of that run. The rules trace to
 the gaps in browser-verify, session-login and pr-check step 6, and to Lodewijk's decisions of
 2026-11-29: shared vs sandbox targets, respect for the server, never leaving the test
 environment, targets both named and pre-agreed in a doc, purpose-made accounts, acting only
-as a user (API only for pre-approved shortcuts), and a provided test set over a bundle. None
-is yet backed by an observed failure on staging.
+as a user (API only for pre-approved shortcuts), and a provided test set over a bundle. The
+2026-12-03 run backs four of them with observations (marked "Seen on 2026-12-03" below).
 
 ## Contents
 - The pre-agreed targets doc
@@ -22,10 +23,11 @@ is yet backed by an observed failure on staging.
 - Inputs and project config
 - Step 0: host identity (refuse anything else)
 - Step 1: deployed version
-- Step 2: the check list (read-only first)
-- Step 2b: the setup (and how fixture accounts are stored)
+- Step 2: the check list (read-only first); refused whatever the approval
+- Step 2b: the setup; setup only the user can do; fixture accounts; dev-login users;
+  standing sign-in permission (OPEN)
 - Step 3: sign in with a purpose-made account
-- Step 4: run the read-only checks
+- Step 4: run the read-only checks; driving the browser (staging_drive.py)
 - Step 4b: watch and explore
 - Step 5: run the approved writing checks, then clean up
 - Step 6: when staging and local disagree
@@ -179,6 +181,12 @@ confirmed staging host**:
 
 Report which of 1–5 held and where you saw each. Refusing is a correct outcome.
 
+Conditions 2 and 3 are code, not judgement: `session_login.py --check-target <target>` runs
+them (no network) and prints the target's entry, so the agent never reads the doc itself.
+Every sign-in path (`<profile> --target`, `--fixture`, `--dev-login`), `fixture_accounts.py`
+and `staging_drive.py` run the same check again before they act. Condition 4 is
+`staging_drive.py`'s fence.
+
 ## Step 1: deployed version
 
 A "fixed on staging" claim is about a build. Before it, establish which build staging runs,
@@ -188,8 +196,18 @@ and that it contains **every change in the bundle**:
    targets doc; a `/version` page, a meta tag, a build-info page), once, as a user would see
    it. If the doc has none, ask the user how the deployed commit can be seen, and record
    **unknown** until then.
-2. For each change in the bundle (a PR head SHA or a named commit), check that it is in the
-   deployed history: `git merge-base --is-ancestor <change-sha> <deployed-sha>`. Many apps
+2. For each change in the bundle, pick the commit that stands for it, then check that it is
+   in the deployed history: `git merge-base --is-ancestor <change-sha> <deployed-sha>`.
+   - **A merged PR:** its merge commit, from `gh pr view <N> --json state,mergeCommit`.
+     Never the PR head: after a squash or rebase merge the head is not an ancestor of
+     anything deployed, so every test would end COULD-NOT-RUN. GitHub's `mergeCommit` is the
+     merge commit, the squashed commit, or the last rebased commit, as the merge method made.
+   - **An open PR deployed from its branch** (a preview deploy): its head SHA.
+   - **A named commit:** that commit.
+   - If the merge commit is not an ancestor but the deploy branch was built by cherry-picks,
+     say so and record the change as **unknown**; do not guess from commit messages.
+
+   Many apps
    show only a short SHA (`git rev-parse --short`). Accept one of at least 7 hex characters
    if, in a freshly fetched clone, it resolves to exactly one commit
    (`git rev-parse --verify <short>^{commit}`); compare the full SHA and record both forms.
@@ -244,12 +262,25 @@ Then sort every check into one of two lists before touching the host:
   triggers a notification, a webhook or a job, uploads a file, or changes a setting. A check
   whose effect is unknown is **writing** until shown otherwise.
 
-For each writing check, list: what it writes, which account, who could see the effect, and
-how it is cleaned up. On a **shared** target, **print both lists and wait for the user to
-approve the writing list**, item by item. An approval covers the items named, in this run
-only. A writing check nobody approved is reported as **COULD-NOT-RUN: not approved**, never
-run "just once". On a **sandbox**, print both lists and proceed; the refusals below still
-hold.
+For each writing check, list: what it writes, which account, who could see the effect, how
+the write will be confirmed by a read, and how it is cleaned up. On a **shared** target,
+**print both lists and wait for the user to approve the writing list**, item by item. An
+approval covers the items named, in this run only. A writing check nobody approved is
+reported as **COULD-NOT-RUN: not approved**, never run "just once". On a **sandbox**, print
+both lists and proceed; the refusals below still hold.
+
+**Check the accounts' roles yourself.** Before planning which account does what, confirm
+each account's role on the target as a user would see it (a profile page, an admin link that
+appears or not), and record where you saw it. A testing guide or the doc's `role` field can be
+wrong. Seen on 2026-12-03: a dev-login user the guide called a participant was a site admin.
+
+### Refused whatever the approval
+
+On every target, shared or sandbox, refuse any check that would:
+- reach a real person (an email, a notification, a message, a mention, a page they watch);
+- write to a production system the staging host talks to (a shared mail relay, a
+  payment provider in live mode, an external wiki);
+- load-test, stress-test, fuzz or scan the host.
 
 ### Step 2b: the setup
 
@@ -257,11 +288,12 @@ Most tests need circumstances that do not exist yet: a campaign, room groups, a 
 participant accounts, an item in a given state. Building them is part of the job, and it is
 writing. Produce a **setup** before the run, as its own list:
 
-- each fixture to create (for example "campaign `agent-test-2026-11-29-rooms`, two room
+- each fixture to create (for example "campaign `agent-test-20261129-rooms`, two room
   groups, three participant accounts"), which test needs it, and how it is created: through
-  the UI as the purpose-made account, or through a listed `api_shortcut`;
-- every name carries the run's marker prefix (`agent-test-<date>-`), so it is findable and
-  cannot be mistaken for real content;
+  the UI as the purpose-made account, through a listed `api_shortcut`, or by the user
+  (below);
+- every name carries the run's marker prefix (`agent-test-<YYYYMMDD>-`, the same form as
+  fixture usernames), so it is findable and cannot be mistaken for real content;
 - **fixture user accounts** get the lowest role the test needs (never stronger than the
   purpose-made account's) and no real email address: an address on a reserved domain
   (`example.org`, or `.invalid` if the app accepts it), never a real inbox and never the
@@ -274,6 +306,23 @@ The setup is part of the writing list: on a shared target it is approved with th
 checks, item by item; on a sandbox it is printed and run. A test whose setup is refused or
 fails is **COULD-NOT-RUN: setup**, with what was missing. Keep the setup reusable: write it
 so the same circumstances can be rebuilt on the next round's bundle.
+
+**When it is built.** Right after signing in (step 3), before the step-4 checks that need it.
+Read-only checks that need no setup may run first. Steps 3 and 4 never wait for step 5: only
+the writing *checks* do.
+
+### Setup only the user can do
+
+Some circumstances can only be made by an operator: a console command, a shell on the host,
+an admin action the test account may not take. The agent never does these (it acts only as a
+user), but a test that needs one is not lost. List it in the setup as a **user step**: the
+exact command or action, where it runs (as a full path or host the user will recognise),
+what it should produce, and which test needs it. Ask for it in the same numbered list as the
+approvals. When the user reports it done, check its effect as a user would (the code works,
+the item appears) before relying on it. Not done, or not visible: that test is
+**COULD-NOT-RUN: setup (user step not done)**. Seen on 2026-12-03: access codes could only be
+made with an operator command in the Toolforge shell, and with no such path the test that
+needed them could not run.
 
 ### Fixture accounts: how usernames and passwords are stored
 
@@ -304,7 +353,8 @@ them:
   appears neither in the transcript nor on a command line. The helper prints only `ok:` /
   `fail:` lines, like session-login.
 - **Typing it into the app** (the sign-up form, a set-password page, a sign-in form) happens
-  only inside a probe process that reads the Keychain itself and fills the field. The agent
+  only inside the drive script's process (`fill_fixture_password`, which calls
+  `fixture_accounts.fill()`), which reads the Keychain itself and fills the field. The agent
   never types a password through interactive browser tools, never prints one, never puts one
   in a screenshot (mask password fields before capturing), and never reads one back.
 - **Signing in as a fixture account** goes through session-login's mechanism, pointed at the
@@ -325,13 +375,17 @@ them:
   so.
 
 **The helpers** (built 2026-11-29, tested offline only): `fixture_accounts.py` (`new`,
-`retire`, `list`, and a `fill()` function for probes) and `session_login.py --fixture
-<target>/<username>`, which takes the login settings from the target's `fixture_login`
-block in the targets doc (`login_path`, `check_path`, and session-login's optional fields).
-Their tests use a fake Keychain and a local fake app; neither has yet run against the real
-Keychain or a real staging host, so confirm the first real fixture sign-in before trusting a
-run. session-login's sign-in posts JSON; an app whose login is an HTML form needs the
-probe to sign in through the page with `fill()` instead.
+`retire`, `list`, and a `fill()` function the drive script uses) and `session_login.py
+--fixture <target>/<username>`, which takes the login settings from the target's
+`fixture_login` block in the targets doc (`login_path`, `check_path`, and session-login's
+optional fields). Both run step 0's check first. A username is never reused, retired or not.
+An account retired without `--app-removed` is a **LEFTOVER**: it keeps its slot under
+`fixture_max` and `list` flags it, until it is removed in the app and `retire --app-removed`
+is run on it. Their tests use a fake Keychain and a local fake app; neither has yet run
+against the real Keychain or a real staging host, so confirm the first real fixture sign-in
+before trusting a run. session-login's sign-in posts JSON; for an app whose login is an HTML
+form, the drive script signs in through the page instead (`--as anon`, then `fill` and
+`fill_fixture_password` steps), and that session lasts for that run of the script only.
 
 **Dev-login users** (added 2026-12-03, tested offline only). When the app's real sign-in is
 a third-party OAuth flow, driving it would leave the test environment. An app may instead
@@ -339,25 +393,26 @@ offer a fixed set of test users behind a signed link (`/dev/login/<user>?token=<
 `session_login.py --dev-login <target>/<username>` signs in that way. Its settings come from
 `test-users.json`, which the user writes beside the targets doc: the login path template,
 Keychain service, `check_path` and `check_user_field`, and the users the agent may act as.
-Each token sits in the Keychain (account = username), and the target must still pass the
-targets doc's production-host and label checks. These users are not purpose-made in the
+Each token sits in the Keychain (account = username), and the target must still pass step
+0's checks (the same `check_target` as every other path). These users are not purpose-made in the
 fixture sense: they are shared, already exist, and may carry state from earlier checks
 (joined consultations, votes). The plan says which state each test needs and how it was
 checked. The OAuth sign-in itself is then not covered by the run; say so in the report.
 
-**Standing sign-in permission.** A dev-login sign-in writes on a shared target: it creates
-or updates that user's participant row. It therefore needs approval unless the target's
-entry in `test-users.json` carries a `standing_permission` block with `"sign_in": true`. The
-user writes that block, never an agent, so it counts as written-down standing permission. It
-covers signing up or signing in as a listed user on that target, and nothing else: every
-write after sign-in (joining, consenting, voting) still needs per-item approval typed in the
-session.
+**Standing sign-in permission: OPEN, waiting on Lodewijk.** A dev-login sign-in writes on a
+shared target: it creates or updates that user's participant row. The draft rule was that it
+needs approval unless the target's entry in `test-users.json` carries a user-written
+`standing_permission` block with `"sign_in": true`, covering sign-in as a listed user on that
+target and nothing else. Two things are unresolved (review of 2026-12-04, defect 4):
+- **Where standing permissions may live.** The OpenCode session rules say only CLAUDE.md,
+  AGENTS.md or STATE.md hold them; this rule puts one in `test-users.json`. That is
+  Lodewijk's decision, not an agent's.
+- **Enforcement.** `session_login.py --dev-login` does not read the block, so today the rule
+  is convention only.
 
-Refuse outright, whatever the approval, any check that would:
-- reach a real person (an email, a notification, a message, a mention, a page they watch);
-- write to a production system the staging host talks to (a shared mail relay, a
-  payment provider in live mode, an external wiki);
-- load-test, stress-test, fuzz or scan the host.
+Until Lodewijk decides, **ask for approval before every dev-login sign-in on a shared target**,
+typed in the session, whatever the block says. Every write after sign-in (joining,
+consenting, voting) needs per-item approval either way.
 
 ## Step 3: sign in with a purpose-made account
 
@@ -365,7 +420,9 @@ Sign in only through the session-login mechanism, so the password never enters t
 transcript, and only with an account that was **made for this purpose**:
 
 - The login profile is listed under the target's `accounts` in the pre-agreed targets doc.
-  A profile that exists in session-login but is not listed for this target is refused.
+  A profile that exists in session-login but is not listed for this target is refused:
+  `session_login.py <profile> --target <target>` enforces this, plus step 0, and refuses a
+  profile whose host is not the target's.
 - Its entry says what it was made for (`purpose`, for example "agent testing on this
   target") and its `role`. The account was created for agent testing and is used for nothing
   else: never the user's own account, never a real contributor's, never a shared team login,
@@ -383,9 +440,36 @@ Treat the saved session file as a credential: never print, copy or attach it.
 
 ## Step 4: run the read-only checks
 
+### Driving the browser: one fenced script
+
+Every interaction with the target, signed in or not, goes through `staging_drive.py`. The
+interactive browser tools are not used on a staging target: they cannot load the saved
+session (so they would act as the user's own account, or need the cookie injected by hand,
+which is an edited cookie and puts it in the transcript), and they have no host fence.
+
+The agent writes **steps as data** (a JSON list: go to a path, click a control, fill a field,
+expect a text, answer dialogs, take a screenshot or a text snapshot), and the script runs
+them headless with the saved session of the chosen account. Before the browser starts it
+checks step 0, that the account is allowed on the target, that its session file exists, and
+every step: a goto off the test environment, a URL carrying a token, the dev-login route, or
+an API call not in `api_shortcuts` is refused. While running, it aborts any navigation off
+the environment's hosts (COULD-NOT-RUN: left the test environment) and any non-GET request to
+another host, paces actions from the doc, and backs off on 429/503. Because the steps are not
+code, one approval of the script covers the whole run, and a new steps file needs none.
+
+- **Working it out** (interpreting a loose test, building the setup, exploring): run short
+  steps files that end in a `snapshot`, read the snapshot, write the next steps.
+- **Running the tests and the replay:** the run record's steps files (step 7) are replayed
+  as they are.
+
+Seen on 2026-12-03: without this, signing in as the test account needed an ad-hoc driver
+script outside the approval flow.
+
+### Probe rules
+
 Use browser-verify's probe rules (headless, console/pageerror/requestfailed listeners
-attached, wait on locators, never `networkidle`), plus these, on shared and sandbox targets
-alike:
+attached, wait on locators, never `networkidle`; the drive script does all of these), plus
+these, on shared and sandbox targets alike:
 
 - **Pace requests.** At most `max_requests_per_minute`, one browser context unless the
   targets doc says otherwise. Block what the check does not need (analytics beacons, video) only if it
@@ -428,15 +512,24 @@ area, or is absent on a build without the change) or pre-existing, and label tha
 
 ## Step 5: run the approved writing checks, then clean up
 
-1. Mark everything you create so it is findable: a prefix such as `agent-test-<date>-` in a
+1. Mark everything you create so it is findable: the prefix `agent-test-<YYYYMMDD>-` in a
    title or name field, where the app allows one.
-2. Build the setup (step 2b), then run only the writing checks in the plan (on a shared
+2. With the setup in place (step 2b), run only the writing checks in the plan (on a shared
    target, only the approved ones), in the order listed. Note every deviation from the
    written interpretation as it happens.
+   - **Confirm every write with a read.** After each write, a step reads back its effect (the
+     item listed, the count changed, the API shortcut returns it). A write with no read-back
+     is not counted as done.
+   - **Confirm dialogs on purpose.** Some writes ask "Are you sure?" in a native dialog. The
+     drive script dismisses dialogs unless a `{"dialogs": "accept"}` step came first, and it
+     logs every dialog. Seen on 2026-12-03: a dismissed confirm() made a write silently not
+     happen; only the read-back showed it.
 3. On a **sandbox**, reset it with its `reset` route when the run ends, or say that it is
    left for the next reset; the rest of this step is for shared targets.
    On a **shared** target, **clean up** through the UI with the project config's `cleanup`
-   route (or a listed `api_shortcut`), then confirm with a read that each item is gone (or archived, if the app cannot delete). An item you could not remove is listed in
+   route (or a listed `api_shortcut`), then confirm with a read that each item is gone (or
+   archived, if the app cannot delete: seen on 2026-12-03, an empty consultation could be
+   deleted, one with votes only archived). An item you could not remove is listed in
    the report with its location, for the user to remove. Cleanup that only a human can do is
    handed over, never skipped silently.
 4. If a writing check had an effect you did not expect (an email sent, a visible change for
@@ -485,6 +578,10 @@ Then, as its own lines:
 - **Setup and deviations:** the fixtures built, how each test was interpreted, and every
   deviation from that interpretation, so a person can judge whether the test proved what it
   was meant to.
+- **Writes and cleanup:** each approved write, its read-back, whether it was cleaned up, and
+  what is left for the user.
+- **Disagreements with local** (step 6).
+- **One-line overall verdict.**
 
 ### The run record (deterministic and reproducible)
 
@@ -503,19 +600,15 @@ gitignored first). It describes **what was actually done**, not what was planned
    as passing.
 4. **Variables:** whatever has to change on a re-run (the date in the marker prefix, a
    generated ID) is named as a variable, never left as a literal that only worked once.
-5. **Replay probe:** where the steps can be automated, a probe file that replays the setup
-   and tests from the record, so the next round's bundle can be checked by running it again
-   (through content approval, like any probe). Steps that need human judgement stay as
-   written steps and are marked so.
+5. **Replay steps:** where the steps can be automated, the `staging_drive.py` steps files
+   that replay the setup and tests from the record, with the account each runs as, so the
+   next round's bundle can be checked by running them again. Steps that need human
+   judgement stay as written steps and are marked so.
 6. **Unexpected findings**, each as its own numbered reproduction.
 7. **Verdict per test**, matching the summary above.
 
 A re-run of the record on the same build should give the same verdicts. If it does not, that
 difference is itself a finding (flakiness, hidden state or timing) and is reported as such.
-- **Writes and cleanup:** each approved write, whether it was cleaned up, and what is left
-  for the user.
-- **Disagreements with local** (step 6).
-- **One-line overall verdict.**
 
 ## Plugging into pr-check
 
@@ -523,10 +616,11 @@ pr-check's config has a `staging_skill` slot, and its step 6 recommends a human 
 With `"staging_skill": "staging-verify"`:
 
 - pr-check step 6 still decides **whether** staging is needed, by its own criteria.
-- If it is, pr-check names this playbook and passes the finding-driven plan from its step 5,
-  as the test set, the PR head SHA as a bundle of one, and the target name. It does not run
-  it unasked: the
-  writing-check approval in step 2 belongs to the user, in the session that runs the checks.
+- If it is, pr-check names this playbook and passes the finding-driven plan from its step 5
+  as the test set, the PR as a bundle of one (step 1 picks its commit: the merge commit once
+  merged), and the target name. It does not run it unasked: the writing-check approval in
+  step 2 belongs to the user, in the session that runs the checks. pr-check's skill says the
+  same from its side (its step 6).
 - The verdict's staging section then carries this playbook's per-check verdicts and the
   target-and-build line. A COULD-NOT-RUN for version mismatch means "deploy, then re-run",
   not "verified".
