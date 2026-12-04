@@ -56,6 +56,12 @@ from something that went wrong that day.
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" --check <profile>   # no network, no values
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" <profile>           # sign in, verify, save
 ```
+For a staging-verify target, add `--target <target>`: the script then also runs step 0 (the
+target is pre-agreed, not a production host, has a staging label) and refuses a profile not
+listed under the target's `accounts` or not on its host. A plain sign-in still refuses a host
+in the targets doc's `production_hosts`. `--check-target <target>` prints the target's step-0
+result and entry without network, so you never read the targets doc yourself.
+
 Temporary fixture accounts made by `fixture_accounts.py` (staging-verify) sign in with
 `session_login.py --fixture <target>/<username>` instead; their profile comes from the
 pre-agreed targets doc and the fixtures file, not from `profiles.json`.
@@ -70,7 +76,9 @@ it without following the redirect, checks the session names that user, and saves
 `devlogin/<target>/<username>.state.json`. A 403 is a wrong token, a 404 a route that is off
 or a user the app does not know; one failure, then stop (the route is rate-limited).
 
-Then open the browser with the saved state, for example in Playwright:
+On a staging-verify target, open it only through `staging_drive.py --as <who>`, which loads
+the state itself and fences the run (see the staging-verify skill). On a local stack, open the
+browser with the saved state, for example in Playwright:
 `browser.new_context(storage_state="~/.config/agent-sessions/<profile>.state.json")`
 (expand `~` first). Never print, cat, copy or paste the state file; it holds the cookie.
 Use from Playwright was not yet tested end to end on 2026-11-27, so confirm the first
