@@ -86,7 +86,7 @@ $AGENT_SESSIONS_DIR:
                             "standing_permission": {             (shared targets only)
                               "sign_in": true, "granted_on": "YYYY-MM-DD",
                               "target": "<target>",
-                              "state_md": "~/agent/notes/<project>/STATE.md"}}}}
+                              "state_md": "$AGENT_NOTES_DIR/<project>/STATE.md"}}}}
 
 On a shared target (`kind` not "sandbox" in the targets doc) dev-login is refused unless
 the standing_permission block is present, dated, names this target, holds no other keys

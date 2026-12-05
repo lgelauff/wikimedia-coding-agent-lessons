@@ -402,14 +402,14 @@ checked. The OAuth sign-in itself is then not covered by the run; say so in the 
 **Standing sign-in permission** (decided by Lodewijk, 2026-12-05: option B of review defect 4).
 A dev-login sign-in writes on a shared target: it creates or updates that user's participant
 row. It may happen without a per-run ask only when **both** hold:
-1. **The grant is in STATE.md.** The project's `~/agent/notes/<project>/STATE.md` has, under
+1. **The grant is in STATE.md.** The project's STATE.md (`$AGENT_NOTES_DIR/<project>/STATE.md`) has, under
    a `## Standing…` heading, a line naming the target, the date, `dev-login` and `sign-in`.
    It is written only after Lodewijk's yes, typed in a chat that counts, and quotes it with
    that date.
 2. **A dated copy is in `test-users.json`.** The target's entry carries
    ```json
    "standing_permission": {"sign_in": true, "granted_on": "YYYY-MM-DD",
-                           "target": "<target>", "state_md": "~/agent/notes/<project>/STATE.md"}
+                           "target": "<target>", "state_md": "<notes dir>/<project>/STATE.md"}
    ```
    It has no other keys except an optional `note`. Lodewijk writes it; `~/.config/agent-sessions`
    is outside the agent write boundary, so an agent cannot grant itself the block.
