@@ -128,6 +128,8 @@ class SessionLoginTests(unittest.TestCase):
 
 TOKEN = "devtoken-that-must-never-be-printed-456"  # pragma: allowlist secret (test fixture)
 DEV_COOKIE = "devsession-cookie-value-789"
+GRANT_DATE = "2026-12-05"
+GRANT_LINE = f"- dev-login sign-in as listed test users on stg ({GRANT_DATE}, Lodewijk in chat)"
 
 
 class _DevApp(http.server.BaseHTTPRequestHandler):
@@ -185,12 +187,35 @@ class DevLoginTests(unittest.TestCase):
         os.environ["AGENT_SESSIONS_DIR"] = str(self.dir)
         self.base = f"http://127.0.0.1:{self.srv.server_port}"
         self._write_targets()
-        (self.dir / "test-users.json").write_text(json.dumps({"targets": {"stg": {
+        self.notes = pathlib.Path(self.tmp.name) / "notes"
+        (self.notes / "proj").mkdir(parents=True)
+        self.state_md = self.notes / "proj" / "STATE.md"
+        self._old_notes = os.environ.get("AGENT_NOTES_DIR")
+        os.environ["AGENT_NOTES_DIR"] = str(self.notes)
+        self._write_state(GRANT_LINE)
+        self._write_users()
+
+    def _write_state(self, standing_lines, other="## Open\n- something else\n"):
+        self.state_md.write_text(f"# State\n\n{other}\n## Standing permissions\n{standing_lines}\n"
+                                 "## Waiting on Lodewijk\n- nothing\n")
+
+    def _standing(self, **over):
+        sp = {"sign_in": True, "granted_on": GRANT_DATE, "target": "stg", "state_md": str(self.state_md)}
+        sp.update(over)
+        return {k: v for k, v in sp.items() if v is not None}
+
+    def _write_users(self, standing="default"):
+        entry = {
             "login": {"kind": "dev-login", "path": "/dev/login/{username}?token={secret}",
                       "keychain_service": "agent-devlogin-stg", "check_path": "/api/v1/session",
                       "check_user_field": "data.user.username", "version_field": "data.gitVersion"},
             "users": [{"username": "dev-user-1"}, {"username": "dev-user-2"}, {"username": "dev-user-9"}],
-        }}}))
+        }
+        if standing == "default":
+            standing = self._standing()
+        if standing is not None:
+            entry["standing_permission"] = standing
+        (self.dir / "test-users.json").write_text(json.dumps({"targets": {"stg": entry}}))
 
     def _write_targets(self, **over):
         doc = {"production_hosts": ["prod.example.org"], "label_pattern": "^127$",
@@ -205,13 +230,17 @@ class DevLoginTests(unittest.TestCase):
             os.environ.pop("AGENT_SESSIONS_DIR", None)
         else:
             os.environ["AGENT_SESSIONS_DIR"] = self._old_env
+        if self._old_notes is None:
+            os.environ.pop("AGENT_NOTES_DIR", None)
+        else:
+            os.environ["AGENT_NOTES_DIR"] = self._old_notes
         self.tmp.cleanup()
 
-    def _run(self, spec, token=TOKEN):
+    def _run(self, spec, token=TOKEN, get_secret=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
-                rc = sl.login_dev(spec, get_secret=lambda s, a: token)
+                rc = sl.login_dev(spec, get_secret=get_secret or (lambda s, a: token))
             except sl.ConfigError as e:
                 print(f"config: {e}", file=sys.stderr)
                 rc = 2
@@ -224,6 +253,7 @@ class DevLoginTests(unittest.TestCase):
         rc, out, err = self._run("stg/dev-user-1")
         self.assertEqual(rc, 0, err)
         self.assertIn("ok: dev-user-1 signed in on stg; version abc1234", out)
+        self.assertIn(f"relied on standing permission of {GRANT_DATE}", out)
         for text in (out, err):
             self.assertNotIn(TOKEN, text)
             self.assertNotIn(DEV_COOKIE, text)
@@ -315,6 +345,81 @@ class DevLoginTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("InvalidURL", err)
         self.assertNotIn(TOKEN, out + err)
+
+    # Standing permission, option B for review defect 4 (Lodewijk, 2026-12-05): a dev-login
+    # sign-in on a shared target needs the grant in STATE.md plus a dated mirror in
+    # test-users.json. Each refusal must come before the Keychain is read.
+
+    def _refused(self, needle):
+        def no_keychain(s, a):
+            raise AssertionError("Keychain read before the standing-permission check")
+        rc, out, err = self._run("stg/dev-user-1", get_secret=no_keychain)
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn(needle, err)
+        self.assertFalse(self._state("dev-user-1").exists())
+
+    def test_no_block_is_refused(self):
+        self._write_users(standing=None)
+        self._refused("no standing_permission block")
+
+    def test_block_claiming_more_than_sign_in_is_refused(self):
+        self._write_users(standing=self._standing(writes=True))
+        self._refused("covers sign-in only")
+
+    def test_sign_in_not_true_is_refused(self):
+        self._write_users(standing=self._standing(sign_in="yes"))
+        self._refused("sign_in is not true")
+
+    def test_block_for_another_target_is_refused(self):
+        self._write_users(standing=self._standing(target="other"))
+        self._refused("must name this target")
+
+    def test_missing_bad_or_future_date_is_refused(self):
+        for d in (None, "05-12-2026", "2999-01-01"):
+            self._write_users(standing=self._standing(granted_on=d))
+            self._refused("granted_on")
+
+    def test_state_md_outside_the_notes_dir_or_misnamed_is_refused(self):
+        stray = pathlib.Path(self.tmp.name) / "STATE.md"
+        stray.write_text(self.state_md.read_text())
+        self._write_users(standing=self._standing(state_md=str(stray)))
+        self._refused("must be a STATE.md under")
+        other = self.notes / "proj" / "NOTES.md"
+        other.write_text(self.state_md.read_text())
+        self._write_users(standing=self._standing(state_md=str(other)))
+        self._refused("must be a STATE.md under")
+        self._write_users(standing=self._standing(state_md=None))
+        self._refused("state_md must name")
+
+    def test_grant_gone_from_state_md_is_drift_and_refused(self):
+        self._write_state("- read-only GitHub access")
+        self._refused("drifted")
+
+    def test_grant_with_another_date_is_refused(self):
+        self._write_state(GRANT_LINE.replace(GRANT_DATE, "2026-11-01"))
+        self._refused("drifted")
+
+    def test_grant_line_outside_the_standing_section_does_not_count(self):
+        self._write_state("- read-only GitHub access", other="## Open\n" + GRANT_LINE + "\n")
+        self._refused("drifted")
+
+    def test_sandbox_target_needs_no_block(self):
+        self._write_users(standing=None)
+        self._write_targets(targets={"stg": {"base_url": self.base, "kind": "sandbox"}})
+        rc, out, err = self._run("stg/dev-user-1")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("sandbox target, no standing permission needed", out)
+
+    def test_check_target_report_shows_the_grant_or_its_absence(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sl.check_target_report("stg")
+        self.assertIn(f"dev-login       standing permission of {GRANT_DATE}", out.getvalue())
+        self._write_users(standing=None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sl.check_target_report("stg")
+        self.assertIn("NO standing permission, ask in chat", out.getvalue())
 
 
 class TargetTests(unittest.TestCase):

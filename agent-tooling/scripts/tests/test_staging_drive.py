@@ -27,7 +27,13 @@ class _Base(unittest.TestCase):
         self.dir = root / "sessions"
         self.dir.mkdir()
         self.out = root / "repo" / ".claude" / "staging-verify" / "run1"
-        self._env = mock.patch.dict(os.environ, {"AGENT_SESSIONS_DIR": str(self.dir)})
+        notes = root / "notes" / "proj"
+        notes.mkdir(parents=True)
+        self.state_md = notes / "STATE.md"
+        self.state_md.write_text("## Standing permissions\n"
+                                 "- dev-login sign-in as listed test users on stg (2026-12-05)\n")
+        self._env = mock.patch.dict(os.environ, {"AGENT_SESSIONS_DIR": str(self.dir),
+                                                 "AGENT_NOTES_DIR": str(root / "notes")})
         self._env.start()
         self.write_targets()
         (self.dir / "profiles.json").write_text(json.dumps({"agent": {
@@ -37,7 +43,9 @@ class _Base(unittest.TestCase):
             "login": {"kind": "dev-login", "path": "/dev/login/{username}?token={secret}",
                       "keychain_service": "k", "check_path": "/api/v1/session",
                       "check_user_field": "data.user.username"},
-            "users": [{"username": "dev-user-2"}]}}}))
+            "users": [{"username": "dev-user-2"}],
+            "standing_permission": {"sign_in": True, "granted_on": "2026-12-05", "target": "stg",
+                                    "state_md": str(self.state_md)}}}}))
         self.steps = root / "steps.json"
 
     def tearDown(self):
@@ -161,6 +169,14 @@ class PrepareTests(_Base):
         with self.assertRaisesRegex(sl.ConfigError, "not a listed test user"):
             self.prep("dev-login:dev-user-1")
         with self.assertRaisesRegex(sl.ConfigError, "--dev-login stg/dev-user-2"):
+            self.prep("dev-login:dev-user-2")
+
+    def test_dev_login_run_refused_once_the_grant_is_gone_from_state_md(self):
+        sl._write_private(sl.dev_login_state_path("stg", "dev-user-2"), {"cookies": [], "origins": []})
+        self.assertEqual(self.prep("dev-login:dev-user-2")["session"],
+                         sl.dev_login_state_path("stg", "dev-user-2"))
+        self.state_md.write_text("## Standing permissions\n- read-only GitHub access\n")
+        with self.assertRaisesRegex(sl.TargetRefused, "drifted"):
             self.prep("dev-login:dev-user-2")
 
     def test_fixture_must_be_live_on_a_fixture_target(self):

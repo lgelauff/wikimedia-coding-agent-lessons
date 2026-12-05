@@ -82,7 +82,18 @@ $AGENT_SESSIONS_DIR:
                                       "check_path": "/api/v1/session",
                                       "check_user_field": "data.user.username",
                                       "version_field": "data.gitVersion"},   (optional)
-                            "users": [{"username": "..."}, ...]}}}
+                            "users": [{"username": "..."}, ...],
+                            "standing_permission": {             (shared targets only)
+                              "sign_in": true, "granted_on": "YYYY-MM-DD",
+                              "target": "<target>",
+                              "state_md": "~/agent/notes/<project>/STATE.md"}}}}
+
+On a shared target (`kind` not "sandbox" in the targets doc) dev-login is refused unless
+the standing_permission block is present, dated, names this target, holds no other keys
+(it covers sign-in only), and the STATE.md it names has a line under a "## Standing"
+heading with the target, the date, "dev-login" and "sign-in". The grant itself is
+Lodewijk's, typed in a chat; the block only mirrors it. Passing this check is never
+approval for anything after sign-in.
 
 It opens the link without following the redirect, requires a 302/303 that stays on the
 target and sets a cookie, then requires `check_path` to answer JSON whose
@@ -96,6 +107,7 @@ Stdlib only; runs on /usr/bin/python3 (3.9).
 from __future__ import annotations
 
 import argparse
+import datetime
 import http.cookiejar
 import json
 import os
@@ -418,6 +430,72 @@ def _dig(obj, dotted: str):
     return obj
 
 
+def notes_dir() -> pathlib.Path:
+    d = os.environ.get("AGENT_NOTES_DIR")
+    return pathlib.Path(d).expanduser() if d else pathlib.Path.home() / "agent" / "notes"
+
+
+STANDING_KEYS = {"sign_in", "granted_on", "target", "state_md", "note"}
+
+
+def check_standing(target: str, users_entry: dict, kind: str) -> dict | None:
+    """Option B (Lodewijk, 2026-12-05): a dev-login sign-in on a shared target needs a
+    standing permission that lives in STATE.md and is mirrored, dated, in test-users.json.
+
+    This is a floor, never approval. It refuses when the mirror is missing or malformed,
+    when it claims more than sign-in, or when the STATE.md it names has no matching grant
+    line under a "## Standing" heading. test-users.json sits outside the agent write
+    boundary, so an agent cannot grant itself the mirror. Sandbox targets need none.
+    Returns the block (with the date relied on) or None for a sandbox. Raises TargetRefused."""
+    if kind != "shared":
+        return None
+    sp = users_entry.get("standing_permission")
+    how = ("dev-login on a shared target needs a standing permission: Lodewijk's grant in "
+           "STATE.md (## Standing) plus a dated standing_permission block in test-users.json")
+    if not isinstance(sp, dict):
+        raise TargetRefused(f"{target}: no standing_permission block. {how}. Until then, ask in chat.")
+    extra = sorted(set(sp) - STANDING_KEYS)
+    if extra:
+        raise TargetRefused(f"{target}: standing_permission has keys it may not have ({', '.join(extra)}); "
+                            "it covers sign-in only, every write after sign-in needs per-item approval")
+    if sp.get("sign_in") is not True:
+        raise TargetRefused(f"{target}: standing_permission.sign_in is not true. {how}.")
+    if sp.get("target") != target:
+        raise TargetRefused(f"{target}: standing_permission.target must name this target ({target!r})")
+    try:
+        granted = datetime.date.fromisoformat(str(sp.get("granted_on")))
+    except ValueError:
+        raise TargetRefused(f"{target}: standing_permission.granted_on is missing or not YYYY-MM-DD")
+    if granted > datetime.date.today():
+        raise TargetRefused(f"{target}: standing_permission.granted_on {granted} is in the future")
+    raw = sp.get("state_md")
+    if not isinstance(raw, str) or not raw:
+        raise TargetRefused(f"{target}: standing_permission.state_md must name the STATE.md holding the grant")
+    f = pathlib.Path(raw).expanduser()
+    root = notes_dir().resolve()
+    try:
+        real = f.resolve(strict=True)
+    except (FileNotFoundError, RuntimeError):
+        raise TargetRefused(f"{target}: standing_permission.state_md {raw} does not exist")
+    if f.name != "STATE.md" or root not in real.parents:
+        raise TargetRefused(f"{target}: standing_permission.state_md must be a STATE.md under {root}")
+    section, found = False, False
+    for line in real.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            section = line[3:].strip().lower().startswith("standing")
+            continue
+        low = line.lower()
+        if section and target in line and granted.isoformat() in line and "sign-in" in low \
+                and "dev-login" in low:
+            found = True
+            break
+    if not found:
+        raise TargetRefused(f"{target}: {real} has no grant line under '## Standing' naming {target}, "
+                            f"{granted}, dev-login and sign-in; the mirror in test-users.json has "
+                            "drifted from STATE.md or the grant was never written")
+    return {"granted_on": granted.isoformat(), "state_md": str(real)}
+
+
 def dev_login_state_path(target: str, username: str) -> pathlib.Path:
     return sessions_dir() / "devlogin" / target / f"{username}.state.json"
 
@@ -450,7 +528,8 @@ def load_dev_login(spec: str) -> dict:
     names = [u.get("username") for u in t.get("users", []) if isinstance(u, dict)]
     if username not in names:
         raise ConfigError(f"{username!r} is not a listed test user for {target!r} (have: {', '.join(map(str, names)) or 'none'})")
-    return {"target": target, "username": username, "base_url": base, "host": host,
+    standing = check_standing(target, t, t0["kind"])
+    return {"standing": standing, "target": target, "username": username, "base_url": base, "host": host,
             "path": path, "keychain_service": lg["keychain_service"],
             "check_path": lg["check_path"], "check_user_field": lg["check_user_field"],
             "version_field": lg.get("version_field")}
@@ -521,7 +600,10 @@ def login_dev(spec: str, *, get_secret=keychain_password) -> int:
     _write_private(out, _storage_state(jar, c["host"]))
     version = _dig(answer, c["version_field"]) if c.get("version_field") else None
     vtxt = f"; version {version}" if isinstance(version, str) and len(version) <= 64 else ""
-    print(f"ok: {c['username']} signed in on {c['target']}{vtxt}; session saved to {out} (mode 600)")
+    st = c.get("standing")
+    stxt = (f"; relied on standing permission of {st['granted_on']} ({st['state_md']}), sign-in only"
+            if st else "; sandbox target, no standing permission needed")
+    print(f"ok: {c['username']} signed in on {c['target']}{vtxt}{stxt}; session saved to {out} (mode 600)")
     return 0
 
 
@@ -566,10 +648,14 @@ def check_target_report(target: str) -> int:
         users = {}
     names = [u.get("username") for u in users.get("users", []) if isinstance(u, dict)]
     if names:
-        sp = users.get("standing_permission") if isinstance(users.get("standing_permission"), dict) else {}
-        print(f"  dev-login users {', '.join(map(str, names))}"
-              f"; standing_permission.sign_in {'true' if sp.get('sign_in') is True else 'not set'}"
-              " (OPEN: whether this counts is Lodewijk's decision; see the playbook)")
+        try:
+            st = check_standing(target, users, t["kind"])
+            stxt = (f"standing permission of {st['granted_on']} ({st['state_md']}), sign-in only"
+                    if st else "sandbox, no standing permission needed")
+        except TargetRefused as err:
+            stxt = f"NO standing permission, ask in chat before each sign-in ({err})"
+        print(f"  dev-login users {', '.join(map(str, names))}")
+        print(f"  dev-login       {stxt}")
     return 0
 
 

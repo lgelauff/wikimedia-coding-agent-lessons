@@ -25,7 +25,7 @@ as a user (API only for pre-approved shortcuts), and a provided test set over a 
 - Step 1: deployed version
 - Step 2: the check list (read-only first); refused whatever the approval
 - Step 2b: the setup; setup only the user can do; fixture accounts; dev-login users;
-  standing sign-in permission (OPEN)
+  standing sign-in permission
 - Step 3: sign in with a purpose-made account
 - Step 4: run the read-only checks; driving the browser (staging_drive.py)
 - Step 4b: watch and explore
@@ -399,20 +399,31 @@ fixture sense: they are shared, already exist, and may carry state from earlier 
 (joined consultations, votes). The plan says which state each test needs and how it was
 checked. The OAuth sign-in itself is then not covered by the run; say so in the report.
 
-**Standing sign-in permission: OPEN, waiting on Lodewijk.** A dev-login sign-in writes on a
-shared target: it creates or updates that user's participant row. The draft rule was that it
-needs approval unless the target's entry in `test-users.json` carries a user-written
-`standing_permission` block with `"sign_in": true`, covering sign-in as a listed user on that
-target and nothing else. Two things are unresolved (review of 2026-12-04, defect 4):
-- **Where standing permissions may live.** The OpenCode session rules say only CLAUDE.md,
-  AGENTS.md or STATE.md hold them; this rule puts one in `test-users.json`. That is
-  Lodewijk's decision, not an agent's.
-- **Enforcement.** `session_login.py --dev-login` does not read the block, so today the rule
-  is convention only.
+**Standing sign-in permission** (decided by Lodewijk, 2026-12-05: option B of review defect 4).
+A dev-login sign-in writes on a shared target: it creates or updates that user's participant
+row. It may happen without a per-run ask only when **both** hold:
+1. **The grant is in STATE.md.** The project's `~/agent/notes/<project>/STATE.md` has, under
+   a `## Standing…` heading, a line naming the target, the date, `dev-login` and `sign-in`.
+   It is written only after Lodewijk's yes, typed in a chat that counts, and quotes it with
+   that date.
+2. **A dated copy is in `test-users.json`.** The target's entry carries
+   ```json
+   "standing_permission": {"sign_in": true, "granted_on": "YYYY-MM-DD",
+                           "target": "<target>", "state_md": "~/agent/notes/<project>/STATE.md"}
+   ```
+   It has no other keys except an optional `note`. Lodewijk writes it; `~/.config/agent-sessions`
+   is outside the agent write boundary, so an agent cannot grant itself the block.
 
-Until Lodewijk decides, **ask for approval before every dev-login sign-in on a shared target**,
-typed in the session, whatever the block says. Every write after sign-in (joining,
-consenting, voting) needs per-item approval either way.
+`session_login.py --dev-login` (and `staging_drive.py --as dev-login:`) refuse a shared target
+when the copy is missing, undated, names another target or claims more than sign-in, or when
+the STATE.md it names no longer has the matching grant line. That last case is drift: STATE.md
+is overwritten as work moves, so a grant dropped there ends the permission at the next sign-in.
+On success the script prints the date it relied on; put that line in the report. `--check-target`
+shows the same result without signing in. Sandbox targets need no grant.
+
+The check is a floor, never approval. With no grant, **ask before every dev-login sign-in on a
+shared target**, typed in the session. Every write after sign-in (joining, consenting,
+voting) needs per-item approval either way.
 
 ## Step 3: sign in with a purpose-made account
 
