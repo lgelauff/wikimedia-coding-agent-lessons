@@ -2,7 +2,7 @@
 """Check the central data-locations record (what is where, and whether each copy counts).
 
 Usage: data_locations_check.py [PATH_TO_TSV] [--today YYYY-MM-DD] [--no-fs] [--registry REGISTRY_JSON ...] [--data-root DIR]
-       data_locations_check.py [PATH_TO_TSV] --before-delete DATASET_ID@LOCATION [...]
+       data_locations_check.py [PATH_TO_TSV] --before-delete DATASET_ID@LOCATION[#PATH_TEXT] [...]
 Default TSV: ~/agent/notes/data-locations/DATA-LOCATIONS.tsv  (public-text: ok, documented default, also in AGENTS.md)
 Exit 0 = clean (warnings allowed), 1 = errors found, 2 = file missing or unreadable.
 
@@ -23,6 +23,8 @@ counting copies that would REMAIN. One line per target:
   BLOCK below the minimum, or the target row itself is unverified, or (mac/drive, with --fs) its
         size on disk differs from the register. A row note "delete-exception: <ruling>" lifts
         the minimum. Exit 0 only when every target is OK; exit codes then reflect only the gate.
+  A location holding two copies (old + v2 HF repo, two drive folders) is BLOCKed until the target
+  names one: DATASET_ID@LOCATION#<text from its path> (P047, 2026-12-05).
 """
 import argparse
 import csv
@@ -214,29 +216,44 @@ def before_delete(rows, targets, today=None, check_fs=False):
     rows whose path is gone. All targets are removed together before counting."""
     today = today or date.today()
     out = []
-    gone = set()
+    gone = set()  # id() of the rows being deleted (P047: per row, not per location)
     parsed = []
     for t in targets:
-        ds, sep, loc = t.rpartition("@")
-        parsed.append((t, ds, loc, sep))
-        gone.add((ds, loc))
-    for t, ds, loc, sep in parsed:
+        # P047 (2026-12-05): two hf-private repos (old + v2) were one "location", so deleting the
+        # old repo also "deleted" v2. "#<path text>" names the one copy when a location has several.
+        head, _, sel = t.partition("#")
+        ds, sep, loc = head.rpartition("@")
+        live = [r for r in rows if r["dataset_id"] == ds and r["location"] == loc
+                and r["status"] != "removed"]
+        picked = [r for r in live if sel in r["path"]] if sel else live
+        parsed.append((t, ds, loc, sep, sel, live, picked))
+        if sel or len({r["path"] for r in live}) <= 1:
+            gone.update(id(r) for r in picked)
+    for t, ds, loc, sep, sel, live, targets_live in parsed:
         ds_rows = [r for r in rows if r["dataset_id"] == ds]
         if not sep or not ds_rows:
             out.append((False, "BLOCK %s: no such dataset_id@location in the register" % t))
             continue
-        targets_live = [r for r in ds_rows if r["location"] == loc and r["status"] != "removed"]
-        if not targets_live:
+        if not live:
             out.append((False, "BLOCK %s: no live row at %s to delete" % (t, loc)))
             continue
-        left_rows = [r for r in ds_rows if (r["dataset_id"], r["location"]) not in gone and counts(r)]
+        if not sel and len({r["path"] for r in live}) > 1:
+            out.append((False, "BLOCK %s: %d live copies at %s (%s); name the one to delete as "
+                        "%s@%s#<text from its path>" % (t, len(live), loc,
+                                                        " | ".join(sorted({r["path"] for r in live})), ds, loc)))
+            continue
+        if not targets_live:
+            out.append((False, "BLOCK %s: no live row at %s whose path contains %r" % (t, loc, sel)))
+            continue
+        left_rows = [r for r in ds_rows if id(r) not in gone and counts(r)]
         best = {}  # P025: one copy per location (HF is one), the freshest row stands for it
         for r in left_rows:
             if place(r) not in best or r["verified_at"] > best[place(r)]["verified_at"]:
                 best[place(r)] = r
         left = sorted(best.values(), key=lambda r: r["verified_at"], reverse=True)
         names = ", ".join(sorted(best)) or "none"
-        line = "deletes %s @ %s; remaining verified copies: %s (%d)" % (ds, loc, names, len(left))
+        line = "deletes %s @ %s%s; remaining verified copies: %s (%d)" % (
+            ds, loc, (" [path contains %r]" % sel) if sel else "", names, len(left))
         # P026: never approve deleting an object nobody has checked, or one that changed on disk.
         unchecked = [r for r in targets_live if not byte_checked(r)]
         if unchecked:
@@ -374,7 +391,7 @@ def main(argv=None):
                     help="also cross-check a project registry.json against the TSV (repeatable)")
     ap.add_argument("--data-root", help="checkout that holds the registry's data "
                     "(default: the registry's git checkout, or the main one for a worktree)")
-    ap.add_argument("--before-delete", action="append", default=[], metavar="DATASET_ID@LOCATION",
+    ap.add_argument("--before-delete", action="append", default=[], metavar="DATASET_ID@LOCATION[#PATH_TEXT]",
                     help="count the verified copies that would remain after deleting these (repeatable)")
     args = ap.parse_args(argv)
     today = parse_date(args.today) if args.today else date.today()

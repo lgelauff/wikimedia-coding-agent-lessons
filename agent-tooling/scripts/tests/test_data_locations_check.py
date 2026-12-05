@@ -364,6 +364,31 @@ class BeforeDelete(unittest.TestCase):
         [(ok, _)] = self.gate([row(**{"class": "cache"}), row(**{"class": "cache"}, location="drive")], "p/ds@hague")
         self.assertFalse(ok)
 
+    def test_two_repos_at_one_location_are_told_apart(self):
+        # P047 (2026-12-05): old private HF repo + v2 repo are both hf-private; deleting the
+        # old repo by location also "deleted" v2, so the gate could not see v2 would remain.
+        old = row(location="hf-private", path="hf private owner/workdata @d5d11600 : item")
+        v2 = row(location="hf-private", path="hf://datasets/owner/workdata-v2/ item")
+        rows = [old, v2, row(location="drive")]
+        # without a selector the target is ambiguous: refuse, and say how to name it
+        [(ok, line)] = self.gate(rows, "p/ds@hf-private")
+        self.assertFalse(ok)
+        self.assertIn("2 live copies at hf-private", line)
+        self.assertIn("p/ds@hf-private#", line)
+        # naming the old repo: v2 (hf) + drive remain, which is 2 locations
+        [(ok, line)] = self.gate(rows, "p/ds@hf-private#workdata @")
+        self.assertTrue(ok, line)
+        self.assertIn("remaining verified copies: drive, hf (2)", line)
+        # if v2 is unverified, deleting the old repo leaves only the drive
+        rows2 = [old, row(location="hf-private", path=v2["path"], verified_how="ls sizes"), row(location="drive")]
+        [(ok, line)] = self.gate(rows2, "p/ds@hf-private#workdata @")
+        self.assertFalse(ok)
+        self.assertIn("remaining verified copies: drive (1)", line)
+        # a selector matching nothing is refused
+        [(ok, line)] = self.gate(rows, "p/ds@hf-private#no-such-repo")
+        self.assertFalse(ok)
+        self.assertIn("whose path contains", line)
+
     def test_unknown_target_blocked(self):
         self.assertFalse(self.gate([row()], "p/other@hague")[0][0])
         self.assertFalse(self.gate([row()], "p/ds@mac")[0][0])
