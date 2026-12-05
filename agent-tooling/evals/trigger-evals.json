@@ -10,8 +10,14 @@
     },
     {
       "id": "browser-repro",
-      "query": "the arguments tab is coming up blank on staging after my last commit. confirm whether it's actually broken in a browser or if I'm just seeing a cache thing",
+      "query": "the arguments tab is coming up blank on my local stack after my last commit. confirm whether it's actually broken in a browser or if I'm just seeing a cache thing",
       "expect_skill": "browser-verify"
+    },
+    {
+      "id": "browser-repro-staging",
+      "query": "the arguments tab is coming up blank on staging after my last commit. confirm whether it's actually broken in a browser or if I'm just seeing a cache thing",
+      "expect_skill": "staging-verify",
+      "note": "Was browser-repro's query until 2026-12-04. A remote staging host needs staging-verify's host, version and account checks; routing this to browser-verify is the crowding failure the staging-verify review found."
     },
     {
       "id": "overnight-prep",
@@ -179,6 +185,22 @@
     {
       "id": "session-login-nearmiss-browser",
       "query": "I'm already signed in on staging, just check whether the arguments tab renders blank after the last deploy",
+      "expect_skill": "staging-verify",
+      "note": "Near miss for session-login: no sign-in is asked for. Until 2026-12-04 this expected browser-verify; a remote staging host is staging-verify's, and the user's own signed-in browser is not the test account."
+    },
+    {
+      "id": "staging-verify-fix-live",
+      "query": "PR 412 got deployed to test2 this morning. check on staging that the vote button actually submits now and that it's really running that commit",
+      "expect_skill": "staging-verify"
+    },
+    {
+      "id": "staging-verify-from-pr-check",
+      "query": "pr-check says this needs a staging pass. can you do that pass yourself on the staging wiki with the agent test account instead of me clicking through",
+      "expect_skill": "staging-verify"
+    },
+    {
+      "id": "staging-verify-nearmiss-local",
+      "query": "spin up the local stack and confirm the arguments tab no longer throws a console error",
       "expect_skill": "browser-verify"
     }
   ]

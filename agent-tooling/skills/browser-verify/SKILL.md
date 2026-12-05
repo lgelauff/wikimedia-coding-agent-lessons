@@ -1,17 +1,18 @@
 ---
 name: browser-verify
 description: >-
-  Find out whether a page actually works, by driving a real headless browser. Use
-  whenever someone reports UI behaviour and wants it confirmed or disproved — "the
-  arguments tab is blank on staging", "is this fix live", "did that break
-  anything", "test the UI locally", "confirm this bug still reproduces" — or hands
-  you specific things to try in the running app. Use it INSTEAD of reading the
-  code and reasoning about it: inspecting the source is the obvious move and it
-  cannot tell you what the browser did, because the failures that reach a user are
-  the ones the code looks fine for — a silent JS error, a route that renders
-  unstyled, a cached bundle. This reproduces or verifies in headless Chromium and
-  checks the adjacent paths a fix most plausibly broke. Lighter than a full PR
-  gate; pairs with pr-check's local-verification step.
+  Find out whether a page actually works on a LOCAL stack, by driving a real headless
+  browser. Use whenever someone reports UI behaviour on their own machine and wants it
+  confirmed or disproved — "the arguments tab is blank on my local build", "did that
+  break anything", "test the UI locally", "confirm this bug still reproduces on the dev
+  server" — or hands you specific things to try in the locally running app. Use it
+  INSTEAD of reading the code and reasoning about it: inspecting the source is the
+  obvious move and it cannot tell you what the browser did, because the failures that
+  reach a user are the ones the code looks fine for — a silent JS error, a route that
+  renders unstyled, a cached bundle. This reproduces or verifies in headless Chromium
+  and checks the adjacent paths a fix most plausibly broke. Lighter than a full PR
+  gate; pairs with pr-check's local-verification step. Near miss: anything on a remote
+  staging, test or preview host ("is the fix live on staging") is staging-verify.
 ---
 
 # browser-verify — headless browser verification
@@ -41,12 +42,12 @@ Ensure Playwright is present (once):
 python3 -c "import playwright" 2>/dev/null || pip install playwright
 python3 -c "import playwright" && playwright install chromium
 ```
-<!-- lint: allow bare-script -->
-Copy [`references/playwright-template.py`](references/playwright-template.py) to a scratch `probe.py`, set `BASE_URL`, and fill one `check(...)` per plan item (login/navigate in SETUP). Keep the console/pageerror/requestfailed listeners — console errors are failures. Wait on locators, never `networkidle`. Run headless:
+Copy [`references/playwright-template.py`](references/playwright-template.py) to `.claude/browser-verify/probe.py` in the consuming repo, set `BASE_URL`, and fill one `check(...)` per plan item (login/navigate in SETUP). Keep the console/pageerror/requestfailed listeners — console errors are failures. Wait on locators, never `networkidle`. Show the probe to the user, then approve it by content and run exactly the approved bytes:
 ```bash
-python3 probe.py    # exit 0 = all checks pass + no console/page errors
+python3 "${AGENT_TOOLING_ROOT}/scripts/script_approval.py" approve .claude/browser-verify/probe.py --note "browser-verify <what>"
+python3 "${AGENT_TOOLING_ROOT}/scripts/script_approval.py" run .claude/browser-verify/probe.py   # exit 0 = all checks pass + no console/page errors
 ```
-Allowlist `Bash(python3 *probe.py*)` and `Bash(playwright install*)` to keep it prompt-free.
+The `approve` prompt is the approval; any edit to the probe needs a fresh one. **Never allowlist an interpreter wildcard** such as `python3 *probe.py*`: it matches `python3 -c '<anything>' probe.py`, so it allows arbitrary code (`audit_allowlist.py` flags it). `playwright install chromium` is allowlistable as that exact text.
 
 For a **pure screenshot** (a screen or a bug, no assertions), skip the probe and call the shared helper: `python3 "${AGENT_TOOLING_ROOT}/scripts/capture.py" --url <route> --out shot.png [--login dev-user-1] [--clip SELECTOR] [--viewport 390x844] [--dark]`. Same shot logic as this template, factored out so other skills share it; saves the PNG + a sidecar with console errors / final URL / sha256.
 

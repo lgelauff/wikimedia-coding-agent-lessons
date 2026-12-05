@@ -56,7 +56,31 @@ from something that went wrong that day.
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" --check <profile>   # no network, no values
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" <profile>           # sign in, verify, save
 ```
-Then open the browser with the saved state, for example in Playwright:
+For a staging-verify target, add `--target <target>`: the script then also runs step 0 (the
+target is pre-agreed, not a production host, has a staging label) and refuses a profile not
+listed under the target's `accounts` or not on its host. A plain sign-in still refuses a host
+in the targets doc's `production_hosts`. `--check-target <target>` prints the target's step-0
+result and entry without network, so you never read the targets doc yourself.
+
+Temporary fixture accounts made by `fixture_accounts.py` (staging-verify) sign in with
+`session_login.py --fixture <target>/<username>` instead; their profile comes from the
+pre-agreed targets doc and the fixtures file, not from `profiles.json`.
+
+**Dev-login** (a staging app whose fixed test users sign in through a signed link,
+`/dev/login/<user>?token=…`, instead of a third-party OAuth sign-in) uses
+`session_login.py --dev-login <target>/<username>`. The user writes `test-users.json` beside
+the targets doc (login path, Keychain service, `check_path`, `check_user_field`, the users)
+and stores each user's token in the Keychain, account = username. The link works as a
+password: it is never printed, pasted or opened through the browser tools. The script opens
+it without following the redirect, checks the session names that user, and saves it to
+`devlogin/<target>/<username>.state.json`. A 403 is a wrong token, a 404 a route that is off
+or a user the app does not know; one failure, then stop (the route is rate-limited).
+On a shared target it first requires a standing permission: the dated grant in STATE.md and
+its `standing_permission` copy in `test-users.json` (staging-verify playbook, step 2b).
+
+On a staging-verify target, open it only through `staging_drive.py --as <who>`, which loads
+the state itself and fences the run (see the staging-verify skill). On a local stack, open the
+browser with the saved state, for example in Playwright:
 `browser.new_context(storage_state="~/.config/agent-sessions/<profile>.state.json")`
 (expand `~` first). Never print, cat, copy or paste the state file; it holds the cookie.
 Use from Playwright was not yet tested end to end on 2026-11-27, so confirm the first
