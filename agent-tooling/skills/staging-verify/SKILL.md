@@ -93,9 +93,11 @@ signed dev-login route, sign in with a user listed in the user's `test-users.jso
 ```bash
 /usr/bin/python3 "${AGENT_TOOLING_ROOT}/scripts/session_login.py" --dev-login <target>/<username>
 ```
-**OPEN, waiting on Lodewijk:** whether a `standing_permission` block in `test-users.json` may
-stand in for approval (see the playbook). Until he decides, ask before every dev-login
-sign-in on a shared target. Record the real sign-in flow as not covered by the run.
+On a shared target this needs a standing permission: Lodewijk's dated grant in the
+project's STATE.md plus a matching `standing_permission` copy in `test-users.json` (playbook,
+step 2b). The script refuses without both and prints the date it relied on; `--check-target`
+shows it in advance. No grant: ask before every dev-login sign-in. Passing the check is never
+approval for any write after sign-in. Record the real sign-in flow as not covered by the run.
 
 **Fixture accounts** (only where the doc sets `fixture_accounts: true`) are temporary:
 created in the setup, retired in the same run's teardown. Follow the playbook's storage

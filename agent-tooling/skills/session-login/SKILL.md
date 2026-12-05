@@ -75,6 +75,8 @@ password: it is never printed, pasted or opened through the browser tools. The s
 it without following the redirect, checks the session names that user, and saves it to
 `devlogin/<target>/<username>.state.json`. A 403 is a wrong token, a 404 a route that is off
 or a user the app does not know; one failure, then stop (the route is rate-limited).
+On a shared target it first requires a standing permission: the dated grant in STATE.md and
+its `standing_permission` copy in `test-users.json` (staging-verify playbook, step 2b).
 
 On a staging-verify target, open it only through `staging_drive.py --as <who>`, which loads
 the state itself and fences the run (see the staging-verify skill). On a local stack, open the
