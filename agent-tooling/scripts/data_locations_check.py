@@ -4,7 +4,8 @@
 Usage: data_locations_check.py [PATH_TO_TSV] [--today YYYY-MM-DD] [--no-fs] [--registry REGISTRY_JSON ...] [--data-root DIR]
        data_locations_check.py [PATH_TO_TSV] --before-delete DATASET_ID@LOCATION[#PATH_TEXT] [...]
 Default TSV: ~/agent/notes/data-locations/DATA-LOCATIONS.tsv  (public-text: ok, documented default, also in AGENTS.md)
-Exit 0 = clean (warnings allowed), 1 = errors found, 2 = file missing or unreadable.
+Only that canonical register is read: a TSV at any other path is refused, whatever it holds (P047).
+Exit 0 = clean (warnings allowed), 1 = errors found, 2 = file missing, unreadable or not canonical.
 
 Rules: agent-tooling/storage-rules.md (finalized with Lodewijk 2026-11-26).
 - a copy counts if status=present and it was verified byte-level; a toolforge copy only with
@@ -14,7 +15,9 @@ Rules: agent-tooling/storage-rules.md (finalized with Lodewijk 2026-11-26).
   tier unknown (no tested recipe) counts as not recreatable at delete time;
 - a rebuild recipe counts only when its text records a test: "tested YYYY-MM-DD: <how, result>"
   (D-1201-14, Lodewijk 2026-12-02). Any other text, including "(not tested)", is a note, not a recipe;
-- paths under ~/Data_pii are never touched by agents; Lodewijk's own check is the verification.
+- paths under ~/Data_pii are never touched by agents; Lodewijk's own check is the verification;
+- a dataset whose rows are all removed is an ERROR unless a row note records the decision,
+  "retired: <E1234 | D-1201-14 | P044>", or it is a cache with a tested recipe (P044).
 
 --before-delete (WDR-00 lesson 2026-11-19; P026 2026-11-25): before deleting a copy, count the
 counting copies that would REMAIN. One line per target:
@@ -24,7 +27,17 @@ counting copies that would REMAIN. One line per target:
         size on disk differs from the register. A row note "delete-exception: <ruling>" lifts
         the minimum. Exit 0 only when every target is OK; exit codes then reflect only the gate.
   A location holding two copies (old + v2 HF repo, two drive folders) is BLOCKed until the target
-  names one: DATASET_ID@LOCATION#<text from its path> (P047, 2026-12-05).
+  names one: DATASET_ID@LOCATION#<its exact path> (P047, 2026-12-05). The path must equal the
+  row's path; text that is only part of a path is refused and the paths it is part of are
+  listed (E2651, 2026-12-06: a selector also matched "...-v2" and gave 21 false BLOCKs).
+  KEEP marks BLOCK (E1728, storage policy v4.1 M3 item 4):
+  - a mark is the upper-case word KEEP anywhere in the target row's note ("KEEP: vintage",
+    "... | KEEP until X"); "keep" in lower case is not a mark. Only the target rows count;
+  - a lift is written in place of the mark as "KEEP-LIFTED YYYY-MM-DD by <owner>[: <ref>]",
+    where <owner> is the row's owner column. Any other lift text, and a lift by anyone but
+    the owner, still BLOCKs. The register note is the log;
+  - a file named KEEP in the target folder or in any folder above it (a lease) BLOCKs a mac or
+    drive target. With --no-fs the lease cannot be seen, so those targets BLOCK and say so.
 """
 import argparse
 import csv
@@ -58,6 +71,8 @@ BYTE_CHECK = re.compile(r"sha\d*sum|shasum|md5|b3sum|rsync\s+[^;]*--checksum|lfs
                         r"|t5_cday_ship\.py\b[^;]*\d+ files sha256 OK manifest [0-9a-f]{8}"
                         r"|verify_public_deposit\.py\b[^;]*?\b(\d+)/\1 verified by sha256(?!, \d+ problem)", re.I)
 DEFAULT_TSV = os.path.expanduser("~/agent/notes/data-locations/DATA-LOCATIONS.tsv")  # public-text: ok (documented default)
+# P047 part 2: the only register this tool reads. Tests replace this module attribute; there is no flag.
+CANONICAL_TSV = DEFAULT_TSV
 
 
 def parse_date(text):
@@ -187,7 +202,12 @@ def check(rows, today, check_fs=True):
         classes = {r["class"] for r in ds_rows}
         t = tier(ds_rows)
         if not any(r["status"] in ("present", "moving") for r in ds_rows):
-            continue  # fully retired dataset: history only
+            # P044: a delete without the gate set the last row to removed and nothing said so.
+            if not (classes <= {"cache"} and has_recipe(ds_rows)) \
+                    and not any(RETIRED.search(r["note"]) for r in ds_rows):
+                errors.append("%s: every row is removed and no row records the decision "
+                              "(note \"retired: <E…|D-…|P…>\"); were all copies lost?" % ds)
+            continue
         if not counting:
             if classes <= {"cache"} and has_recipe(ds_rows):
                 continue
@@ -209,6 +229,36 @@ def check(rows, today, check_fs=True):
 
 
 EXCEPTION = re.compile(r"delete-exception:\s*([^;|]+)", re.I)
+RETIRED = re.compile(r"\bretired:\s*(?:E\d+|D-\d{4}-\d+|P\d+)\b")
+KEEP_MARK = re.compile(r"(?<![\w-])KEEP(?![\w-])")
+KEEP_LIFT = re.compile(r"(?<![\w-])KEEP-LIFTED(?![\w-])(?:\s+(\d{4}-\d{2}-\d{2})\s+by\s+([^\s:;|,)]+))?")
+KEEP_LEASE = "KEEP"
+
+
+def keep_marks(r):
+    """Why the row's note keeps it (E1728), or None. See the module docstring for the rule."""
+    if KEEP_MARK.search(r["note"]):
+        return "KEEP mark in the row's note"
+    for m in KEEP_LIFT.finditer(r["note"]):
+        if not m.group(1):
+            return "KEEP-LIFTED without 'YYYY-MM-DD by <owner>', not a logged lift"
+        if m.group(2).lower() != r["owner"].lower():
+            return "KEEP mark not lifted by the owner (by %s, owner %s)" % (m.group(2), r["owner"] or "none")
+    return None
+
+
+def keep_lease(path):
+    """A KEEP lease file in the folder or above it, or None."""
+    d = path.rstrip("/") or "/"
+    if not os.path.isdir(d):
+        d = os.path.dirname(d)
+    while True:
+        f = os.path.join(d, KEEP_LEASE)
+        if os.path.isfile(f):
+            return f
+        if d == os.path.dirname(d):
+            return None
+        d = os.path.dirname(d)
 
 
 def before_delete(rows, targets, today=None, check_fs=False):
@@ -225,9 +275,10 @@ def before_delete(rows, targets, today=None, check_fs=False):
         ds, sep, loc = head.rpartition("@")
         live = [r for r in rows if r["dataset_id"] == ds and r["location"] == loc
                 and r["status"] != "removed"]
-        picked = [r for r in live if sel in r["path"]] if sel else live
+        # E2651: exact path only; a substring of two sibling paths selected both.
+        picked = [r for r in live if r["path"].rstrip("/") == sel.rstrip("/")] if sel else live
         parsed.append((t, ds, loc, sep, sel, live, picked))
-        if sel or len({r["path"] for r in live}) <= 1:
+        if picked and (sel or len({r["path"] for r in live}) <= 1):
             gone.update(id(r) for r in picked)
     for t, ds, loc, sep, sel, live, targets_live in parsed:
         ds_rows = [r for r in rows if r["dataset_id"] == ds]
@@ -243,7 +294,10 @@ def before_delete(rows, targets, today=None, check_fs=False):
                                                         " | ".join(sorted({r["path"] for r in live})), ds, loc)))
             continue
         if not targets_live:
-            out.append((False, "BLOCK %s: no live row at %s whose path contains %r" % (t, loc, sel)))
+            near = sorted({r["path"] for r in live if sel in r["path"]})
+            out.append((False, "BLOCK %s: no live row at %s whose exact path is %r%s" % (
+                t, loc, sel, ("; it is part of %d path(s): %s; name one by its exact path"
+                              % (len(near), " | ".join(near))) if near else "")))
             continue
         left_rows = [r for r in ds_rows if id(r) not in gone and counts(r)]
         best = {}  # P025: one copy per location (HF is one), the freshest row stands for it
@@ -253,7 +307,7 @@ def before_delete(rows, targets, today=None, check_fs=False):
         left = sorted(best.values(), key=lambda r: r["verified_at"], reverse=True)
         names = ", ".join(sorted(best)) or "none"
         line = "deletes %s @ %s%s; remaining verified copies: %s (%d)" % (
-            ds, loc, (" [path contains %r]" % sel) if sel else "", names, len(left))
+            ds, loc, (" [path %s]" % sel) if sel else "", names, len(left))
         # P026: never approve deleting an object nobody has checked, or one that changed on disk.
         unchecked = [r for r in targets_live if not byte_checked(r)]
         if unchecked:
@@ -269,6 +323,21 @@ def before_delete(rows, targets, today=None, check_fs=False):
                     moved = "on disk %d B, register %s B" % (live, r["bytes"])
         if moved:
             out.append((False, "BLOCK " + line + "; the target changed: " + moved + "; re-verify first"))
+            continue
+        # E1728: KEEP marks and leases. A mark on another row of the dataset does not block this one.
+        kept = [why for r in targets_live for why in [keep_marks(r)] if why]
+        for r in targets_live:
+            if r["location"] not in ("mac", "drive") or denied(r["path"]):
+                continue
+            if not check_fs:
+                kept.append("KEEP lease not checked (--no-fs); run with the file system")
+            else:
+                lease = keep_lease(r["path"])
+                if lease:
+                    kept.append("KEEP lease %s" % lease)
+        if kept:
+            out.append((False, "BLOCK %s; %s; only the owner lifts a mark, logged in the note as "
+                        "KEEP-LIFTED YYYY-MM-DD by <owner>" % (line, "; ".join(kept))))
             continue
         exc = next((m.group(1).strip() for r in ds_rows for m in [EXCEPTION.search(r["note"])] if m), None)
         tr = tier(ds_rows)
@@ -395,6 +464,11 @@ def main(argv=None):
                     help="count the verified copies that would remain after deleting these (repeatable)")
     args = ap.parse_args(argv)
     today = parse_date(args.today) if args.today else date.today()
+    if os.path.realpath(args.tsv) != os.path.realpath(CANONICAL_TSV):
+        # P047 part 2: a stale copy of the register on the drive had the same row count.
+        print("ERROR: %s is not the canonical register (%s); refusing to read it"
+              % (args.tsv, CANONICAL_TSV))
+        return 2
     try:
         with open(args.tsv, newline="", encoding="utf-8") as fh:
             reader = csv.DictReader(fh, delimiter="\t", quoting=csv.QUOTE_NONE)

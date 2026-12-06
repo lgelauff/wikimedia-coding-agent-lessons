@@ -9,6 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("dlc", HERE.parent / "data_locations_check.py")
@@ -32,6 +33,12 @@ def row(**kw):
 
 def run(rows):
     return dlc.check(rows, TODAY, check_fs=False)
+
+
+def main_on(tsv, *args):
+    """Run main() on a fixture register, injected as the canonical one (P047: no flag for this)."""
+    with mock.patch.object(dlc, "CANONICAL_TSV", tsv):
+        return dlc.main([tsv] + list(args))
 
 
 class Rules(unittest.TestCase):
@@ -173,7 +180,7 @@ class Rules(unittest.TestCase):
         self.assertEqual(len(e), 3)
 
     def test_retired_dataset_is_quiet(self):
-        e, w = run([row(status="removed")])
+        e, w = run([row(status="removed", note="retired: D-1119-03")])
         self.assertEqual((e, w), ([], []))
 
     def test_missing_mac_path_warns(self):
@@ -191,14 +198,14 @@ class Cli(unittest.TestCase):
 
     def test_exit_codes(self):
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(dlc.main([self.write(dlc.COLUMNS, [row(), row(location="hf-private")]), "--no-fs", "--today", "2026-10-26"]), 0)
-            self.assertEqual(dlc.main([self.write(dlc.COLUMNS, [row(location="drive", **{"class": "pii"})]), "--no-fs", "--today", "2026-10-26"]), 1)
-            self.assertEqual(dlc.main([self.write(dlc.COLUMNS[:-1], []), "--no-fs"]), 2)
-            self.assertEqual(dlc.main(["/nonexistent/x.tsv"]), 2)
+            self.assertEqual(main_on(self.write(dlc.COLUMNS, [row(), row(location="hf-private")]), "--no-fs", "--today", "2026-10-26"), 0)
+            self.assertEqual(main_on(self.write(dlc.COLUMNS, [row(location="drive", **{"class": "pii"})]), "--no-fs", "--today", "2026-10-26"), 1)
+            self.assertEqual(main_on(self.write(dlc.COLUMNS[:-1], []), "--no-fs"), 2)
+            self.assertEqual(main_on("/nonexistent/x.tsv"), 2)
 
     def test_empty_record_is_clean(self):
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(dlc.main([self.write(dlc.COLUMNS, []), "--no-fs"]), 0)
+            self.assertEqual(main_on(self.write(dlc.COLUMNS, []), "--no-fs"), 0)
 
 
 class Links(unittest.TestCase):
@@ -273,9 +280,9 @@ class Registry(unittest.TestCase):
         f.write_text("\t".join(dlc.COLUMNS) + "\n" + "\t".join(r[c] for c in dlc.COLUMNS) + "\n"
                      + "\t".join(row(dataset_id="p/ds", location="hf-private")[c] for c in dlc.COLUMNS) + "\n")
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(dlc.main([str(f), "--today", "2026-10-26", "--no-fs"]), 0)
-            self.assertEqual(dlc.main([str(f), "--today", "2026-10-26", "--registry", reg]), 1)
-            self.assertEqual(dlc.main([str(f), "--registry", "/nonexistent/registry.json"]), 2)
+            self.assertEqual(main_on(str(f), "--today", "2026-10-26", "--no-fs"), 0)
+            self.assertEqual(main_on(str(f), "--today", "2026-10-26", "--registry", reg), 1)
+            self.assertEqual(main_on(str(f), "--registry", "/nonexistent/registry.json"), 2)
 
     def test_copies_marked_removed_or_not_usable_are_not_checked(self):
         reg = self.repo({
@@ -375,19 +382,19 @@ class BeforeDelete(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("2 live copies at hf-private", line)
         self.assertIn("p/ds@hf-private#", line)
-        # naming the old repo: v2 (hf) + drive remain, which is 2 locations
-        [(ok, line)] = self.gate(rows, "p/ds@hf-private#workdata @")
+        # naming the old repo by its exact path: v2 (hf) + drive remain, which is 2 locations
+        [(ok, line)] = self.gate(rows, "p/ds@hf-private#" + old["path"])
         self.assertTrue(ok, line)
         self.assertIn("remaining verified copies: drive, hf (2)", line)
         # if v2 is unverified, deleting the old repo leaves only the drive
         rows2 = [old, row(location="hf-private", path=v2["path"], verified_how="ls sizes"), row(location="drive")]
-        [(ok, line)] = self.gate(rows2, "p/ds@hf-private#workdata @")
+        [(ok, line)] = self.gate(rows2, "p/ds@hf-private#" + old["path"])
         self.assertFalse(ok)
         self.assertIn("remaining verified copies: drive (1)", line)
         # a selector matching nothing is refused
         [(ok, line)] = self.gate(rows, "p/ds@hf-private#no-such-repo")
         self.assertFalse(ok)
-        self.assertIn("whose path contains", line)
+        self.assertIn("whose exact path is", line)
 
     def test_unknown_target_blocked(self):
         self.assertFalse(self.gate([row()], "p/other@hague")[0][0])
@@ -466,10 +473,123 @@ class BeforeDelete(unittest.TestCase):
                                           row(dataset_id="p/bad", location="drive", **{"class": "pii"})])
         buf = io.StringIO()
         with redirect_stdout(buf):
-            self.assertEqual(dlc.main([f, "--no-fs", "--today", "2026-10-26", "--before-delete", "p/ds@hague"]), 0)
-            self.assertEqual(dlc.main([f, "--no-fs", "--today", "2026-10-26", "--before-delete", "p/ds@hague",
-                                       "--before-delete", "p/ds@mac"]), 1)
+            self.assertEqual(main_on(f, "--no-fs", "--today", "2026-10-26", "--before-delete", "p/ds@hague"), 0)
+            self.assertEqual(main_on(f, "--no-fs", "--today", "2026-10-26", "--before-delete", "p/ds@hague",
+                                     "--before-delete", "p/ds@mac"), 1)
         self.assertIn("1 errors elsewhere", buf.getvalue())
+
+
+class CheckerGaps(unittest.TestCase):
+    """Storage policy v4.1, section 8 step 3 (approved 2026-12-06): each test fails on 389c0e0."""
+
+    gate = BeforeDelete.gate
+
+    # (a) E2651 (2026-12-06): "#wikipedia-drop-workdata" also matched "...workdata-v2", so both
+    # copies counted as deleted and the gate gave 21 false BLOCKs. A selector names one row's
+    # path exactly; text that is part of several paths BLOCKs and lists every one of them.
+    OLD = "hf://datasets/owner/wikipedia-drop-workdata/ item"
+    V2 = "hf://datasets/owner/wikipedia-drop-workdata-v2/ item"
+
+    def hf_rows(self):
+        return [row(location="hf-private", path=self.OLD), row(location="hf-private", path=self.V2),
+                row(location="drive")]
+
+    def test_a_substring_of_sibling_paths_blocks_and_lists_both(self):
+        [(ok, line)] = self.gate(self.hf_rows(), "p/ds@hf-private#wikipedia-drop-workdata")
+        self.assertFalse(ok, line)
+        self.assertIn(self.OLD, line)
+        self.assertIn(self.V2, line)
+        self.assertIn("exact path", line)
+
+    def test_a_exact_path_selects_one_row_only(self):
+        [(ok, line)] = self.gate(self.hf_rows(), "p/ds@hf-private#" + self.OLD)
+        self.assertTrue(ok, line)
+        self.assertIn("remaining verified copies: drive, hf (2)", line)
+        self.assertIn(self.OLD, line)
+
+    def test_a_substring_of_one_path_is_not_a_selector_either(self):
+        # M3 item 1: no substring match at all, even when only one path contains the text.
+        [(ok, line)] = self.gate(self.hf_rows(), "p/ds@hf-private#workdata-v2")
+        self.assertFalse(ok, line)
+        self.assertIn(self.V2, line)
+        self.assertNotIn("remaining verified copies", line)
+
+    # (b) P044: the copy on hague was deleted without the gate; the row went to "removed" and the
+    # daily check stayed quiet, because a dataset with no live row was treated as history.
+    def test_b_last_present_row_removed_is_an_error(self):
+        e, _ = run([row(location="drive", status="removed"), row(status="removed")])
+        self.assertTrue(any("p/ds" in x and "every row is removed" in x for x in e), e)
+
+    def test_b_recorded_retirement_or_rebuildable_cache_is_quiet(self):
+        e, w = run([row(status="removed", note="hague copy deleted | retired: E1781")])
+        self.assertEqual((e, w), ([], []))
+        e, w = run([row(status="removed", **{"class": "cache"}, rebuild=TESTED)])
+        self.assertEqual((e, w), ([], []))
+        # a reference that names no decision is not a record
+        e, _ = run([row(status="removed", note="retired: yes")])
+        self.assertTrue(e)
+
+    # (c) P047 part 2: a stale DATA-LOCATIONS.tsv on the drive had the same row count as the
+    # canonical one, so a count comparison could not tell them apart. Only the canonical path is read.
+    def test_c_tsv_at_another_path_is_refused_even_with_equal_row_count(self):
+        rows = [row(), row(location="drive"), row(location="mac")]
+        canonical = Cli.write(None, dlc.COLUMNS, rows)
+        other = Cli.write(None, dlc.COLUMNS, rows)  # same content, same row count
+        buf = io.StringIO()
+        with mock.patch.object(dlc, "CANONICAL_TSV", canonical, create=True), redirect_stdout(buf):
+            self.assertEqual(dlc.main([canonical, "--no-fs", "--today", "2026-10-26"]), 0)
+            self.assertEqual(dlc.main([other, "--no-fs", "--today", "2026-10-26"]), 2)
+            self.assertEqual(dlc.main([other, "--no-fs", "--today", "2026-10-26",
+                                       "--before-delete", "p/ds@hague"]), 2)
+        self.assertIn("not the canonical register", buf.getvalue())
+
+    # (d) E1728: KEEP marks on rows were checked by a separate grep that was skipped (P044).
+    def keep_rows(self, note, owner="X"):
+        return [row(note=note, owner=owner), row(location="drive"), row(location="mac")]
+
+    def test_d_keep_mark_on_the_target_row_blocks(self):
+        for note in ("KEEP: vintage comparison (E1742)",
+                     "laptop copy | KEEP: vintage comparison (E1742)",
+                     "repo 1.58 GB (ADR-02). KEEP (DDR-00). Commits not on GitHub",
+                     "SAFETY COPY, KEEP until a third copy exists"):
+            [(ok, line)] = self.gate(self.keep_rows(note), "p/ds@hague")
+            self.assertFalse(ok, note)
+            self.assertIn("KEEP mark", line)
+        # the same data without the mark passes: the mark is what blocks
+        [(ok, line)] = self.gate(self.keep_rows("kept on the ADR-02 keep list"), "p/ds@hague")
+        self.assertTrue(ok, line)
+
+    def test_d_keep_mark_on_another_row_does_not_block(self):
+        rows = [row(), row(location="drive", note="KEEP: vintage"), row(location="mac")]
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertTrue(ok, line)
+
+    def test_d_only_the_owner_lifts_a_mark(self):
+        lifted = "laptop copy | KEEP-LIFTED 2026-12-06 by X: E2700"
+        [(ok, line)] = self.gate(self.keep_rows(lifted, owner="X"), "p/ds@hague")
+        self.assertTrue(ok, line)
+        [(ok, line)] = self.gate(self.keep_rows(lifted, owner="WDR-00"), "p/ds@hague")
+        self.assertFalse(ok, line)
+        self.assertIn("not lifted by the owner", line)
+        [(ok, line)] = self.gate(self.keep_rows("KEEP-LIFTED by X", owner="X"), "p/ds@hague")
+        self.assertFalse(ok, line)  # no date: not a logged lift
+
+    def test_d_keep_lease_file_in_the_folder_blocks(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "data").mkdir()
+        (d / "data" / "a").write_bytes(b"x" * 100)
+        rows = [row(location="mac", path=str(d / "data")), row(location="drive", path=str(d / "data")),
+                row(location="hague")]
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertTrue(ok, line)
+        (d / "KEEP").write_text("job wdrop-pull, holder WDR-00\n")  # a lease on the parent covers it
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertFalse(ok, line)
+        self.assertIn("KEEP lease", line)
+        # without the file system the lease cannot be seen: say so, do not pass silently
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=False)
+        self.assertFalse(ok, line)
+        self.assertIn("KEEP lease not checked", line)
 
 
 if __name__ == "__main__":
