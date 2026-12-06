@@ -32,7 +32,8 @@ counting copies that would REMAIN. One line per target:
   listed (E2651, 2026-12-06: a selector also matched "...-v2" and gave 21 false BLOCKs).
   KEEP marks BLOCK (E1728; storage policy v5 M3 item 4):
   - a mark is the upper-case word KEEP anywhere in the target row's note ("KEEP: vintage",
-    "... | KEEP until X"); "keep" in lower case is not a mark. Only the target rows count.
+    "... | KEEP until X"), hyphenated forms included ("on KEEP-NO-FREE", hague's own list);
+    "keep" in lower case is not a mark. Only the target rows count.
     PROVISIONAL: the match rule is not ruled yet (v5 section 7 point 3);
   - who lifts (D42, Lodewijk 2026-12-06): a mark set on Lodewijk's instruction only he; a mark
     a director set itself, that director; logged. The lift is written in place of the mark as
@@ -233,7 +234,9 @@ def check(rows, today, check_fs=True):
 
 EXCEPTION = re.compile(r"delete-exception:\s*([^;|]+)", re.I)
 RETIRED = re.compile(r"\bretired:\s*(?:E\d+|D-\d{4}-\d+|P\d+)\b")
-KEEP_MARK = re.compile(r"(?<![\w-])KEEP(?![\w-])")
+# Any upper-case KEEP word, hyphenated forms included (hague's KEEP-NO-FREE list, E2093/E2730),
+# except KEEP-LIFTED, which keep_marks() checks on its own.
+KEEP_MARK = re.compile(r"(?<![\w-])KEEP(?!-LIFTED(?![\w-]))(?![A-Za-z0-9_])")
 KEEP_LIFT = re.compile(r"(?<![\w-])KEEP-LIFTED(?![\w-])(?:\s+(\d{4}-\d{2}-\d{2})\s+by\s+([^\s:;|,()]+)"
                        r"(?:\s*\(set by\s+([^\s:;|,()]+)\))?)?")
 LODEWIJK = "Lodewijk"  # D42: lifts marks set on his instruction, and marks whose setter is unrecorded

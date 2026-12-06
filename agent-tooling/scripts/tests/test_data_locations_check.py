@@ -551,7 +551,9 @@ class CheckerGaps(unittest.TestCase):
         for note in ("KEEP: vintage comparison (E1742)",
                      "laptop copy | KEEP: vintage comparison (E1742)",
                      "repo 1.58 GB (ADR-02). KEEP (DDR-00). Commits not on GitHub",
-                     "SAFETY COPY, KEEP until a third copy exists"):
+                     "SAFETY COPY, KEEP until a third copy exists",
+                     # hague's own list (E2093, E2730): ADR-02 greps it on the host
+                     "E2093 ADR-02: present 12-01, 6 files, on KEEP-NO-FREE (names only)"):
             [(ok, line)] = self.gate(self.keep_rows(note), "p/ds@hague")
             self.assertFalse(ok, note)
             self.assertIn("KEEP mark", line)
