@@ -30,12 +30,15 @@ counting copies that would REMAIN. One line per target:
   names one: DATASET_ID@LOCATION#<its exact path> (P047, 2026-12-05). The path must equal the
   row's path; text that is only part of a path is refused and the paths it is part of are
   listed (E2651, 2026-12-06: a selector also matched "...-v2" and gave 21 false BLOCKs).
-  KEEP marks BLOCK (E1728, storage policy v4.1 M3 item 4):
+  KEEP marks BLOCK (E1728; storage policy v5 M3 item 4):
   - a mark is the upper-case word KEEP anywhere in the target row's note ("KEEP: vintage",
-    "... | KEEP until X"); "keep" in lower case is not a mark. Only the target rows count;
-  - a lift is written in place of the mark as "KEEP-LIFTED YYYY-MM-DD by <owner>[: <ref>]",
-    where <owner> is the row's owner column. Any other lift text, and a lift by anyone but
-    the owner, still BLOCKs. The register note is the log;
+    "... | KEEP until X"); "keep" in lower case is not a mark. Only the target rows count.
+    PROVISIONAL: the match rule is not ruled yet (v5 section 7 point 3);
+  - who lifts (D42, Lodewijk 2026-12-06): a mark set on Lodewijk's instruction only he; a mark
+    a director set itself, that director; logged. The lift is written in place of the mark as
+    "KEEP-LIFTED YYYY-MM-DD by <lifter> (set by <setter>)[: <ref>]" and counts only when
+    <lifter> is <setter>. With no "(set by ...)" the setter is unknown, and only Lodewijk lifts
+    it. Any other lift text still BLOCKs. The register note is the log;
   - a file named KEEP in the target folder or in any folder above it (a lease) BLOCKs a mac or
     drive target. With --no-fs the lease cannot be seen, so those targets BLOCK and say so.
 """
@@ -231,7 +234,9 @@ def check(rows, today, check_fs=True):
 EXCEPTION = re.compile(r"delete-exception:\s*([^;|]+)", re.I)
 RETIRED = re.compile(r"\bretired:\s*(?:E\d+|D-\d{4}-\d+|P\d+)\b")
 KEEP_MARK = re.compile(r"(?<![\w-])KEEP(?![\w-])")
-KEEP_LIFT = re.compile(r"(?<![\w-])KEEP-LIFTED(?![\w-])(?:\s+(\d{4}-\d{2}-\d{2})\s+by\s+([^\s:;|,)]+))?")
+KEEP_LIFT = re.compile(r"(?<![\w-])KEEP-LIFTED(?![\w-])(?:\s+(\d{4}-\d{2}-\d{2})\s+by\s+([^\s:;|,()]+)"
+                       r"(?:\s*\(set by\s+([^\s:;|,()]+)\))?)?")
+LODEWIJK = "Lodewijk"  # D42: lifts marks set on his instruction, and marks whose setter is unrecorded
 KEEP_LEASE = "KEEP"
 
 
@@ -241,9 +246,14 @@ def keep_marks(r):
         return "KEEP mark in the row's note"
     for m in KEEP_LIFT.finditer(r["note"]):
         if not m.group(1):
-            return "KEEP-LIFTED without 'YYYY-MM-DD by <owner>', not a logged lift"
-        if m.group(2).lower() != r["owner"].lower():
-            return "KEEP mark not lifted by the owner (by %s, owner %s)" % (m.group(2), r["owner"] or "none")
+            return "KEEP-LIFTED without 'YYYY-MM-DD by <lifter> (set by <setter>)', not a logged lift"
+        lifter, setter = m.group(2), m.group(3)
+        if setter is None:
+            if lifter.lower() != LODEWIJK.lower():
+                return ("KEEP mark lifted by %s, setter not recorded: only %s lifts it (D42)"
+                        % (lifter, LODEWIJK))
+        elif lifter.lower() != setter.lower():
+            return "KEEP mark not lifted by the one who set it (by %s, set by %s; D42)" % (lifter, setter)
     return None
 
 
@@ -336,8 +346,8 @@ def before_delete(rows, targets, today=None, check_fs=False):
                 if lease:
                     kept.append("KEEP lease %s" % lease)
         if kept:
-            out.append((False, "BLOCK %s; %s; only the owner lifts a mark, logged in the note as "
-                        "KEEP-LIFTED YYYY-MM-DD by <owner>" % (line, "; ".join(kept))))
+            out.append((False, "BLOCK %s; %s; only the one who set a mark lifts it (D42), logged in the note as "
+                        "KEEP-LIFTED YYYY-MM-DD by <lifter> (set by <setter>)" % (line, "; ".join(kept))))
             continue
         exc = next((m.group(1).strip() for r in ds_rows for m in [EXCEPTION.search(r["note"])] if m), None)
         tr = tier(ds_rows)

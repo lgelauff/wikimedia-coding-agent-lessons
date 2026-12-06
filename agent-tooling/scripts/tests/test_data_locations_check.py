@@ -564,15 +564,33 @@ class CheckerGaps(unittest.TestCase):
         [(ok, line)] = self.gate(rows, "p/ds@hague")
         self.assertTrue(ok, line)
 
-    def test_d_only_the_owner_lifts_a_mark(self):
-        lifted = "laptop copy | KEEP-LIFTED 2026-12-06 by X: E2700"
-        [(ok, line)] = self.gate(self.keep_rows(lifted, owner="X"), "p/ds@hague")
+    def test_d_only_the_setter_lifts_a_mark(self):
+        # D42 (Lodewijk, 2026-12-06): a mark set on his instruction is lifted only by him; a mark
+        # a director set itself, by that director; logged, and the row records who set it.
+        # The lift is written as "KEEP-LIFTED YYYY-MM-DD by <lifter> (set by <setter>)".
+        # PROVISIONAL: the match rule for the mark itself is still open (v5 section 7 point 3).
+        def lift(text, owner="WDR-00"):
+            return self.gate(self.keep_rows("laptop copy | " + text, owner=owner), "p/ds@hague")[0]
+        ok, line = lift("KEEP-LIFTED 2026-12-06 by WDR-00 (set by WDR-00): E2700")
         self.assertTrue(ok, line)
-        [(ok, line)] = self.gate(self.keep_rows(lifted, owner="WDR-00"), "p/ds@hague")
+        ok, line = lift("KEEP-LIFTED 2026-12-06 by Lodewijk (set by Lodewijk): D42")
+        self.assertTrue(ok, line)
+        # the owning director cannot lift a mark set on Lodewijk's instruction
+        ok, line = lift("KEEP-LIFTED 2026-12-06 by WDR-00 (set by Lodewijk)")
         self.assertFalse(ok, line)
-        self.assertIn("not lifted by the owner", line)
-        [(ok, line)] = self.gate(self.keep_rows("KEEP-LIFTED by X", owner="X"), "p/ds@hague")
-        self.assertFalse(ok, line)  # no date: not a logged lift
+        self.assertIn("not lifted by the one who set it", line)
+        # being the row's owner is not enough: a mark set by another director stays
+        ok, line = lift("KEEP-LIFTED 2026-12-06 by WDR-00 (set by WWK-05)")
+        self.assertFalse(ok, line)
+        # setter not recorded: it may have been his instruction, so only Lodewijk lifts it
+        ok, line = lift("KEEP-LIFTED 2026-12-06 by WDR-00")
+        self.assertFalse(ok, line)
+        self.assertIn("setter not recorded", line)
+        ok, line = lift("KEEP-LIFTED 2026-12-06 by Lodewijk")
+        self.assertTrue(ok, line)
+        # no date: not a logged lift
+        ok, line = lift("KEEP-LIFTED by WDR-00 (set by WDR-00)")
+        self.assertFalse(ok, line)
 
     def test_d_keep_lease_file_in_the_folder_blocks(self):
         d = Path(tempfile.mkdtemp())
