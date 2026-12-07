@@ -18,10 +18,16 @@ check passes AND there are no console/page errors.
 Wait on LOCATORS or 'domcontentloaded' — never 'networkidle': some wiki-polis
 pages hold a connection open and never go idle, which hangs networkidle waits.
 """
+import os  # noqa: F401  (for STATE_FILE's expanduser)
 import sys
 from playwright.sync_api import sync_playwright, expect
 
 BASE_URL = "http://localhost:5000"   # ← from project config browser.base_url
+# A LOCAL stack only. For a remote staging or preview host use the staging-verify skill and
+# its staging_drive.py, which signs in from a saved session and fences every request.
+
+# Signed in: load the session file session_login.py saved; never open a sign-in link here.
+STATE_FILE = None  # e.g. os.path.expanduser("~/.config/agent-sessions/<profile>.state.json")
 
 console_errors, page_errors, failed = [], [], []
 results = []  # (name, ok, evidence)
@@ -38,15 +44,15 @@ def check(name, fn):
 def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
+        context = browser.new_context(storage_state=STATE_FILE) if STATE_FILE else browser.new_context()
+        page = context.new_page()
         page.on("console", lambda m: m.type == "error" and console_errors.append(m.text))
         page.on("pageerror", lambda e: page_errors.append(str(e)))
         page.on("requestfailed",
                 lambda r: failed.append(f"{r.method} {r.url} :: {r.failure}"))
 
-        # ── SETUP (login / navigate). domcontentloaded, not networkidle. ──
+        # ── SETUP (navigate; signing in is STATE_FILE above). domcontentloaded, not networkidle. ──
         page.goto(f"{BASE_URL}/", wait_until="domcontentloaded")
-        # e.g. dev login: page.goto(f"{BASE_URL}/dev/login/dev-user-1", wait_until="domcontentloaded")
 
         # ── CHECKS: one per thing to verify (the bug claim + risky paths + user items) ──
         # check("arguments tab renders + script ran (no console error)",

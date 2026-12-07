@@ -23,6 +23,12 @@ rejected by the Agent Skills API, and in Claude Code an over-long listing loses 
   WARN   bare-script      a fenced shell command runs `x.py` / `scripts/x.py` that is neither
                           bundled with the skill nor prefixed with ${AGENT_TOOLING_ROOT}; from a
                           consuming repo it resolves against that repo's cwd or $PATH
+  ERROR  risky-allow      the skill advises allowlisting a `Bash(...)` rule that
+                          audit_allowlist.py would flag (an interpreter wildcard such as
+                          `Bash(python3 *probe.py*)` matches `python3 -c '...' probe.py`).
+                          audit_allowlist only sees settings files, so advice in a skill
+                          reached settings unchecked. Paragraphs that say never/not/don't
+                          are counter-examples and pass.
 
 A reviewed exception is written into the skill itself, so it stays visible:
     <!-- lint: allow bare-script -->
@@ -57,6 +63,40 @@ MD_EMPH_RE = re.compile(r"\*\*[^*]+\*\*|__[^_]+__")
 LINK_RE = re.compile(r"\]\(([^)#]+\.md)\)|`([A-Za-z0-9_./-]+\.md)`")
 FENCE_RE = re.compile(r"```(?:bash|sh|shell|zsh)?\n(.*?)```", re.S)
 ALLOW_RE = re.compile(r"<!--\s*lint:\s*allow\s+([a-z, -]+?)\s*-->")
+RULE_RE = re.compile(r"`(Bash(?:\([^`]*\))?)`")
+ADVISE_RE = re.compile(r"\ballow", re.I)
+NEGATED_RE = re.compile(r"\b(never|not|don't|do not|forbid\w*)\b", re.I)
+
+
+def _allowlist_verdict():
+    """audit_allowlist.verdict, loaded by path so this script keeps working when run alone."""
+    import importlib.util
+    path = Path(__file__).resolve().parent / "audit_allowlist.py"
+    spec = importlib.util.spec_from_file_location("audit_allowlist", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.verdict
+
+
+def risky_allow(text: str) -> str | None:
+    """First `Bash(...)` rule a paragraph advises allowlisting that audit_allowlist flags.
+
+    The advice ("allow…") may sit anywhere in the paragraph, since a list of rules can wrap
+    onto a line of its own; the negation must sit on the rule's own line, because a
+    paragraph-wide test was defeated by an unrelated "never `networkidle`" two lines up.
+    """
+    verdict = _allowlist_verdict()
+    for para in re.split(r"\n\s*\n", text):
+        if not ADVISE_RE.search(para):
+            continue
+        for line in para.splitlines():
+            if NEGATED_RE.search(line):
+                continue
+            for rule in RULE_RE.findall(line):
+                reason = verdict(rule)
+                if reason:
+                    return f"`{rule}`: {reason}"
+    return None
 
 
 def frontmatter(text: str) -> tuple[dict, str]:
@@ -144,6 +184,9 @@ def lint(skill_md: Path) -> list[tuple[str, str, str]]:
     bare = bare_script(body, d)
     if bare:
         out.append(("WARN", "bare-script", f"`{bare}`"))
+    risky = risky_allow(body)
+    if risky:
+        out.append(("ERROR", "risky-allow", risky))
 
     for ref in sorted({a or b for a, b in LINK_RE.findall(body)}):
         rp = d / ref
