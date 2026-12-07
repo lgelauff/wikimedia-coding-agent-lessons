@@ -20,6 +20,9 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
+import inspect
+import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -61,7 +64,7 @@ class ImageCase(unittest.TestCase):
             ["/usr/bin/hdiutil", "attach", "-nobrowse", "-mountpoint", cls.mnt, "-plist", img],
             check=True, capture_output=True).stdout)
         cls.dev = [e["dev-entry"] for e in att["system-entities"] if e.get("mount-point")][0]
-        cls.uuid = cs.diskutil_uuid(cls.mnt)
+        cls.uuid = cs.diskutil_info(cls.mnt)["VolumeUUID"]
         cls.datasets = os.path.join(cls.mnt, "datasets")
 
     @classmethod
@@ -71,7 +74,7 @@ class ImageCase(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def vol(self, **kw):
-        d = {"volume": self.mnt, "uuid": self.uuid, "datasets": self.datasets}
+        d = {"volume": self.mnt, "uuid": self.uuid, "datasets": self.datasets, "allow_image": True}
         d.update(kw)
         return d
 
@@ -265,7 +268,7 @@ class TestPaths(ImageCase):
             os.makedirs(os.path.join(fake, "datasets", "proj", "ds"))
             with self.assertRaisesRegex(cs.Refused, "plain folder|internal disk"):
                 cs.check_seal_path(os.path.join(fake, "datasets", "proj", "ds"),
-                                   volume=fake, uuid="U", uuid_reader=lambda v: "U",
+                                   volume=fake, uuid="U", info_reader=lambda v: {"VolumeUUID": "U"},
                                    datasets=os.path.join(fake, "datasets"))
         finally:
             shutil.rmtree(fake)
@@ -277,7 +280,8 @@ class TestPaths(ImageCase):
         os.makedirs(os.path.join(sub, "datasets", "proj", "ds"), exist_ok=True)
         with self.assertRaisesRegex(cs.Refused, "plain folder"):
             cs.check_seal_path(os.path.join(sub, "datasets", "proj", "ds"), volume=sub,
-                               uuid=self.uuid, datasets=os.path.join(sub, "datasets"))
+                               uuid=self.uuid, datasets=os.path.join(sub, "datasets"),
+                               allow_image=True)
 
     def test_wrong_uuid_refused(self):
         self.make_ds()
@@ -295,11 +299,11 @@ class TestProofAtDeleteTime(ImageCase):
         # naive: counts keep_register=sealed from the register as a sealed copy
         top, e = self.make_ds()
         rows = self.rows_for(e, keep_register="sealed")
-        ok, why = cs.seal_proven(top, volume=self.mnt, uuid=self.uuid)
+        ok, why = cs.seal_proven(top, **self.vol())
         self.assertFalse(ok)
         self.assertIn("no seal flag", why)
         items = cs.unsealed(rows, today="2026-12-06",
-                            proven=lambda p: cs.seal_proven(p, volume=self.mnt, uuid=self.uuid))
+                            proven=lambda p: cs.seal_proven(p, **self.vol()))
         self.assertEqual([i[0] for i in items], [e["dataset_id"]])
         self.assertIn("marked sealed, not proven", items[0][3])
 
@@ -307,7 +311,7 @@ class TestProofAtDeleteTime(ImageCase):
         top, _ = self.make_ds()
         os.chflags(top, os.lstat(top).st_flags | stat.UF_IMMUTABLE)
         try:
-            ok, why = cs.seal_proven(top, flag=stat.UF_IMMUTABLE, volume=self.mnt, uuid=self.uuid)
+            ok, why = cs.seal_proven(top, flag=stat.UF_IMMUTABLE, **self.vol())
             self.assertFalse(ok)
             self.assertIn("not sealed:", why)
         finally:
@@ -318,11 +322,11 @@ class TestProofAtDeleteTime(ImageCase):
         top, e = self.make_ds("ds2")
         cs.apply_seal(top, flag=stat.UF_IMMUTABLE)
         try:
-            ok, why = cs.seal_proven(top, flag=stat.UF_IMMUTABLE, volume=self.mnt, uuid=self.uuid)
+            ok, why = cs.seal_proven(top, flag=stat.UF_IMMUTABLE, **self.vol())
             self.assertTrue(ok, why)
             rows = self.rows_for(e, keep_register="sealed")
             items = cs.unsealed(rows, today="2026-12-06", proven=lambda p: cs.seal_proven(
-                p, flag=stat.UF_IMMUTABLE, volume=self.mnt, uuid=self.uuid))
+                p, flag=stat.UF_IMMUTABLE, **self.vol()))
             self.assertEqual(items, [])
         finally:
             subprocess.run(["/usr/bin/chflags", "-R", "nouchg", top], check=True)
@@ -340,6 +344,386 @@ class TestProofAtDeleteTime(ImageCase):
             os.chflags(top, os.lstat(top).st_flags & ~stat.UF_IMMUTABLE)
 
 
+def flag_tree(top, flag=stat.UF_IMMUTABLE):
+    for d, dirs, files in os.walk(top):
+        for n in dirs + files:
+            q = os.path.join(d, n)
+            os.lchflags(q, os.lstat(q).st_flags | flag)
+    os.lchflags(top, os.lstat(top).st_flags | flag)
+
+
+class TestReviewFixes(ImageCase):
+    """Panel review of 2930b6b (S1-S6, M1-M7): each test fails on the code it names."""
+
+    def test_unreadable_folder_refused_not_skipped(self):
+        # S1 naive: os.walk without onerror skips the folder and its unlisted file
+        top, e = self.make_ds("ds-locked")
+        locked = os.path.join(top, "data", "locked")
+        os.mkdir(locked)
+        with open(os.path.join(locked, "hidden.txt"), "w") as f:
+            f.write("x")
+        os.chmod(locked, 0)
+        try:
+            with self.assertRaises(OSError):
+                self.check(e, self.rows_for(e))
+            ok, _, _ = cs.run_checks([e], self.rows_for(e), now=cs.time.time() + 3 * 86400,
+                                     writers=lambda t: [], proven=lambda p: (False, ""),
+                                     **self.vol())
+            self.assertEqual(ok, [])
+            with self.assertRaises(OSError):
+                cs.apply_seal(top, flag=stat.UF_IMMUTABLE)
+        finally:
+            os.lchflags(locked, os.lstat(locked).st_flags & ~stat.UF_IMMUTABLE)
+            os.chmod(locked, 0o755)
+            subprocess.run(["/usr/bin/chflags", "-R", "nouchg", top], capture_output=True)
+
+    def test_unreadable_folder_is_not_proven(self):
+        top, _ = self.make_ds("ds-locked2")
+        locked = os.path.join(top, "data", "locked")
+        os.mkdir(locked)
+        with open(os.path.join(locked, "f"), "w") as f:
+            f.write("x")
+        flag_tree(top)
+        os.lchflags(locked, os.lstat(locked).st_flags & ~stat.UF_IMMUTABLE)
+        os.chmod(locked, 0)
+        os.lchflags(locked, os.lstat(locked).st_flags | stat.UF_IMMUTABLE)
+        try:
+            ok, why = cs.seal_proven(top, flag=stat.UF_IMMUTABLE, **self.vol())
+            self.assertFalse(ok)
+            self.assertIn("cannot read", why)
+        finally:
+            os.lchflags(locked, os.lstat(locked).st_flags & ~stat.UF_IMMUTABLE)
+            os.chmod(locked, 0o755)
+            subprocess.run(["/usr/bin/chflags", "-R", "nouchg", top], capture_output=True)
+
+    def test_entry_on_another_device_refused(self):
+        # S5 naive: only the top folder's device is compared. A normal user cannot mount inside
+        # the volume (hdiutil: Permission denied), so the per-entry comparison is tested by
+        # telling the check the top folder is on another device than its entries.
+        top, e = self.make_ds("ds-mount")
+        e = dict(e, _datasets=self.datasets)
+        with self.assertRaisesRegex(cs.Refused, "another file system"):
+            cs.check_contents(e, now=LATER, writers=None, dev=os.lstat(top).st_dev + 1)
+
+    def test_disk_image_refused_without_test_hook(self):
+        # S6 naive: the UUID alone identifies the drive
+        with self.assertRaisesRegex(cs.Refused, "disk image"):
+            cs.check_volume(volume=self.mnt, uuid=self.uuid)
+
+    def test_volume_properties_checked(self):
+        good_vol = {"VolumeUUID": "V", "BusProtocol": "USB", "Internal": False,
+                    "Encryption": True, "APFSPhysicalStores": [{"APFSPhysicalStore": "diskS"}]}  # pragma: allowlist secret
+        good_store = {"DiskUUID": "S", "BusProtocol": "USB"}
+
+        def reader(vol, store):
+            return lambda w: store if w == "diskS" else vol
+
+        args = dict(volume=self.mnt, uuid="V", store_uuid="S")
+        self.assertTrue(cs.check_volume(info_reader=reader(good_vol, good_store), **args))
+        for change, msg in (({"Internal": True}, "external encrypted"),
+                            ({"Encryption": False}, "external encrypted"),
+                            ({"BusProtocol": "Disk Image"}, "disk image"),
+                            ({"APFSPhysicalStores": []}, "physical stores")):  # pragma: allowlist secret
+            with self.assertRaisesRegex(cs.Refused, msg):
+                cs.check_volume(info_reader=reader(dict(good_vol, **change), good_store), **args)
+        with self.assertRaisesRegex(cs.Refused, "physical store"):
+            cs.check_volume(info_reader=reader(good_vol, dict(good_store, DiskUUID="X")), **args)
+
+    def test_manifest_read_once(self):
+        # S2 naive: hash the manifest, then open it again to parse (it can change in between)
+        top, e = self.make_ds("ds-once")
+        man = os.path.join(top, "MANIFEST.sha256")
+        real_open, opened = os.open, []
+
+        def counting_open(path, *a, **k):
+            opened.append(os.path.normpath(path) if isinstance(path, str) else path)
+            return real_open(path, *a, **k)
+
+        with mock.patch.object(cs.os, "open", side_effect=counting_open):
+            self.check(e, self.rows_for(e))
+        self.assertEqual(opened.count(man), 1, opened)
+
+    def test_list_read_once(self):
+        # S2 naive: hash the list's bytes, then re-read the file to parse it
+        with tempfile.TemporaryDirectory() as home:
+            d = os.path.join(home, "agent", "notes", "storage-policy", "seal-lists")
+            os.makedirs(d)
+            lp = os.path.join(d, "b.tsv")
+            with open(lp, "w") as f:
+                f.write("\t".join(cs.LIST_COLUMNS) + "\n" + "\t".join("x" * 7) + "\n")
+            real_open, calls = open, []
+
+            def counting(path, *a, **k):
+                calls.append(path)
+                return real_open(path, *a, **k)
+
+            with mock.patch("builtins.open", side_effect=counting):
+                _, digest, rows = cs.load_list("b", home)
+            self.assertEqual(calls.count(lp), 1)
+            self.assertEqual(len(rows), 1)
+
+    def test_proven_needs_dataset_structure(self):
+        # S4 naive: any flagged folder anywhere proves the seal
+        out = os.path.join(self.mnt, "elsewhere2", "x")
+        os.makedirs(out, exist_ok=True)
+        flag_tree(out)
+        proj = os.path.join(self.datasets, "projF")
+        os.makedirs(proj, exist_ok=True)
+        f = os.path.join(self.datasets, "projF", "file")
+        with open(f, "w") as h:
+            h.write("x")
+        try:
+            for p in (out, proj, f):
+                os.lchflags(p, os.lstat(p).st_flags | stat.UF_IMMUTABLE)
+                ok, why = cs.seal_proven(p, flag=stat.UF_IMMUTABLE, **self.vol())
+                self.assertFalse(ok, p)
+        finally:
+            subprocess.run(["/usr/bin/chflags", "-R", "nouchg", out, proj], capture_output=True)
+
+    def test_content_proven_ties_the_hash(self):
+        # S4: a flagged folder with other content is not proven for the expected manifest
+        top, e = self.make_ds("ds-content")
+        data = os.path.join(top, "data")
+        flag_tree(data)
+        try:
+            ok, why = cs.content_proven(data, "../MANIFEST.sha256", e["manifest_sha256"],
+                                        flag=stat.UF_IMMUTABLE, **self.vol())
+            self.assertTrue(ok, why)
+            ok, why = cs.content_proven(data, "../MANIFEST.sha256", "0" * 64,
+                                        flag=stat.UF_IMMUTABLE, **self.vol())
+            self.assertFalse(ok)
+            self.assertIn("manifest sha256", why)
+        finally:
+            subprocess.run(["/usr/bin/chflags", "-R", "nouchg", top], capture_output=True)
+
+    def test_hard_link_refused(self):
+        top, e = self.make_ds("ds-hl")
+        os.link(os.path.join(top, "data", "a.txt"), os.path.join(top, "a-link"))
+        with self.assertRaisesRegex(cs.Refused, "hard-linked"):
+            self.check(e, self.rows_for(e))
+
+    def test_swapped_parent_refused_and_nothing_outside_flagged(self):
+        # S3 naive: root follows a path string; a parent swapped for a symlink redirects it
+        top, e = self.make_ds("ds-swap")
+        data = os.path.join(top, "data")
+        ident = (os.lstat(data).st_dev, os.lstat(data).st_ino)
+        decoy = os.path.join(self.mnt, "decoy", "data")
+        os.makedirs(decoy, exist_ok=True)
+        victim = os.path.join(decoy, "victim.txt")
+        with open(victim, "w") as f:
+            f.write("v")
+        os.rename(top, top + "-real")
+        os.symlink(os.path.dirname(decoy), top)
+        try:
+            with self.assertRaisesRegex(cs.Refused, "not the folder that was checked"):
+                cs.apply_seal(data, flag=stat.UF_IMMUTABLE, expect=ident)
+            self.assertFalse(os.lstat(victim).st_flags & stat.UF_IMMUTABLE)
+            self.assertFalse(os.lstat(decoy).st_flags & stat.UF_IMMUTABLE)
+        finally:
+            os.unlink(top)
+            os.rename(top + "-real", top)
+
+    def test_apply_flags_top_first_and_everything(self):
+        top, _ = self.make_ds("ds-apply")
+        os.makedirs(os.path.join(top, "data", "d1", "d2"))
+        with open(os.path.join(top, "data", "d1", "d2", "deep"), "w") as f:
+            f.write("x")
+        try:
+            cs.apply_seal(top, flag=stat.UF_IMMUTABLE,
+                          expect=(os.lstat(top).st_dev, os.lstat(top).st_ino))
+            ok, why = cs.seal_proven(top, flag=stat.UF_IMMUTABLE, **self.vol())
+            self.assertTrue(ok, why)
+        finally:
+            subprocess.run(["/usr/bin/chflags", "-R", "nouchg", top], check=True)
+
+    def test_verify_after_seal_catches_a_change_before_the_seal(self):
+        # S2 naive: the receipt reports the earlier check, not the frozen tree
+        top, e = self.make_ds("ds-verify")
+        r = self.check(e, self.rows_for(e))
+        with open(os.path.join(top, "data", "a.txt"), "wb") as f:
+            f.write(b"changed\n")
+        cs.apply_seal(top, flag=stat.UF_IMMUTABLE, expect=(r["dev"], r["ino"]))
+        try:
+            ok, why = cs.verify_after_seal(r, flag=stat.UF_IMMUTABLE, **self.vol())
+            self.assertFalse(ok)
+            self.assertIn("content changed", why)
+        finally:
+            subprocess.run(["/usr/bin/chflags", "-R", "nouchg", top], check=True)
+
+    def test_stray_flag_found_below_level_two(self):
+        # cr-5 naive: only datasets/<project>/<name> is scanned; batch-1 sealed data/ below it
+        top, _ = self.make_ds("ds-stray3")
+        data = os.path.join(top, "data")
+        os.lchflags(data, os.lstat(data).st_flags | stat.UF_IMMUTABLE)
+        try:
+            _, stray = cs.stray_flags([], datasets=self.datasets, flag=stat.UF_IMMUTABLE)
+            self.assertIn(data, stray)
+            rows = [reg_row(location="drive", keep_register="sealed", path=data)]
+            _, stray = cs.stray_flags(rows, datasets=self.datasets, flag=stat.UF_IMMUTABLE)
+            self.assertNotIn(data, stray)
+        finally:
+            os.lchflags(data, os.lstat(data).st_flags & ~stat.UF_IMMUTABLE)
+
+    def test_drive_row_hash_mismatch_refused(self):
+        _, e = self.make_ds("ds-drv")
+        rows = self.rows_for(e)
+        rows[0]["sha256_manifest"] = "sha " + "0" * 64
+        with self.assertRaisesRegex(cs.Refused, "drive row states"):
+            self.check(e, rows)
+
+    def test_trailing_whitespace_in_list_refused(self):
+        _, e = self.make_ds("ds-ws")
+        e["seal_path"] += " "
+        with self.assertRaisesRegex(cs.Refused, "whitespace"):
+            self.check(e, self.rows_for(e))
+
+    def test_lsof_finds_writer_on_spaced_name_and_failure_refuses(self):
+        top, e = self.make_ds("ds-lsof", files={"a b é.txt": b"x\n"})
+        with open(os.path.join(top, "data", "a b é.txt"), "ab"):
+            self.assertTrue(cs.open_writers(top))
+        fake = subprocess.CompletedProcess([], 2, stdout="", stderr="boom")
+        with mock.patch.object(cs.subprocess, "run", return_value=fake):
+            with self.assertRaisesRegex(cs.Refused, "cannot list open files"):
+                cs.open_writers(top)
+
+
+class TestSealFlow(unittest.TestCase):
+    """M1/M2: the seal branch, without root: apply and verify are injected."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.rp = os.path.join(self.d, "r.jsonl")
+        self.ok = [{"dataset_id": "p/a", "seal_path": "/x/a", "manifest_sha256": "m" * 64,
+                    "files": 1, "bytes": 1, "notes": [], "dev": 1, "ino": 2},
+                   {"dataset_id": "p/b", "seal_path": "/x/b", "manifest_sha256": "m" * 64,
+                    "files": 1, "bytes": 1, "notes": [], "dev": 1, "ino": 3}]
+        self.digest = "0123456789abcdef" + "0" * 48
+        self.applied = []
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def flow(self, typed, refused=(), apply=None, verify=None):
+        apply = apply or (lambda r: self.applied.append(r["dataset_id"]))
+        verify = verify or (lambda r: (True, ""))
+        return cs.seal_flow(self.ok, list(refused), self.digest, typed, "b", self.rp,
+                            apply, verify, out=lambda *a: None)
+
+    def receipts(self):
+        with open(self.rp) as f:
+            return [json.loads(x) for x in f]
+
+    def test_wrong_or_short_digest_seals_nothing(self):
+        self.assertEqual(self.flow("01234567"), 1)   # the old 8 characters are not enough
+        self.assertEqual(self.applied, [])
+        self.assertFalse(os.path.exists(self.rp))
+
+    def test_digest_spaces_and_case_ignored(self):
+        self.assertEqual(self.flow("0123 4567 89AB CDEF\n"), 0)
+        self.assertEqual(self.applied, ["p/a", "p/b"])
+        ev = [(x["dataset_id"], x["event"]) for x in self.receipts()]
+        self.assertEqual(ev, [("p/a", "start"), ("p/a", "done"), ("p/b", "start"), ("p/b", "done")])
+        self.assertTrue(all(x["sealed"] for x in self.receipts() if x["event"] == "done"))
+
+    def test_partial_refusal_exits_one(self):
+        self.assertEqual(self.flow("0123456789abcdef", refused=[("p/c", "/x/c", "no")]), 1)
+
+    def test_failure_on_first_entry_still_receipted_and_second_attempted(self):
+        def apply(r):
+            if r["dataset_id"] == "p/a":
+                raise OSError("disk went away")
+            self.applied.append(r["dataset_id"])
+        self.assertEqual(self.flow("0123456789abcdef", apply=apply), 1)
+        self.assertEqual(self.applied, ["p/b"])
+        done = [x for x in self.receipts() if x["event"] == "done"]
+        self.assertEqual([(x["dataset_id"], x["sealed"]) for x in done],
+                         [("p/a", False), ("p/b", True)])
+        self.assertIn("disk went away", done[0]["why"])
+
+    def test_failed_verify_is_not_receipted_as_sealed(self):
+        self.flow("0123456789abcdef", verify=lambda r: (False, "content changed"))
+        self.assertFalse(any(x.get("sealed") for x in self.receipts()))
+
+    def test_already_sealed_is_reported_not_rechecked(self):
+        ok, refused, already = cs.run_checks([{"dataset_id": "p/a", "seal_path": "/x/a"}], [],
+                                             proven=lambda p: (True, ""))
+        self.assertEqual((ok, refused, [e["dataset_id"] for e in already]), ([], [], ["p/a"]))
+
+
+class TestParsingAndOutput(unittest.TestCase):
+    def test_seal_flag_pinned(self):
+        # M6 naive: SEAL_FLAG = UF_IMMUTABLE survives every test that passes uchg explicitly
+        self.assertEqual(cs.SEAL_FLAG, stat.SF_IMMUTABLE)
+        for fn in (cs.seal_proven, cs.content_proven, cs.apply_seal, cs.verify_after_seal,
+                   cs.stray_flags):
+            self.assertEqual(inspect.signature(fn).parameters["flag"].default, stat.SF_IMMUTABLE)
+
+    def test_counting_matches_checker(self):
+        # M5 naive: present + verified_at counts, even if verified by size only
+        cases = [reg_row(), reg_row(verified_how="size matches"), reg_row(verified_at=""),
+                 reg_row(status="deleted"), reg_row(location="toolforge", keep_register="no"),
+                 reg_row(location="toolforge", keep_register="yes"),
+                 reg_row(verified_how="rsync -a --checksum src dst")]
+        for r in cases:
+            self.assertEqual(cs.counting(r), dlc.counts(r), r)
+        self.assertEqual(cs.BYTE_CHECK.pattern, dlc.BYTE_CHECK.pattern)
+
+    def test_list_header_must_be_exact(self):
+        good = "\t".join(cs.LIST_COLUMNS) + "\n"
+        cs.parse_tsv(good.encode(), "l", cs.LIST_COLUMNS)
+        with self.assertRaisesRegex(cs.Refused, "header"):
+            cs.parse_tsv((good.rstrip("\n") + "\textra\n").encode(), "l", cs.LIST_COLUMNS)
+        with self.assertRaisesRegex(cs.Refused, "extra fields"):
+            cs.parse_tsv((good + "\t".join("x" * 8) + "\n").encode(), "l", cs.LIST_COLUMNS)
+
+    def test_manifest_duplicate_and_escaped_lines_refused(self):
+        h = "a" * 64
+        with self.assertRaisesRegex(cs.Refused, "twice"):
+            cs.parse_manifest(("%s  x\n%s  ./x\n" % (h, "b" * 64)).encode())
+        with self.assertRaisesRegex(cs.Refused, "escaped"):
+            cs.parse_manifest(("\\%s  a\\nb\n" % h).encode())
+
+    def test_hex_run_ignores_embedded_and_refuses_overlong(self):
+        self.assertEqual(cs.stated_hashes({"sha256_manifest": "MANIFEST v2, 54719bc2 ok"}),
+                         ["54719bc2"])
+        self.assertEqual(cs.stated_hashes({"sha256_manifest": "x54719bc2y"}), [])
+        with self.assertRaisesRegex(cs.Refused, "unreadable"):
+            cs.stated_hashes({"sha256_manifest": "a" * 128})
+
+    def test_control_characters_not_printed_raw(self):
+        # M4 naive: a file name with ESC repaints the operator's terminal before the prompt
+        lines = []
+        cs.report([], [("p/\x1b[2Jx", "/x/\x1b]0;t\x07", "bad \x1b[1A")], out=lines.append)
+        self.assertNotIn("\x1b", "".join(lines))
+
+    def test_bad_register_rows_do_not_crash(self):
+        # cr-9 naive: a missing path column gives path=None and a TypeError traceback
+        head = "\t".join(dlc.COLUMNS)
+        bodies = ["drive\tshort", "\t".join(["x"] * (len(dlc.COLUMNS) + 2)),
+                  "\t".join(reg_row(verified_at="2026-02-30")[c] for c in dlc.COLUMNS)]
+        # a register without a path column: a present, sealed drive row has path None
+        nopath = [c for c in dlc.COLUMNS if c != "path"]
+        row = reg_row(location="drive", keep_register="sealed")
+        raws = [("\t".join(nopath) + "\n" + "\t".join(row[c] for c in nopath) + "\n").encode()]
+        for body in bodies:
+            raws += [(head + "\n" + body + "\n").encode(), b"\xff\xfe" + head.encode()]
+        for raw in raws:
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, "reg.tsv")
+                with open(p, "wb") as f:
+                    f.write(raw)
+                with redirect_stdout(io.StringIO()), mock.patch(
+                        "sys.stderr", new=io.StringIO()), mock.patch.object(
+                        cs, "check_volume", side_effect=cs.Refused("not mounted")):
+                    self.assertIn(cs.main(["unsealed", p]), (0, 2))
+
+    def test_probe_and_tool_agree_on_the_drive(self):
+        spec3 = importlib.util.spec_from_file_location("seal_probe", HERE.parent / "seal_probe.py")
+        sp = importlib.util.module_from_spec(spec3)
+        spec3.loader.exec_module(sp)
+        self.assertEqual(sp.VOLUME_UUID, cs.VOLUME_UUID)
+
+
 class TestUnsealedListIsNotAnError(unittest.TestCase):
     def test_list_prints_and_exits_zero(self):
         with tempfile.TemporaryDirectory() as d:
@@ -349,7 +733,8 @@ class TestUnsealedListIsNotAnError(unittest.TestCase):
                 f.write("\t".join(reg_row(location="drive", path="/Volumes/nope/x",
                                           keep_register="sealed")[c] for c in dlc.COLUMNS) + "\n")
             buf = io.StringIO()
-            with redirect_stdout(buf):
+            with redirect_stdout(buf), mock.patch.object(
+                    cs, "check_volume", side_effect=cs.Refused("not mounted (test)")):
                 rc = cs.main(["unsealed", p])
         self.assertEqual(rc, 0)
         self.assertIn("irreplaceable, not sealed: 1", buf.getvalue())
@@ -384,7 +769,7 @@ class TestInvocation(unittest.TestCase):
                 f.write("open(%r, 'w').write('x')\nraise SystemExit(9)\n" % marker)
             body = SCRIPT.read_text()
             for name, text in (("cold_seal.py", body),
-                               ("naive.py", body.replace("#!/usr/bin/python3 -I",
+                               ("naive.py", body.replace("#!/usr/bin/python3 -IS",
                                                          "#!/usr/bin/python3", 1))):
                 p = os.path.join(d, name)
                 with open(p, "w") as f:
