@@ -46,6 +46,12 @@ def alive(pid):
         return True
 
 
+def proc_start(pid):
+    """The process's start time as ps prints it, or None when it is gone (V1-A16: PID reuse)."""
+    r = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
 def headroom():
     out = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True).stdout
     page = int(re.search(r"page size of (\d+) bytes", out).group(1))
@@ -65,6 +71,7 @@ class Cfg:
         self.free = lambda p: shutil.disk_usage(p).free
         self.headroom = headroom
         self.alive = alive
+        self.proc_start = proc_start
         self.now = time.time
         self.sleep = time.sleep
         for k, v in kw.items():
@@ -83,10 +90,17 @@ def holder(cfg):
         return {"job": "?", "pid": -1, "unreadable": True}
 
 
+def owner_alive(cfg, h):
+    pid = int(h["pid"])
+    if not cfg.alive(pid):
+        return False
+    return not h.get("start") or cfg.proc_start(pid) == h["start"]
+
+
 def describe(cfg, h):
     if h.get("unreadable"):
         return "lock file %s is unreadable; fix by hand" % cfg.lock
-    state = "running" if cfg.alive(int(h["pid"])) else "STALE: owner pid %d is dead" % int(h["pid"])
+    state = "running" if owner_alive(cfg, h) else "STALE: owner pid %d is dead" % int(h["pid"])
     return "held by %s (pid %d, rss %d MB, write %.1f GB, since %s), %s" % (
         h["job"], int(h["pid"]), h["rss"] // MB, h["write"] / 1e9,
         time.strftime("%Y-%m-%d %H:%M", time.localtime(h["since"])), state)
@@ -109,7 +123,8 @@ def take(cfg, job, rss, write, pid):
     except FileExistsError:
         raise Refused("slot taken by another job a moment ago")
     with os.fdopen(fd, "w") as f:
-        json.dump({"job": job, "pid": pid, "rss": rss, "write": write, "since": cfg.now()}, f)
+        json.dump({"job": job, "pid": pid, "start": cfg.proc_start(pid), "rss": rss, "write": write,
+                   "since": cfg.now()}, f)
     return True
 
 
@@ -119,7 +134,7 @@ def release(cfg, job, stale=False):
         raise Refused("slot is free")
     if h.get("job") != job:
         raise Refused("slot is held by %s, not %s" % (h.get("job"), job))
-    if stale and cfg.alive(int(h["pid"])):
+    if stale and owner_alive(cfg, h):
         raise Refused("owner pid %d is alive: not stale" % int(h["pid"]))
     os.remove(cfg.lock)
 

@@ -28,6 +28,7 @@ import sys
 
 BIN = "/usr/local/bin"
 STATE = ".storage_root_install.json"
+OWNER = "root:wheel"
 
 
 class Refused(Exception):
@@ -65,7 +66,10 @@ def plan(manifest_bytes, digest, root):
             raise Refused("%s.prev exists: an earlier install was not cleared" % dest)
         if os.path.islink(dest):
             raise Refused("destination is a symlink: %s" % dest)
-        items.append((dest, data, r["owner"], int(r["mode"], 8), r["sha256"]))
+        mode = int(r["mode"], 8)
+        if r["owner"] != OWNER or mode & ~0o755:          # V1-A12: no other owner, no setuid, no write for others
+            raise Refused("owner %s mode %s not allowed for %s (only %s, at most 755)" % (r["owner"], r["mode"], dest, OWNER))
+        items.append((dest, data, r["owner"], mode, r["sha256"]))
     return full, items
 
 
@@ -108,6 +112,9 @@ def restore(root):
     state_p = os.path.join(root + BIN, STATE)
     with open(state_p) as f:
         state = json.load(f)
+    for dest in state["created"] + state["replaced"]:     # V1-A12: only its own files in BIN
+        if os.path.dirname(dest) != root + BIN or os.path.islink(dest):
+            raise Refused("state file names %s, outside %s or a symlink; nothing restored" % (dest, root + BIN))
     for dest in state["created"]:
         if os.path.lexists(dest):
             os.remove(dest)

@@ -122,7 +122,9 @@ def read_manifest(cfg, digest):
     for r in rows:
         if os.path.islink(r["path"]) or not os.path.isfile(r["path"]):
             raise Refused("staged file missing or a symlink: %s" % r["path"])
-        if sha256_path(r["path"]) != r["sha256"]:
+        with open(r["path"], "rb") as f:
+            r["data"] = f.read()                 # V1-A13: read once; these bytes are installed
+        if sha256_bytes(r["data"]) != r["sha256"]:
             raise Refused("staged file differs from the frozen manifest: %s" % r["path"])
     return rows
 
@@ -130,7 +132,10 @@ def read_manifest(cfg, digest):
 def install(cfg, digest):
     if os.geteuid() == 0:
         raise Refused("run as yourself, not as root")
-    rows = read_manifest(cfg, digest)
+    return install_rows(cfg, read_manifest(cfg, digest))
+
+
+def install_rows(cfg, rows):
     mine = [r for r in rows if os.path.dirname(r["destination"]) != BIN]
     for r in mine:
         d, base = cfg.dest(r["destination"]), (r.get("base_sha256") or "").strip()
@@ -152,10 +157,8 @@ def install(cfg, digest):
             else:
                 created.append(d)
             os.makedirs(os.path.dirname(d), exist_ok=True)
-            with open(r["path"], "rb") as f:
-                data = f.read()
             with open(d + ".installing", "wb") as f:
-                f.write(data)
+                f.write(r["data"])
             os.chmod(d + ".installing", int(r["mode"], 8))
             os.replace(d + ".installing", d)
         failed = []

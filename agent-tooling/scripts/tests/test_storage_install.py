@@ -138,6 +138,22 @@ class TestRootPart(Base):
         self.assertNotEqual(self.install().returncode, 0)
         self.assertFalse(self.bin("custody.py").exists())
 
+    def test_V1A12_a_setuid_mode_or_another_owner_is_refused(self):
+        self.lines[0][4] = "4755"
+        self.assertNotEqual(self.install().returncode, 0)
+        self.lines[0][4], self.lines[0][3] = "755", "lodewijk:staff"
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_V1A12b_restore_touches_nothing_outside_bin(self):
+        victim = self.tmp / "victim.txt"
+        victim.write_text("keep me")
+        self.bin(".storage_root_install.json").write_text(
+            '{"created": ["%s"], "replaced": []}' % victim)
+        r = self.root_run("--root", str(self.root), "--restore")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(victim.read_text(), "keep me")
+
     def test_root_bare_invocation_is_refused(self):
         self.assertEqual(self.root_run().returncode, 2)
 
@@ -207,6 +223,13 @@ class TestUserPart(Base):
             self.U.install(self.cfg(), self.manifest()[1][:16])
         self.assertEqual(self.at(self.plist).read_bytes(), b"someone else's")
 
+    def test_V1A13_the_bytes_hashed_are_the_bytes_installed(self):
+        cfg = self.cfg()
+        rows = self.U.read_manifest(cfg, self.manifest()[1][:16])
+        (self.stage / "plist").write_bytes(b"swapped between hash and install")
+        self.U.install_rows(cfg, rows)
+        self.assertEqual(self.at(self.plist).read_bytes(), b"<plist v2/>")
+
     def test_V5_user_a_wrong_digest_is_refused(self):
         with self.assertRaises(self.U.Refused):
             self.U.install(self.cfg(), "0" * 16)
@@ -224,6 +247,10 @@ ROOT_MUTANTS = [
      '        os.rename(dest + ".prev", dest)', "        pass"),
     ("TestRootPart.test_V5_root_a_staged_symlink_is_refused",
      "    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)", "    fd = os.open(path, os.O_RDONLY)"),
+    ("TestRootPart.test_V1A12_a_setuid_mode_or_another_owner_is_refused",
+     '        if r["owner"] != OWNER or mode & ~0o755:', "        if False:"),
+    ("TestRootPart.test_V1A12b_restore_touches_nothing_outside_bin",
+     "        if os.path.dirname(dest) != root + BIN or os.path.islink(dest):", "        if False:"),
     ("TestRootPart.test_V5_root_a_second_install_over_an_uncleared_one_is_refused",
      "    if os.path.lexists(state_p):\n        raise", "    if False:\n        raise"),
 ]
@@ -231,7 +258,9 @@ USER_MUTANTS = [
     ("TestUserPart.test_V5_user_installs_and_backs_up_what_it_replaces",
      "                shutil.copy2(d, b)\n", "                open(b, 'w').close()\n"),
     ("TestUserPart.test_V5_user_a_staged_file_that_differs_from_the_frozen_manifest_is_refused",
-     '        if sha256_path(r["path"]) != r["sha256"]:', "        if False:"),
+     '        if sha256_bytes(r["data"]) != r["sha256"]:', "        if False:"),
+    ("TestUserPart.test_V1A13_the_bytes_hashed_are_the_bytes_installed",
+     '                f.write(r["data"])', '                f.write(open(r["path"], "rb").read())'),
     ("TestUserPart.test_V5_user_a_failed_selftest_restores_every_old_file_by_itself",
      "        undo(created, replaced)\n", "        pass\n"),
     ("TestUserPart.test_V5_user_the_hash_selftest_catches_a_missing_root_part",

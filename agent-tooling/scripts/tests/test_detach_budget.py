@@ -165,6 +165,40 @@ class TestStep6Budget(Base):
         self.assertTrue(self.D.plan_job("transfer", "rss=2G,write=1G,hours=2", None, [])["needs_slot"])
         self.assertFalse(self.D.plan_job("transfer", "rss=200M,write=1G,hours=2", None, [])["needs_slot"])
 
+    def test_V1A8_an_earlier_in_progress_folder_refuses_before_the_slot(self):
+        final = self.tmp / "data" / "result.bin"
+        (self.tmp / "data" / "_in-progress" / "run").mkdir(parents=True)
+        run = self.tmp / "run"
+        r = self.launch(run, ["--job-type", "production", "--budget", "rss=300M,write=5G,hours=1",
+                              "--final", str(final)], ["/usr/bin/true"])
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("earlier run's in-progress folder", r.stdout)
+        self.assertFalse((self.home / "agent" / "run" / "mac-slot.json").exists())
+
+    def test_V1A8b_the_supervisor_makes_the_folder_before_it_takes_the_slot(self):
+        final = self.tmp / "data" / "result.bin"
+        (self.tmp / "data" / "_in-progress" / "run").mkdir(parents=True)
+        run = self.tmp / "run"
+        run.mkdir()
+        spec = self.D.plan_job("production", "rss=300M,write=5G,hours=1", str(final), [])
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        try:
+            self.D.supervise_budget(str(run), ["/usr/bin/true"], spec, "run")
+        finally:
+            os.environ["HOME"] = old_home
+            for sig, h in saved.items():
+                signal.signal(sig, h)
+        self.assertIn("in-progress folder", (run / "refused").read_text())
+        self.assertFalse((self.home / "agent" / "run" / "mac-slot.json").exists())
+
+    def test_V1A9_group_members_that_outlive_the_leader_are_stopped(self):
+        p = self.spawn(["/bin/sh", "-c", "sleep 60 & exit 0"])
+        rc, breach = self.D.watch(p, p.pid, {"rss": None, "write": None, "hours": None}, [], interval=0.05)
+        self.assertIn("outlived", breach)
+        self.assertFalse(self.D.alive(p.pid))
+
     def test_M7_a_production_job_never_overwrites_its_final_path(self):
         final = self.tmp / "exists.bin"
         final.write_bytes(b"kept")
@@ -186,6 +220,12 @@ MUTANTS = [
      '        if job_class(b) != "light" or b["hours"] > TRIAL_HOURS:', "        if False:"),
     ("TestStep6Budget.test_T16_writer_and_compute_jobs_need_the_slot",
      '"needs_slot": cls != "light"', '"needs_slot": False'),
+    ("TestStep6Budget.test_V1A8_an_earlier_in_progress_folder_refuses_before_the_slot",
+     "        if os.path.lexists(held):\n", "        if False:\n"),
+    ("TestStep6Budget.test_V1A8b_the_supervisor_makes_the_folder_before_it_takes_the_slot",
+     '    if spec["type"] == "production":           # V1-A8', '    if False:           # V1-A8'),
+    ("TestStep6Budget.test_V1A9_group_members_that_outlive_the_leader_are_stopped",
+     "    if alive(pgid):                            # V1-A9", "    if False:                            # V1-A9"),
     ("TestStep6Budget.test_M7_a_production_job_never_overwrites_its_final_path",
      "        if os.path.lexists(final):\n            raise Refused", "        if False:\n            raise Refused"),
 ]

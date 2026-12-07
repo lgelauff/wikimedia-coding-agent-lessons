@@ -271,6 +271,9 @@ def watch(proc, pgid, b, paths, clock=time.time, sampler=None, interval=SAMPLE, 
             break
         sleep(interval)
     rc = proc.wait()
+    if alive(pgid):                            # V1-A9: members outlived the leader
+        stop_group(pgid, proc)
+        breach = breach or "processes of the job's group outlived it; stopped"
     if breach is None and b["write"] is not None and tree_bytes(paths) - base > b["write"]:
         breach = "wrote %d MB by its end, over the budget of %d MB" % (
             (tree_bytes(paths) - base) // MB, b["write"] // MB)
@@ -325,6 +328,14 @@ def finish_production(spec, job_output, ok, log):
 def supervise_budget(run_dir, cmd, spec, job):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: None)
+    folder = None
+    if spec["type"] == "production":           # V1-A8: before the slot, so a clash holds nothing
+        folder = os.path.join(os.path.dirname(spec["final"]), IN_PROGRESS, job)
+        try:
+            os.makedirs(folder)
+        except OSError as e:
+            write_atomic(os.path.join(run_dir, "refused"), "in-progress folder: %s\n" % e)
+            return
     slot = None
     if spec["needs_slot"]:
         slot = load_mac_slot()
@@ -333,6 +344,8 @@ def supervise_budget(run_dir, cmd, spec, job):
             slot.take(scfg, job, spec["budget"]["rss"], spec["budget"]["write"], os.getpid())
         except slot.Refused as e:
             write_atomic(os.path.join(run_dir, "refused"), "%s job needs the Mac slot: %s\n" % (spec["class"], e))
+            if folder:
+                os.rmdir(folder)
             return
     env = dict(os.environ)
     scratch = job_scratch(run_dir, job)
@@ -341,9 +354,7 @@ def supervise_budget(run_dir, cmd, spec, job):
         env[var] = os.path.join(scratch, "cache", var.lower())
     paths = list(spec["outputs"]) + [scratch]
     job_output = None
-    if spec["type"] == "production":
-        folder = os.path.join(os.path.dirname(spec["final"]), IN_PROGRESS, job)
-        os.makedirs(folder)
+    if folder:
         job_output = os.path.join(folder, os.path.basename(spec["final"]))
         write_atomic(os.path.join(folder, OWNER_FILE), json.dumps(
             {"job": job, "pid": os.getpid(), "started": time.time(), "final": spec["final"]}))
@@ -410,6 +421,11 @@ def main(argv=None):
             print("ERROR: %s" % e)
             return 2
     run_dir = os.path.abspath(args.run_dir)
+    if spec and spec["type"] == "production":
+        held = os.path.join(os.path.dirname(spec["final"]), IN_PROGRESS, os.path.basename(run_dir))
+        if os.path.lexists(held):
+            print("ERROR: an earlier run's in-progress folder exists: %s (clear or rename it first)" % held)
+            return 2
     os.makedirs(run_dir, exist_ok=True)
     pgid_path = os.path.join(run_dir, "pgid")
     if os.path.exists(pgid_path) and not os.path.exists(os.path.join(run_dir, "exit_code")):

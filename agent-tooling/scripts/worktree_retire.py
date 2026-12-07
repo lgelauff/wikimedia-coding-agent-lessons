@@ -9,8 +9,9 @@ so a run from inside the worktree is refused. In order, any refusal keeps the wo
   1. it is a linked worktree under <main>/.claude/worktrees/;
   2. no KEEP lease in it (a `KEEP` file anywhere in it) and no `git worktree lock`;
   3. no receipts waiting in the main checkout's `.claude/receipts/` (D41), none in the worktree;
-  4. no ignored leftover outside `.claude/` (dependency caches excepted), and no marked scratch
-     whose lease has not expired (S1b);
+  4. no nested repository or `.claude/worktrees/` folder inside its `.claude/` (V1-A1), no
+     ignored leftover outside `.claude/` (dependency caches excepted), and no marked scratch
+     whose lease has not expired or loose file in it (S1b);
   5. its `.claude/` notes (files not equal to main's at the same path, scratch left out) are at
      most 50 MB; more is data, which moves through custody.py first;
   6. `pre_archive_check.py --whole-tree` says PASS (exit 0). FAIL, or "could not check", keeps it;
@@ -141,6 +142,22 @@ def leftovers(wt):
     return [e for e in out.split("\0") if e and not e.startswith(".claude/") and not dep_cache(e)]
 
 
+def nested_repos(wt):
+    """Nested repositories and worktree folders inside the worktree's .claude/ (V1-A1): the notes
+    copy skips them and `git worktree remove` would delete them with the worktree."""
+    top = os.path.join(wt, ".claude")
+    out = []
+    for d, dirs, files in os.walk(top):
+        for x in list(dirs) + list(files):
+            p = os.path.join(d, x)
+            if x == ".git":
+                out.append(d)
+            elif x == "worktrees" and d == top and os.path.isdir(p) and os.listdir(p):
+                out.append(p)
+        dirs[:] = [x for x in dirs if x != ".git"]
+    return sorted(set(out))
+
+
 def live_scratch(cfg, wt):
     """Jobs in the worktree's marked scratch whose lease has not expired (or is unreadable)."""
     scratch = os.path.join(wt, ".claude", "scratch")
@@ -149,7 +166,10 @@ def live_scratch(cfg, wt):
     out = []
     for n in sorted(os.listdir(scratch)):
         job = os.path.join(scratch, n)
-        if n == ROOT_MARKER or not os.path.isdir(job):
+        if n == ROOT_MARKER:
+            continue
+        if not os.path.isdir(job) or os.path.islink(job):
+            out.append(job + " (loose file, no lease)")
             continue
         try:
             with open(os.path.join(job, LEASE_FILE)) as f:
@@ -244,6 +264,10 @@ def retire(cfg, wt, by):
             waiting_receipts(os.path.join(wt, ".claude", "receipts"))
         if rc:
             raise Refused("receipts wait for ingest: %s" % ", ".join(rc[:5]))
+        nested = nested_repos(wt)
+        if nested:
+            raise Refused("nested repository or worktrees folder inside .claude/ keeps the worktree: %s"
+                          % ", ".join(nested[:5]))
         left = leftovers(wt)
         if left:
             raise Refused("ignored leftover keeps the worktree: %s" % ", ".join(left[:5]))

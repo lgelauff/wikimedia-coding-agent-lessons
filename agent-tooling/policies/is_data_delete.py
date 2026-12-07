@@ -47,6 +47,7 @@ ERASE_DISKUTIL = re.compile(r"^(erase\w*|zerodisk|randomdisk|securerase|secureer
 APFS_DELETE = re.compile(r"^(delete\w*|erase\w*)$", re.I)
 DEVICE = re.compile(r"(^|/)(r?disk\d+(s\d+)*)$")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1.*?^\s*\2\s*$", re.M | re.S)
+_HEREDOC_BODY = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)^\s*\2\s*$", re.M | re.S)
 UNRESOLVED = object()
 
 
@@ -131,6 +132,9 @@ def data_path(ctx, path):
     for top, what in ((ctx.data_root, "the data root"), (ctx.drive, "the Research drive")):
         if overlaps(path, top):
             return "%s: %s" % (what, top)
+    custody = os.path.join(ctx.home, "agent", "notes", "data-locations")
+    if overlaps(path, custody):
+        return "the register, custody state and logs (V1-A7): %s" % custody
     if re.search(r"/\.claude/worktrees/[^/]+/\.claude(/|$)", path + "/"):
         return "a worktree's .claude/"
     for parent in ctx.repo_parents:
@@ -138,6 +142,8 @@ def data_path(ctx, path):
             rel = os.path.relpath(path, parent).split(os.sep)
             if "data" in rel[1:]:
                 return "a data/ folder in a checkout"
+            if rel[1:3] == [".claude", "receipts"]:
+                return "receipts waiting for ingest (D41, V1-A7)"
             if rel[1:] in ([], [".claude"], [".claude", "worktrees"]) or (
                     len(rel) == 4 and rel[1:3] == [".claude", "worktrees"]):
                 return "a whole checkout, worktree or .claude/ folder, which holds data"
@@ -165,9 +171,39 @@ def allowed_build(ctx, path):
     return not (overlaps(path, ctx.data_root) or overlaps(path, ctx.drive))
 
 
+def newlines_to_separators(text):
+    """A newline outside quotes ends a command (V1-A2); a backslash-newline joins lines."""
+    out, quote, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif c == "\\" and i + 1 < len(text):
+            if text[i + 1] == "\n" and quote is None:
+                out.append(" ")
+                i += 2
+                continue
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif quote == '"':
+            if c == '"':
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "\n":
+            out.append(";")
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def segments(command):
     """Simple commands as token lists; None when the command cannot be parsed."""
-    text = _HEREDOC.sub(" ", command)
+    text = newlines_to_separators(_HEREDOC.sub(" ", command))
     try:
         lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
         lex.whitespace_split = True
@@ -227,7 +263,37 @@ class Judge:
         self.shape = False
 
     def res(self, tok):
+        if self.cwd is UNRESOLVED:     # after a cd the hook cannot follow, relative targets are unknown
+            if not tok.startswith(("/", "~", "$HOME", "${HOME}")):
+                return UNRESOLVED
+            return resolve(tok, "/", self.ctx.home)
         return resolve(tok, self.cwd, self.ctx.home)
+
+    def change_dir(self, words):
+        """Follow cd/pushd/popd across the command (V1-A3)."""
+        cmd = words[0].rsplit("/", 1)[-1]
+        ops = operands(words[1:])
+        if cmd == "popd" or (ops and ops[0] == "-"):
+            self.cwd = UNRESOLVED
+        elif not ops:
+            self.cwd = self.ctx.home if cmd == "cd" else UNRESOLVED
+        else:
+            self.cwd = self.res(ops[0])
+
+    def heredoc_shells(self, command, depth):
+        """A heredoc read by a shell is a script: judge its body (V1-A5)."""
+        for m in _HEREDOC_BODY.finditer(command):
+            head = command[command.rfind("\n", 0, m.start()) + 1:m.start()]
+            head = re.split(r"\|\||&&|[;|&(]", head)[-1]
+            try:
+                words = strip_wrappers(shlex.split(head))
+            except ValueError:
+                words = []
+            if words and words[0].rsplit("/", 1)[-1] in SHELLS and "-c" not in words:
+                why = self.judge(m.group(3), depth=depth + 1)
+                if why:
+                    return "heredoc run by %s: %s" % (words[0], why)
+        return None
 
     def on_data(self, what, tokens, allow_build=False):
         if not tokens:
@@ -253,9 +319,17 @@ class Judge:
                 self.shape = True
                 return "command cannot be parsed and has a delete word; treated as a delete"
             return None
+        if depth < 5:
+            why = self.heredoc_shells(command, depth)
+            if why:
+                return why
         every = [t for s in segs for t in s]
         for seg in segs:
-            why = self.simple(strip_wrappers(seg), every, depth)
+            words = strip_wrappers(seg)
+            if words and words[0].rsplit("/", 1)[-1] in ("cd", "pushd", "popd"):
+                self.change_dir(words)
+                continue
+            why = self.simple(words, every, depth)
             if why:
                 return why
         return None
@@ -280,6 +354,12 @@ class Judge:
             ex = [i for i, a in enumerate(args) if a in ("-exec", "-execdir", "-ok", "-okdir")]
             deleting = "-delete" in args or any(i + 1 < len(args) and args[i + 1].rsplit("/", 1)[-1] in ("rm", "unlink")
                                                 for i in ex)
+            for i in ex:                       # V1-A6: -exec sh -c '... rm ...'
+                if (i + 3 < len(args) and args[i + 1].rsplit("/", 1)[-1] in SHELLS and args[i + 2] == "-c"
+                        and depth < 5):
+                    inner = Judge(self.ctx, self.cwd)
+                    inner.judge(args[i + 3], depth=depth + 1)
+                    deleting = deleting or inner.shape
             if deleting:
                 self.shape = True
                 starts = []
@@ -290,8 +370,7 @@ class Judge:
                 return self.on_data("find -delete/-exec rm", starts or ["."])
             return None
         if cmd == "xargs":
-            rest = strip_wrappers([a for a in args if not a.startswith("-")])
-            if rest and rest[0].rsplit("/", 1)[-1] in ("rm", "unlink"):
+            if any(a.rsplit("/", 1)[-1] in ("rm", "unlink") for a in args):   # V1-A4: any option form
                 self.shape = True
                 paths = [t for t in every if t.startswith(("/", "~", "./", "../")) or "/" in t]
                 return self.on_data("xargs rm", paths)

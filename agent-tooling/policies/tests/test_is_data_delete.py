@@ -205,6 +205,34 @@ class TestStep9(Base):
         self.blocks("rm -rf set", cwd=self.data)
 
 
+    def test_V1A2_a_newline_separates_commands(self):
+        self.blocks("echo hi\nrm -rf %s/set" % self.data)
+        self.passes("echo 'a\nrm -rf %s/set'" % self.data)
+
+    def test_V1A3_cd_is_followed(self):
+        self.blocks("cd %s && rm -rf set" % self.data)
+        self.blocks('cd "$X" && rm -rf y')
+        self.passes("cd %s && rm -rf y" % self.outside, cwd=self.data)
+
+    def test_V1A4_xargs_options_with_values_do_not_hide_rm(self):
+        self.blocks("find %s -name x | xargs -n 1 rm -f" % self.data)
+        self.blocks("find %s -name x | xargs -I {} rm {}" % self.data)
+
+    def test_V1A5_a_heredoc_run_by_a_shell_is_judged(self):
+        self.blocks("bash <<EOF\nrm -rf %s/set\nEOF" % self.data)
+        self.passes("cat <<EOF\nrm -rf %s/set\nEOF" % self.data)
+
+    def test_V1A6_find_exec_sh_c_rm_blocks(self):
+        self.blocks("find %s -name x -exec sh -c 'rm -f \"$1\"' _ {} \\;" % self.data)
+        self.passes("find %s -name x -exec sh -c 'rm -f \"$1\"' _ {} \\;" % self.outside)
+
+    def test_V1A7_the_custody_state_is_a_data_path(self):
+        self.blocks("rm -rf %s/agent/notes/data-locations/custody" % self.home)
+
+    def test_V1A7b_receipts_waiting_in_a_main_checkout_are_a_data_path(self):
+        self.blocks("rm -rf .claude/receipts", cwd=self.repo)
+
+
 class TestInvocation(Base):
     def test_cli_exit_codes(self):
         env = dict(os.environ, HOME=self.home)
@@ -222,7 +250,19 @@ MUTANTS = [
     ("test_S9_rm_r_on_the_data_root_blocks", '        if cmd in ("rm", "unlink"):', "        if False:"),
     ("test_S9_find_exec_rm_blocks", 'deleting = "-delete" in args or any(', 'deleting = "-delete" in args or False and any('),
     ("test_S9_find_delete_blocks", 'deleting = "-delete" in args or any(', "deleting = False or any("),
-    ("test_S9_xargs_rm_blocks", '            if rest and rest[0].rsplit("/", 1)[-1] in ("rm", "unlink"):', "            if False:"),
+    ("test_S9_xargs_rm_blocks", '            if any(a.rsplit("/", 1)[-1] in ("rm", "unlink") for a in args):', "            if False:"),
+    ("test_V1A2_a_newline_separates_commands", '    text = newlines_to_separators(_HEREDOC.sub(" ", command))',
+     '    text = _HEREDOC.sub(" ", command)'),
+    ("test_V1A3_cd_is_followed", "                self.change_dir(words)\n                continue", "                continue"),
+    ("test_V1A4_xargs_options_with_values_do_not_hide_rm",
+     '            if any(a.rsplit("/", 1)[-1] in ("rm", "unlink") for a in args):',
+     '            rest = [a for a in args if not a.startswith("-")]\n            if rest and rest[0] in ("rm", "unlink"):'),
+    ("test_V1A5_a_heredoc_run_by_a_shell_is_judged",
+     '            if words and words[0].rsplit("/", 1)[-1] in SHELLS and "-c" not in words:', "            if False:"),
+    ("test_V1A6_find_exec_sh_c_rm_blocks", "                    deleting = deleting or inner.shape", "                    pass"),
+    ("test_V1A7_the_custody_state_is_a_data_path", "    if overlaps(path, custody):", "    if False:"),
+    ("test_V1A7b_receipts_waiting_in_a_main_checkout_are_a_data_path",
+     '            if rel[1:3] == [".claude", "receipts"]:', "            if False:"),
     ("test_S9_bash_c_rm_blocks", '        if cmd in SHELLS and "-c" in args and depth < 5:', "        if False:"),
     ("test_S9_chflags_nouchg_blocks", '        if cmd == "chflags":', "        if False:"),
     ("test_S9_git_worktree_remove_blocks_on_any_worktree",

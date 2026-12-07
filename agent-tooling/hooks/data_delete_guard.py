@@ -15,12 +15,23 @@ Not covered: scripts that delete through their own code, and the app's buttons (
 """
 import json
 import os
+import re
 import sys
 import time
 
 BLOCKING = False   # switch 3 of the swap; Lodewijk turns it on after the log-only days
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "policies"))
+
+
+_ASSIGN = re.compile(r"(?<![\w-])([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|\S+)")
+_SECRETISH = re.compile(r"(?i)(bearer\s+|token[=: ]+|authorization:\s*)\S+|\b[A-Za-z0-9_\-]{32,}\b")
+
+
+def redact(command):
+    """No values of assignments and no token-like strings in the log (V1-A14)."""
+    command = _ASSIGN.sub(lambda m: m.group(1) + "=<redacted>", command)
+    return _SECRETISH.sub(lambda m: (m.group(1) or "") + "<redacted>", command)
 
 
 def log_path(home):
@@ -45,7 +56,7 @@ def decide(event, home, ctx=None):
     cwd = event.get("cwd") or os.getcwd()
     why, shape = policy.judge(command, cwd, ctx or policy.Ctx(home))
     if shape:
-        record(home, {"session": event.get("session_id", ""), "cwd": cwd, "command": command[:2000],
+        record(home, {"session": event.get("session_id", ""), "cwd": cwd, "command": redact(command)[:2000],
                       "decision": "block" if why else "pass", "reason": why or ""})
     if why and BLOCKING:
         return 2, ("BLOCKED by the data-delete guard (storage policy, M2): %s\n"

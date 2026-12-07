@@ -33,6 +33,7 @@ def load(path, name):
 
 class Base(unittest.TestCase):
     SCRIPT = SCRIPT
+    HOOKS_JSON = HERE.parent / "hooks.json"
 
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="hook-", dir=TEST_ROOT))
@@ -82,6 +83,22 @@ class TestHook(Base):
         self.run_hook(self.event("rm -rf %s/elsewhere" % self.tmp))
         self.assertEqual([x["decision"] for x in self.log_lines()], ["pass"])
 
+    def test_V1A14_values_and_tokens_are_not_logged(self):
+        tok = "ghp_" + "a1B2" * 10
+        self.run_hook(self.event("API_KEY=s3cr3tvalue rm -rf %s --header 'Authorization: Bearer %s'" % (self.data, tok)))
+        line = json.dumps(self.log_lines())
+        self.assertNotIn("s3cr3tvalue", line)
+        self.assertNotIn(tok, line)
+        self.assertIn("API_KEY=<redacted>", line)
+
+    def test_V1A15_the_hooks_run_on_the_system_python_isolated(self):
+        cfg = json.loads(Path(self.HOOKS_JSON).read_text())
+        cmds = [h["command"] for v in cfg["hooks"].values() for e in v for h in e["hooks"]]
+        for name in ("data_delete_guard.py", "worktree_guard.py"):
+            mine = [c for c in cmds if name in c]
+            self.assertEqual(len(mine), 1, name)
+            self.assertTrue(mine[0].startswith("/usr/bin/python3 -I "), mine[0])
+
     def test_commands_without_a_delete_shape_are_not_logged(self):
         self.run_hook(self.event("ls -la"))
         self.run_hook({"tool_name": "Read", "tool_input": {"file_path": "/x"}})
@@ -97,6 +114,7 @@ MUTANTS = [
     ("test_S9_blocking_ships_off", "BLOCKING = False ", "BLOCKING = True "),
     ("test_S9_with_blocking_on_a_block_exits_2", "    if why and BLOCKING:", "    if False:"),
     ("test_S9_a_delete_shape_that_passes_is_logged_as_pass", "    if shape:\n        record(", "    if why:\n        record("),
+    ("test_V1A14_values_and_tokens_are_not_logged", '"command": redact(command)[:2000],', '"command": command[:2000],'),
 ]
 
 
@@ -125,8 +143,20 @@ class MutantControls(unittest.TestCase):
         survived = [m[0] for m in MUTANTS if not run_mutant(*m)]
         self.assertEqual(survived, [])
 
+    def test_V1A15_mutant_a_python3_on_path_registration_fails_its_test(self):
+        d = tempfile.mkdtemp(prefix="mutant-", dir=TEST_ROOT)
+        try:
+            p = Path(d, "hooks.json")
+            p.write_text((HERE.parent / "hooks.json").read_text().replace("/usr/bin/python3 -I ", "python3 "))
+            cls = type("MutantHookJson", (TestHook,), {"HOOKS_JSON": p})
+            result = unittest.TestResult()
+            cls("test_V1A15_the_hooks_run_on_the_system_python_isolated").run(result)
+            self.assertFalse(result.wasSuccessful())
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_every_guard_test_has_a_mutant(self):
-        covered = {m[0] for m in MUTANTS}
+        covered = {m[0] for m in MUTANTS} | {"test_V1A15_the_hooks_run_on_the_system_python_isolated"}
         exempt = {"test_commands_without_a_delete_shape_are_not_logged",
                   "test_log_only_never_stops_a_session_on_bad_input"}
         missing = [n for n in dir(TestHook) if n.startswith("test_") and n not in covered | exempt]

@@ -8,12 +8,12 @@
       { "matcher": "Bash", "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/fail_closed.sh\" \"${CLAUDE_PLUGIN_ROOT}/hooks/github_write_permission.py\"" }] },
       { "matcher": "Read|Edit|NotebookEdit|Bash", "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/fail_closed.sh\" \"${CLAUDE_PLUGIN_ROOT}/hooks/block_secret_read.py\"" }] },
       { "matcher": "Bash", "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/openrouter_permission.sh\"" }] },
-      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/data_delete_guard.py\"" }] }
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "/usr/bin/python3 -I \"${CLAUDE_PLUGIN_ROOT}/hooks/data_delete_guard.py\"" }] }
     ],
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/git_hygiene_session.py\"" }] },
       { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/operating_notes_session.py\"" }] },
-      { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/worktree_guard.py\" session" }] }
+      { "hooks": [{ "type": "command", "command": "/usr/bin/python3 -I \"${CLAUDE_PLUGIN_ROOT}/scripts/worktree_guard.py\" session" }] }
     ],
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dev_stack_reminder.py\"" }] },

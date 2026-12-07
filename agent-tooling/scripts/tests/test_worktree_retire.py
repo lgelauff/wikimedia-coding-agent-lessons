@@ -141,6 +141,22 @@ class TestStep7b(Base):
         write(os.path.join(job, "x.bin"), b"x")
         self.assertRefused("unexpired lease")
 
+    def test_V1A1_an_uncommitted_file_in_a_nested_repo_survives(self):
+        nested = os.path.join(self.wt, ".claude", "tools", "lib")
+        os.makedirs(nested)
+        git(nested, "init", "-q")
+        write(os.path.join(nested, "work.py"), b"uncommitted work\n")
+        self.assertRefused("nested repository")
+        self.assertEqual(Path(nested, "work.py").read_bytes(), b"uncommitted work\n")
+
+    def test_V1A1b_a_worktrees_folder_inside_claude_blocks(self):
+        write(os.path.join(self.wt, ".claude", "worktrees", "inner", "f.txt"), b"x")
+        self.assertRefused("worktrees folder")
+
+    def test_V1A17_a_loose_file_in_scratch_blocks(self):
+        write(os.path.join(self.wt, ".claude", "scratch", "loose.bin"), b"x")
+        self.assertRefused("loose file")
+
     def test_T14_a_run_from_inside_the_worktree_is_refused(self):
         self.assertRefused("own session", cwd=lambda: self.wt)
 
@@ -193,6 +209,13 @@ MUTANTS = [
      "        if left:\n", "        if False:\n"),
     ("TestStep7b.test_S1b_scratch_with_an_unexpired_lease_blocks",
      "        if live:\n", "        if False:\n"),
+    ("TestStep7b.test_V1A1_an_uncommitted_file_in_a_nested_repo_survives",
+     "        if nested:\n", "        if False:\n"),
+    ("TestStep7b.test_V1A1b_a_worktrees_folder_inside_claude_blocks",
+     '            elif x == "worktrees" and d == top and os.path.isdir(p) and os.listdir(p):',
+     "            elif False:"),
+    ("TestStep7b.test_V1A17_a_loose_file_in_scratch_blocks",
+     '            out.append(job + " (loose file, no lease)")', "            pass"),
     ("TestStep7b.test_T14_a_run_from_inside_the_worktree_is_refused",
      "        if under(os.path.realpath(cfg.cwd()), wt):", "        if False:"),
     ("TestStep7b.test_M6_notes_over_50MB_are_data",

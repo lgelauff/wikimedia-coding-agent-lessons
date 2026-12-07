@@ -232,6 +232,14 @@ class TestStep7(Base):
         sparse(os.path.join(self.main, ".claude", "worktrees", "gone", "data.bin"), 60 * MB)
         self.assertTrue(self.G.scan_checkout(self.cfg, self.main)["over_limit"])
 
+    def test_V1A11_session_start_hashes_little(self):
+        # the 8 GB Mac (D5): a session start reads at most tens of MB
+        self.assertLessEqual(self.G.SESSION_HASH_BUDGET, 64 * MB)
+        write(os.path.join(self.main, ".claude", "big.bin"), b"A" * (40 * MB))
+        write(os.path.join(self.wt, ".claude", "big.bin"), b"A" * (40 * MB))
+        rep = self.G.scan_worktree(self.cfg, self.wt, self.G.SESSION_HASH_BUDGET)
+        self.assertTrue(rep["partial"])
+
     def test_S7_report_names_a_worktree_that_must_not_be_reused(self):
         # P013: a worktree holding ignored files outside marked scratch is never reused.
         write(os.path.join(self.wt, "data", "own.csv"), b"a,b\n")
@@ -283,6 +291,8 @@ MUTANTS = [
     ("TestStep7.test_S7_main_checkout_does_not_count_its_worktrees_but_counts_a_leftover_folder",
      "        if dep_cache(rel):\n            continue",
      "        if rel.startswith(WORKTREES_REL) or dep_cache(rel):\n            continue"),
+    ("TestStep7.test_V1A11_session_start_hashes_little",
+     "SESSION_HASH_BUDGET = 32 * MB ", "SESSION_HASH_BUDGET = 512 * MB "),
     ("TestStep7.test_S7_report_names_a_worktree_that_must_not_be_reused",
      "    if not is_main and rep[\"own_outside_scratch\"]:", "    if False:"),
 ]

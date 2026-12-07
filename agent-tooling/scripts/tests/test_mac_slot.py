@@ -82,6 +82,15 @@ class TestStep6Slot(Base):
             self.S.release(self.cfg, "j1", stale=True)
         self.assertTrue(os.path.exists(self.cfg.lock))
 
+    def test_V1A16_a_reused_pid_is_not_a_live_owner(self):
+        self.take()                                   # our own pid: alive
+        lock = json.loads(Path(self.cfg.lock).read_text())
+        lock["start"] = "Mon Jan  1 00:00:00 1990"    # the owner that held this pid is long gone
+        Path(self.cfg.lock).write_text(json.dumps(lock))
+        with self.assertRaises(self.S.Refused) as c:
+            self.take(job="j2")
+        self.assertIn("STALE", str(c.exception))
+
     def test_M8_take_is_exclusive(self):
         self.take()
         with self.assertRaises(self.S.Refused) as c:
@@ -123,9 +132,11 @@ MUTANTS = [
     ("TestStep6Slot.test_S6_3_take_refuses_under_the_floor",
      "    if free - write < DISK_FLOOR:", "    if False:"),
     ("TestStep6Slot.test_S6_4_a_dead_owner_is_reported_as_stale_and_not_broken",
-     '    state = "running" if cfg.alive(int(h["pid"])) else', '    state = "running" if True else'),
+     '    state = "running" if owner_alive(cfg, h) else', '    state = "running" if True else'),
     ("TestStep6Slot.test_S6_4b_stale_release_refuses_a_live_owner",
-     '    if stale and cfg.alive(int(h["pid"])):', "    if False:"),
+     '    if stale and owner_alive(cfg, h):', "    if False:"),
+    ("TestStep6Slot.test_V1A16_a_reused_pid_is_not_a_live_owner",
+     '    return not h.get("start") or cfg.proc_start(pid) == h["start"]', "    return True"),
     ("TestStep6Slot.test_M8_take_is_exclusive",
      '    if h is not None:\n        raise Refused("slot " + describe(cfg, h))',
      '    if False:\n        raise Refused("slot " + describe(cfg, h))\n    if os.path.exists(cfg.lock):\n        os.remove(cfg.lock)'),
