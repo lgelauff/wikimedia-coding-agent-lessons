@@ -36,6 +36,13 @@ def run(rows):
     return dlc.check(rows, TODAY, check_fs=False)
 
 
+def tmpdir(tc):
+    """A temporary folder removed when the test ends (panel nit: mkdtemp leaked one per test)."""
+    t = tempfile.TemporaryDirectory()
+    tc.addCleanup(t.cleanup)
+    return Path(t.name)
+
+
 def main_on(tsv, *args):
     """Run main() on a fixture register, injected as the canonical one (P047: no flag for this)."""
     with mock.patch.object(dlc, "CANONICAL_TSV", tsv):
@@ -192,7 +199,7 @@ class Rules(unittest.TestCase):
 
 class Cli(unittest.TestCase):
     def write(self, header, rows):
-        f = Path(tempfile.mkdtemp()) / "t.tsv"
+        f = tmpdir(self) / "t.tsv"
         lines = ["\t".join(header)] + ["\t".join(r[c] for c in dlc.COLUMNS) for r in rows]
         f.write_text("\n".join(lines) + "\n")
         return str(f)
@@ -212,7 +219,7 @@ class Cli(unittest.TestCase):
 class Links(unittest.TestCase):
     """2026-11-08: 9 laptop copies were links into a failing drive and were counted as live."""
     def test_broken_link_is_an_error_and_not_a_copy(self):
-        d = Path(tempfile.mkdtemp())
+        d = tmpdir(self)
         (d / "gone").symlink_to("/nonexistent/drive/folder")
         e, _ = dlc.check([row(location="mac", path=str(d / "gone")), row(location="hague")], TODAY, check_fs=True)
         self.assertTrue(any("broken link" in x for x in e), e)
@@ -226,7 +233,7 @@ class Links(unittest.TestCase):
         self.assertTrue(any("no counting copy" in x for x in e), e)
 
     def test_live_link_counts(self):
-        d = Path(tempfile.mkdtemp())
+        d = tmpdir(self)
         (d / "real").mkdir()
         (d / "ok").symlink_to(d / "real")
         e, _ = dlc.check([row(location="mac", path=str(d / "ok")), row(location="hague")], TODAY, check_fs=True)
@@ -236,7 +243,7 @@ class Links(unittest.TestCase):
 class Registry(unittest.TestCase):
     def repo(self, artifacts):
         import json
-        root = Path(tempfile.mkdtemp())
+        root = tmpdir(self)
         (root / ".git").mkdir()
         (root / "data").mkdir()
         (root / "data" / "here").mkdir()
@@ -276,7 +283,7 @@ class Registry(unittest.TestCase):
 
     def test_cli_registry_flag(self):
         reg = self.repo({"ds": {"status": "local", "copies": [{"host": "laptop", "path": "data/gone"}]}})
-        f = Path(tempfile.mkdtemp()) / "t.tsv"
+        f = tmpdir(self) / "t.tsv"
         r = row(dataset_id="p/ds")
         f.write_text("\t".join(dlc.COLUMNS) + "\n" + "\t".join(r[c] for c in dlc.COLUMNS) + "\n"
                      + "\t".join(row(dataset_id="p/ds", location="hf-private")[c] for c in dlc.COLUMNS) + "\n")
@@ -296,7 +303,7 @@ class Registry(unittest.TestCase):
 
     def test_worktree_registry_reads_data_from_main_checkout(self):
         import json
-        main = Path(tempfile.mkdtemp())
+        main = tmpdir(self)
         (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
         (main / "data" / "here").mkdir(parents=True)
         wt = main / ".claude" / "worktrees" / "wt"
@@ -450,7 +457,7 @@ class BeforeDelete(unittest.TestCase):
         self.assertIn("target copy is not verified", line)
 
     def test_target_size_must_match_disk(self):
-        d = Path(tempfile.mkdtemp())
+        d = tmpdir(self)
         (d / "a").write_bytes(b"x" * 60)
         (d / "b").write_bytes(b"x" * 40)
         rows = [row(location="mac", path=str(d)), row(location="drive", path=str(d)), row(location="hague")]
@@ -470,7 +477,7 @@ class BeforeDelete(unittest.TestCase):
         self.assertTrue(any("not agent-readable" in x for x in w))
 
     def test_cli_exit_reflects_only_the_gate(self):
-        f = Cli.write(None, dlc.COLUMNS, [row(), row(location="drive"), row(location="mac"),
+        f = Cli.write(self, dlc.COLUMNS, [row(), row(location="drive"), row(location="mac"),
                                           row(dataset_id="p/bad", location="drive", **{"class": "pii"})])
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -534,8 +541,8 @@ class CheckerGaps(unittest.TestCase):
     # canonical one, so a count comparison could not tell them apart. Only the canonical path is read.
     def test_c_tsv_at_another_path_is_refused_even_with_equal_row_count(self):
         rows = [row(), row(location="drive"), row(location="mac")]
-        canonical = Cli.write(None, dlc.COLUMNS, rows)
-        other = Cli.write(None, dlc.COLUMNS, rows)  # same content, same row count
+        canonical = Cli.write(self, dlc.COLUMNS, rows)
+        other = Cli.write(self, dlc.COLUMNS, rows)  # same content, same row count
         buf = io.StringIO()
         with mock.patch.object(dlc, "CANONICAL_TSV", canonical, create=True), redirect_stdout(buf):
             self.assertEqual(dlc.main([canonical, "--no-fs", "--today", "2026-10-26"]), 0)
@@ -574,29 +581,29 @@ class CheckerGaps(unittest.TestCase):
         # PROVISIONAL: the match rule for the mark itself is still open (v5 section 7 point 3).
         def lift(text, owner="WDR-00"):
             return self.gate(self.keep_rows("laptop copy | " + text, owner=owner), "p/ds@hague")[0]
-        ok, line = lift("KEEP-LIFTED 2026-12-06 by WDR-00 (set by WDR-00): E2700")
+        ok, line = lift("KEEP-LIFTED 2026-10-06 by WDR-00 (set by WDR-00): E2700")
         self.assertTrue(ok, line)
-        ok, line = lift("KEEP-LIFTED 2026-12-06 by Lodewijk (set by Lodewijk): D42")
+        ok, line = lift("KEEP-LIFTED 2026-10-06 by Lodewijk (set by Lodewijk): D42")
         self.assertTrue(ok, line)
         # the owning director cannot lift a mark set on Lodewijk's instruction
-        ok, line = lift("KEEP-LIFTED 2026-12-06 by WDR-00 (set by Lodewijk)")
+        ok, line = lift("KEEP-LIFTED 2026-10-06 by WDR-00 (set by Lodewijk)")
         self.assertFalse(ok, line)
         self.assertIn("not lifted by the one who set it", line)
         # being the row's owner is not enough: a mark set by another director stays
-        ok, line = lift("KEEP-LIFTED 2026-12-06 by WDR-00 (set by WWK-05)")
+        ok, line = lift("KEEP-LIFTED 2026-10-06 by WDR-00 (set by WWK-05)")
         self.assertFalse(ok, line)
         # setter not recorded: it may have been his instruction, so only Lodewijk lifts it
-        ok, line = lift("KEEP-LIFTED 2026-12-06 by WDR-00")
+        ok, line = lift("KEEP-LIFTED 2026-10-06 by WDR-00")
         self.assertFalse(ok, line)
         self.assertIn("setter not recorded", line)
-        ok, line = lift("KEEP-LIFTED 2026-12-06 by Lodewijk")
+        ok, line = lift("KEEP-LIFTED 2026-10-06 by Lodewijk")
         self.assertTrue(ok, line)
         # no date: not a logged lift
         ok, line = lift("KEEP-LIFTED by WDR-00 (set by WDR-00)")
         self.assertFalse(ok, line)
 
     def test_d_keep_lease_file_in_the_folder_blocks(self):
-        d = Path(tempfile.mkdtemp())
+        d = tmpdir(self)
         (d / "data").mkdir()
         (d / "data" / "a").write_bytes(b"x" * 100)
         rows = [row(location="mac", path=str(d / "data")), row(location="drive", path=str(d / "data")),
@@ -691,6 +698,124 @@ class LeaseFailClosed(unittest.TestCase):
         src = (HERE.parent / "data_locations_check.py").read_text()
         for stale in ("PATH_TEXT", "text from its path", "<path text>"):
             self.assertNotIn(stale, src)
+
+
+class PanelFollowUps(unittest.TestCase):
+    """Panel review of 17f09f7 (2026-12-06), M6-M10 and nits. Every test here fails on 1d470fa."""
+
+    gate = BeforeDelete.gate
+    keep_rows = CheckerGaps.keep_rows
+
+    def tmp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        return Path(t.name)
+
+    def blocked(self, note):
+        [(ok, line)] = self.gate(self.keep_rows(note), "p/ds@hague")
+        return not ok, line
+
+    def test_m6_keep_word_boundaries_fail_closed(self):
+        # the match rule itself is provisional; these are tokenising accidents that let a mark pass
+        for note in ("on NO-FREE-KEEP", "MUST-KEEP", "WDR-00-KEEP list", "KEEP_NO_FREE", "KEEP_UNTIL_2027",
+                     "X_KEEP", "KEEPS until 2027", "ÜKEEP", "ＫＥＥＰ (full width)", "KEEP-LIFTED-X 2026-10-01 by Lodewijk"):
+            b, line = self.blocked(note)
+            self.assertTrue(b, "%s: %s" % (note, line))
+        for note in ("keep it for now", "Keep: lower case is no mark", "SAFEKEEPING is no mark",
+                     "KEEP-LIFTED 2026-10-01 by Lodewijk"):
+            b, line = self.blocked(note)
+            self.assertFalse(b, "%s: %s" % (note, line))
+
+    def test_m6_a_prefixed_lift_is_not_a_silent_pass(self):
+        b, line = self.blocked("NOT-KEEP-LIFTED")
+        self.assertTrue(b, line)
+
+    def test_m7_keep_reason_comes_before_verify_reasons(self):
+        rows = [row(verified_at="", verified_how="", note="KEEP: vintage"), row(location="drive"), row(location="mac")]
+        [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertFalse(ok)
+        self.assertIn("KEEP mark", line)
+        self.assertNotIn("verify it first", line)
+        d = self.tmp()
+        (d / "a").write_bytes(b"x" * 100)
+        (d / "KEEP").write_text("lease\n")  # the lease file itself changes the size on disk
+        rows = [row(location="mac", path=str(d)), row(location="drive", path=str(d)), row(location="hague")]
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertFalse(ok)
+        self.assertIn("KEEP lease", line)
+        self.assertNotIn("re-verify", line)
+
+    def test_m8_no_fs_lease_line_once_and_no_lift_text(self):
+        rows = [row(location="mac", path="/m/a"), row(location="mac", path="/m/a", verified_at="2026-10-21"),
+                row(location="drive"), row(location="hague")]
+        [(ok, line)] = self.gate(rows, "p/ds@mac")
+        self.assertFalse(ok)
+        self.assertEqual(line.count("KEEP lease not checked"), 1, line)
+        self.assertNotIn("KEEP-LIFTED", line)
+
+    def test_m9_lease_above_a_symlinks_real_folder_blocks(self):
+        d = self.tmp()
+        (d / "real" / "data").mkdir(parents=True)
+        (d / "real" / "KEEP").write_text("lease\n")
+        (d / "links").mkdir()
+        (d / "links" / "data").symlink_to(d / "real" / "data")
+        rows = [row(location="mac", path=str(d / "links" / "data"), bytes=""), row(location="hague"),
+                row(location="hf-private", path="org/x")]
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertFalse(ok, line)
+        self.assertIn("KEEP lease", line)
+
+    def test_m10_retired_must_start_a_note_segment(self):
+        e, _ = run([row(status="removed", note="NOT retired: E1781")])
+        self.assertTrue(any("every row is removed" in x for x in e), e)
+        for note in ("Retired: E1781", "retired: D42", "moved | retired: P047"):
+            e, _ = run([row(status="removed", note=note)])
+            self.assertFalse(any("every row is removed" in x for x in e), (note, e))
+
+    def test_lift_date_must_be_a_real_past_date(self):
+        for note in ("KEEP-LIFTED 2026-99-99 by Lodewijk", "KEEP-LIFTED 2099-01-01 by Lodewijk"):
+            b, line = self.blocked(note)
+            self.assertTrue(b, note)
+            self.assertIn("date", line)
+
+    def test_selector_matching_nothing_lists_the_live_paths(self):
+        rows = [row(location="drive", path="/v/a"), row(location="drive", path="/v/b"), row(location="hague")]
+        [(ok, line)] = self.gate(rows, "p/ds@drive#zzz")
+        self.assertFalse(ok)
+        self.assertIn("/v/a", line)
+        self.assertIn("/v/b", line)
+
+    def test_trailing_slash_is_one_path(self):
+        rows = [row(location="drive", path="/v/a"), row(location="drive", path="/v/a/", verified_at="2026-10-21"),
+                row(location="hague"), row(location="mac")]
+        [(ok, line)] = self.gate(rows, "p/ds@drive")
+        self.assertNotIn("live copies at", line)
+
+    def test_lease_that_is_a_folder_blocks(self):
+        d = self.tmp()
+        (d / "data").mkdir()
+        (d / "KEEP").mkdir()
+        rows = [row(location="mac", path=str(d / "data"), bytes=""), row(location="hague"),
+                row(location="hf-private", path="org/x")]
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertFalse(ok, line)
+        self.assertIn("KEEP lease", line)
+
+    def test_lease_that_cannot_be_looked_at_blocks(self):
+        d = self.tmp()
+        (d / "data").mkdir()
+        rows = [row(location="mac", path=str(d / "data"), bytes=""), row(location="hague"),
+                row(location="hf-private", path="org/x")]
+        real = os.lstat
+
+        def lstat(p, *a, **kw):
+            if os.path.basename(str(p)) == "KEEP" and str(p).startswith(str(d)):
+                raise PermissionError(13, "Permission denied", str(p))
+            return real(p, *a, **kw)
+        with mock.patch.object(dlc.os, "lstat", lstat):
+            [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertFalse(ok, line)
+        self.assertIn("KEEP lease not checked", line)
 
 
 if __name__ == "__main__":

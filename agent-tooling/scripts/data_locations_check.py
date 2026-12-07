@@ -17,7 +17,8 @@ Rules: agent-tooling/storage-rules.md (finalized with Lodewijk 2026-11-26).
   (D-1201-14, Lodewijk 2026-12-02). Any other text, including "(not tested)", is a note, not a recipe;
 - paths under ~/Data_pii are never touched by agents; Lodewijk's own check is the verification;
 - a dataset whose rows are all removed is an ERROR unless a row note records the decision,
-  "retired: <E1234 | D-1201-14 | P044>", or it is a cache with a tested recipe (P044).
+  "retired: <E1234 | D-1201-14 | D42 | P044>" at the start of the note or of a "|" segment
+  (any case; "NOT retired: E1" does not count), or it is a cache with a tested recipe (P044).
 
 --before-delete (WDR-00 lesson 2026-11-19; P026 2026-11-25): before deleting a copy, count the
 counting copies that would REMAIN. One line per target:
@@ -32,18 +33,23 @@ counting copies that would REMAIN. One line per target:
   listed (E2651, 2026-12-06: a selector also matched "...-v2" and gave 21 false BLOCKs).
   KEEP marks BLOCK (E1728; storage policy v5 M3 item 4):
   - a mark is the upper-case word KEEP anywhere in the target row's note ("KEEP: vintage",
-    "... | KEEP until X"), hyphenated forms included ("on KEEP-NO-FREE", hague's own list);
+    "... | KEEP until X"), glued forms included ("on KEEP-NO-FREE", hague's own list;
+    "MUST-KEEP", "KEEP_UNTIL_X", "KEEPS"; full-width letters count). It is not a mark when a
+    letter or digit is glued on its left ("SAFEKEEPING") or a lower-case letter on its right;
     "keep" in lower case is not a mark. Only the target rows count.
     PROVISIONAL: the match rule is not ruled yet (v5 section 7 point 3);
   - who lifts (D42, Lodewijk 2026-12-06): a mark set on Lodewijk's instruction only he; a mark
     a director set itself, that director; logged. The lift is written in place of the mark as
     "KEEP-LIFTED YYYY-MM-DD by <lifter> (set by <setter>)[: <ref>]" and counts only when
     <lifter> is <setter>. With no "(set by ...)" the setter is unknown, and only Lodewijk lifts
-    it. Any other lift text still BLOCKs. The register note is the log;
-  - a file named KEEP in the target folder, in any folder above it or in any folder below it
-    (a lease) BLOCKs a mac or drive target. Where a lease cannot be looked for, the target
+    it. The lift date must be a real date, not after today. Any other lift text still BLOCKs.
+    The register note is the log. Lifter and setter are what the note says: nothing checks
+    who wrote it (panel M5, open);
+  - an entry named KEEP (file, folder or link) in the target folder, in any folder above it or
+    below it, or above where a linked target points (a lease) BLOCKs a mac or drive target. Where a lease cannot be looked for, the target
     BLOCKs and says so: with --no-fs, a path agents may not read, a relative path, a path that
-    is not there (drive not mounted) or a folder below that cannot be read. "~" is expanded.
+    is not there (drive not mounted), a folder below that cannot be read or a KEEP entry that
+    cannot be looked at. "~" is expanded. KEEP is checked before the verify reasons.
 """
 import argparse
 import csv
@@ -51,6 +57,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from datetime import date, datetime
 
 COLUMNS = ["dataset_id", "project", "owner", "what", "class", "location", "path", "bytes",
@@ -235,24 +242,34 @@ def check(rows, today, check_fs=True):
 
 
 EXCEPTION = re.compile(r"delete-exception:\s*([^;|]+)", re.I)
-RETIRED = re.compile(r"\bretired:\s*(?:E\d+|D-\d{4}-\d+|P\d+)\b")
-# Any upper-case KEEP word, hyphenated forms included (hague's KEEP-NO-FREE list, E2093/E2730),
-# except KEEP-LIFTED, which keep_marks() checks on its own.
-KEEP_MARK = re.compile(r"(?<![\w-])KEEP(?!-LIFTED(?![\w-]))(?![A-Za-z0-9_])")
-KEEP_LIFT = re.compile(r"(?<![\w-])KEEP-LIFTED(?![\w-])(?:\s+(\d{4}-\d{2}-\d{2})\s+by\s+([^\s:;|,()]+)"
+# A retirement opens a note segment ("... | retired: E1781"); "NOT retired: E1" is not one (M10).
+RETIRED = re.compile(r"(?:^|\|)\s*retired:\s*(?:E\d+|D-\d{4}-\d+|D\d+|P\d+)\b", re.I)
+# Any upper-case KEEP not glued to a letter or digit on its left or a lower-case letter on its
+# right: KEEP-NO-FREE, MUST-KEEP, KEEP_UNTIL_X, KEEPS are marks; SAFEKEEPING is not. Fail-closed
+# (panel M6). Notes are NFKC-normalised first, so full-width ＫＥＥＰ is KEEP. KEEP-LIFTED is no
+# mark; keep_marks() checks it on its own.
+KEEP_MARK = re.compile(r"(?<![A-Za-z0-9])KEEP(?!-LIFTED(?![\w-]))(?![a-z])")
+KEEP_LIFT = re.compile(r"(?<![A-Za-z0-9])KEEP-LIFTED(?![\w-])(?:\s+(\d{4}-\d{2}-\d{2})\s+by\s+([^\s:;|,()]+)"
                        r"(?:\s*\(set by\s+([^\s:;|,()]+)\))?)?")
 LODEWIJK = "Lodewijk"  # D42: lifts marks set on his instruction, and marks whose setter is unrecorded
 KEEP_LEASE = "KEEP"
 
 
-def keep_marks(r):
+def keep_marks(r, today=None):
     """Why the row's note keeps it (E1728), or None. See the module docstring for the rule."""
-    if KEEP_MARK.search(r["note"]):
+    note = unicodedata.normalize("NFKC", r["note"])
+    if KEEP_MARK.search(note):
         return "KEEP mark in the row's note"
-    for m in KEEP_LIFT.finditer(r["note"]):
+    for m in KEEP_LIFT.finditer(note):
         if not m.group(1):
             return "KEEP-LIFTED without 'YYYY-MM-DD by <lifter> (set by <setter>)', not a logged lift"
-        lifter, setter = m.group(2), m.group(3)
+        try:
+            when = parse_date(m.group(1))
+        except ValueError:
+            return "KEEP-LIFTED date %s is not a real date, not a logged lift" % m.group(1)
+        if today and when > today:
+            return "KEEP-LIFTED date %s is in the future, not a logged lift" % m.group(1)
+        lifter, setter = m.group(2).rstrip("."), m.group(3) and m.group(3).rstrip(".")
         if setter is None:
             if lifter.lower() != LODEWIJK.lower():
                 return ("KEEP mark lifted by %s, setter not recorded: only %s lifts it (D42)"
@@ -273,23 +290,31 @@ def keep_lease(path):
         return None, "path %r is not absolute" % path
     if not os.path.lexists(p):
         return None, "%s is not reachable (drive not mounted, or path gone)" % path
-    d = p.rstrip("/") or "/"
-    if os.path.isdir(d):
+    p = p.rstrip("/") or "/"
+    real = os.path.realpath(p)
+    if os.path.isdir(p):
         errs = []
-        for root, _, files in os.walk(d, onerror=errs.append):
-            if KEEP_LEASE in files:
+        for root, dirs, files in os.walk(p, onerror=errs.append):
+            if KEEP_LEASE in files or KEEP_LEASE in dirs:
                 return os.path.join(root, KEEP_LEASE), None
         if errs:
-            return None, "cannot read %s under the target" % getattr(errs[0], "filename", d)
-    else:
-        d = os.path.dirname(d)
-    while True:
-        f = os.path.join(d, KEEP_LEASE)
-        if os.path.isfile(f):
-            return f, None
-        if d == os.path.dirname(d):
-            return None, None
-        d = os.path.dirname(d)
+            return None, "cannot read %s under the target" % getattr(errs[0], "filename", p)
+    # above the path as written and, for a link, above where it points (panel M9)
+    for start in [p] + ([real] if real != p else []):
+        d = start if os.path.isdir(start) else os.path.dirname(start)
+        while True:
+            f = os.path.join(d, KEEP_LEASE)
+            try:
+                os.lstat(f)  # any kind of entry is a lease: a file, a folder, a dangling link
+                return f, None
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError as e:
+                return None, "cannot look for %s (%s)" % (f, e.strerror or e)
+            if d == os.path.dirname(d):
+                break
+            d = os.path.dirname(d)
+    return None, None
 
 
 def before_delete(rows, targets, today=None, check_fs=False):
@@ -309,7 +334,7 @@ def before_delete(rows, targets, today=None, check_fs=False):
         # E2651: exact path only; a substring of two sibling paths selected both.
         picked = [r for r in live if r["path"].rstrip("/") == sel.rstrip("/")] if sel else live
         parsed.append((t, ds, loc, sep, sel, live, picked))
-        if picked and (sel or len({r["path"] for r in live}) <= 1):
+        if picked and (sel or len({r["path"].rstrip("/") for r in live}) <= 1):
             gone.update(id(r) for r in picked)
     for t, ds, loc, sep, sel, live, targets_live in parsed:
         ds_rows = [r for r in rows if r["dataset_id"] == ds]
@@ -319,16 +344,17 @@ def before_delete(rows, targets, today=None, check_fs=False):
         if not live:
             out.append((False, "BLOCK %s: no live row at %s to delete" % (t, loc)))
             continue
-        if not sel and len({r["path"] for r in live}) > 1:
+        paths = sorted({r["path"].rstrip("/") or "/" for r in live})  # "/v/a" and "/v/a/" are one path
+        if not sel and len(paths) > 1:
             out.append((False, "BLOCK %s: %d live copies at %s (%s); name the one to delete as "
-                        "%s@%s#<its exact path, as listed>" % (t, len(live), loc,
-                                                        " | ".join(sorted({r["path"] for r in live})), ds, loc)))
+                        "%s@%s#<its exact path, as listed>" % (t, len(live), loc, " | ".join(paths), ds, loc)))
             continue
         if not targets_live:
-            near = sorted({r["path"] for r in live if sel in r["path"]})
-            out.append((False, "BLOCK %s: no live row at %s whose exact path is %r%s" % (
-                t, loc, sel, ("; it is part of %d path(s): %s; name one by its exact path"
-                              % (len(near), " | ".join(near))) if near else "")))
+            near = [p for p in paths if sel in p]
+            out.append((False, "BLOCK %s: no live row at %s whose exact path is %r; %s" % (
+                t, loc, sel, ("it is part of %d path(s): %s; name one by its exact path"
+                              % (len(near), " | ".join(near))) if near else
+                "live path(s) there: %s" % " | ".join(paths))))
             continue
         left_rows = [r for r in ds_rows if id(r) not in gone and counts(r)]
         best = {}  # P025: one copy per location (HF is one), the freshest row stands for it
@@ -339,24 +365,10 @@ def before_delete(rows, targets, today=None, check_fs=False):
         names = ", ".join(sorted(best)) or "none"
         line = "deletes %s @ %s%s; remaining verified copies: %s (%d)" % (
             ds, loc, (" [path %s]" % sel) if sel else "", names, len(left))
-        # P026: never approve deleting an object nobody has checked, or one that changed on disk.
-        unchecked = [r for r in targets_live if not byte_checked(r)]
-        if unchecked:
-            out.append((False, "BLOCK " + line + "; the target copy is not verified, so what it holds "
-                        "is unknown: verify it first"))
-            continue
-        moved = None
-        for r in targets_live:
-            if check_fs and r["location"] in ("mac", "drive") and r["bytes"] and not denied(r["path"]) \
-                    and os.path.exists(r["path"]):
-                live = size_on_disk(r["path"])
-                if live != int(r["bytes"]):
-                    moved = "on disk %d B, register %s B" % (live, r["bytes"])
-        if moved:
-            out.append((False, "BLOCK " + line + "; the target changed: " + moved + "; re-verify first"))
-            continue
         # E1728: KEEP marks and leases. A mark on another row of the dataset does not block this one.
-        kept = [why for r in targets_live for why in [keep_marks(r)] if why]
+        # Checked before the verify reasons (panel M7): a kept copy is told so, not told to re-verify.
+        marks = [why for r in targets_live for why in [keep_marks(r, today)] if why]
+        kept = list(marks)
         for r in targets_live:
             if r["location"] not in ("mac", "drive"):
                 continue
@@ -372,8 +384,26 @@ def before_delete(rows, targets, today=None, check_fs=False):
                 elif why:
                     kept.append("KEEP lease not checked: " + why)
         if kept:
-            out.append((False, "BLOCK %s; %s; only the one who set a mark lifts it (D42), logged in the note as "
-                        "KEEP-LIFTED YYYY-MM-DD by <lifter> (set by <setter>)" % (line, "; ".join(kept))))
+            kept = list(dict.fromkeys(kept))  # one line per reason, not per row (M8)
+            lift = ("; only the one who set a mark lifts it (D42), logged in the note as "
+                    "KEEP-LIFTED YYYY-MM-DD by <lifter> (set by <setter>)") if marks else ""
+            out.append((False, "BLOCK %s; %s%s" % (line, "; ".join(kept), lift)))
+            continue
+        # P026: never approve deleting an object nobody has checked, or one that changed on disk.
+        unchecked = [r for r in targets_live if not byte_checked(r)]
+        if unchecked:
+            out.append((False, "BLOCK " + line + "; the target copy is not verified, so what it holds "
+                        "is unknown: verify it first"))
+            continue
+        moved = None
+        for r in targets_live:
+            if check_fs and r["location"] in ("mac", "drive") and r["bytes"] and not denied(r["path"]) \
+                    and os.path.exists(r["path"]):
+                on_disk = size_on_disk(r["path"])
+                if on_disk != int(r["bytes"]):
+                    moved = "on disk %d B, register %s B" % (on_disk, r["bytes"])
+        if moved:
+            out.append((False, "BLOCK " + line + "; the target changed: " + moved + "; re-verify first"))
             continue
         exc = next((m.group(1).strip() for r in ds_rows for m in [EXCEPTION.search(r["note"])] if m), None)
         tr = tier(ds_rows)
