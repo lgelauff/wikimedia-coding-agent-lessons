@@ -159,6 +159,10 @@ def plan_pull(cfg, dataset, remote_path, local_dest, transport):
     ds_rows = dataset_rows(cfg, dataset)
     if not ds_rows:
         raise Refused("no live register rows for %s" % dataset)
+    if not any(r["location"] == "hague" and os.path.isabs(r["path"]) and C.under(remote_path, r["path"])
+               for r in ds_rows):
+        raise Refused("%s is not at or under a hague row of %s; the card check would read the wrong "
+                      "dataset (V1-B3)" % (remote_path, dataset))
     dloc = "drive" if C.under(local_dest, cfg.drive) else "mac"
     why = allowed_personal(cfg, ds_rows, None, dloc)
     if why:
@@ -178,6 +182,9 @@ def plan_push(cfg, dataset, local_path, remote_dest, transport):
     ds_rows = dataset_rows(cfg, dataset)
     if not ds_rows:
         raise Refused("no live register rows for %s" % dataset)
+    if not any(r["location"] in C.LOCAL and os.path.isabs(r["path"]) and C.under(local_path, r["path"])
+               for r in ds_rows):
+        raise Refused("%s is not at or under a Mac or drive row of %s (V1-B3)" % (local_path, dataset))
     why = allowed_personal(cfg, ds_rows, None, "hague")
     if why:
         raise Refused(why)
@@ -212,7 +219,7 @@ def run_pull(cfg, full, plan, transport):
         raise Refused("destination exists; nothing is overwritten: %s" % dest)
     if C.under(dest, cfg.drive):
         C.check_volume(cfg.drive, cfg.drive_uuid, cfg)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    C.safe_makedirs(os.path.dirname(dest))          # never through a symlink (V1-B7)
     transit = "%s.pull-transit-%s" % (dest, full[:12])
     if os.path.lexists(transit):
         raise Refused("transit folder in the way: %s" % transit)
@@ -251,7 +258,8 @@ def run_pull(cfg, full, plan, transport):
                           "volume_uuid": cfg.drive_uuid if dloc == "drive" else "",
                           "bytes": C.bytes_now(dest), "files": len(plan["files"]),
                           "manifest_sha256": sha,
-                          "command": "hague_pull.py run %s (sha256 on arrival)" % full[:12],
+                          "command": "hague_pull.py run %s" % full,
+                          "method": "sha256 of every file on arrival",
                           "exit_code": 0, "dataset_ids": [plan["dataset_id"]],
                           "previous_manifest": [], "changed": False, "flagged": False,
                           "personal": False, "pulled_from": plan["remote_path"], "plan": full})

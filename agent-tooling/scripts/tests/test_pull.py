@@ -194,6 +194,7 @@ class TestPull(PullBase):
     def test_push_happy_path_and_no_overwrite_on_hague(self):
         t = self.fake()
         src = self.mac("topush")
+        self.row("proj/ds", "mac", src)
         plan = self.P.plan_push(self.cfg, "proj/ds", src, "/srv/proj/pushed", t)
         digest = self.P.save(self.cfg, plan)[0]
         self.assertEqual(self.P.run(self.cfg, digest, t), "/srv/proj/pushed")
@@ -204,11 +205,45 @@ class TestPull(PullBase):
     def test_push_with_a_wrong_hash_renames_nothing_and_deletes_nothing_on_hague(self):
         t = self.fake(corrupt="a.txt")
         src = self.mac("topush2")
+        self.row("proj/ds", "mac", src)
         digest = self.P.save(self.cfg, self.P.plan_push(self.cfg, "proj/ds", src, "/srv/proj/p2", t))[0]
         with self.assertRaises(self.M.Refused):
             self.P.run(self.cfg, digest, t)
         self.assertFalse(os.path.exists(t.p("/srv/proj/p2")))
         self.assertEqual([c[0] for c in t.writes()], ["put"])
+
+    def test_B3_a_pull_or_push_path_must_belong_to_the_named_dataset(self):
+        # V1-B3; naive: the card of the named dataset decides for any path
+        other = tc.make(os.path.join(self.tmp, "hague", "srv", "other", "raw"))
+        t = self.fake()
+        with self.assertRaises(self.M.Refused) as cm:
+            self.planned(t, remote="/srv/other/raw")
+        self.assertIn("V1-B3", str(cm.exception))
+        loose = self.mac("not-registered")
+        with self.assertRaises(self.M.Refused):
+            self.P.plan_push(self.cfg, "proj/ds", loose, "/srv/proj/elsewhere", t)
+
+    def test_B7_a_pull_never_lands_through_a_symlink(self):
+        # V1-B7; naive: makedirs of the destination's parent, wherever it points
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        os.makedirs(self.cfg.data_root, exist_ok=True)
+        os.symlink(elsewhere, os.path.join(self.cfg.data_root, "linked"))
+        t = self.fake()
+        digest = self.planned(t, dest=os.path.join(self.cfg.data_root, "linked", "sub", "ds"))
+        with self.assertRaises(self.M.Refused):
+            self.P.run(self.cfg, digest, t)
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_B1_a_pull_receipt_is_ingested(self):
+        # V1-B1; naive: "hague_pull.py run ... (sha256 on arrival)" was refused by ingest
+        t = self.fake()
+        dest = self.P.run(self.cfg, self.planned(t), t)
+        self.row("proj/ds", "mac", dest, sha256_manifest="", verified_how="")
+        os.makedirs(os.path.dirname(self.cfg.ingest_target), exist_ok=True)
+        shutil.copyfile(self.cfg.register, self.cfg.ingest_target)
+        applied, refused, waiting = self.M.ingest(self.cfg)
+        self.assertEqual((len(applied), refused), (1, []))
 
     def test_a_transfer_plan_older_than_7_days_is_refused(self):
         t = self.fake()
@@ -261,6 +296,14 @@ PULL_MUTANTS = [
      "    if transport.exists(remote_dest):", "    if False:"),
     ("TestPull.test_push_with_a_wrong_hash_renames_nothing_and_deletes_nothing_on_hague",
      "    if got != plan[\"files\"]:", "    if False:"),
+    ("TestPull.test_B3_a_pull_or_push_path_must_belong_to_the_named_dataset",
+     [('    if not any(r["location"] == "hague" and os.path.isabs(r["path"]) and C.under(remote_path, r["path"])\n               for r in ds_rows):',
+       "    if False:"),
+      ('    if not any(r["location"] in C.LOCAL and os.path.isabs(r["path"]) and C.under(local_path, r["path"])\n               for r in ds_rows):',
+       "    if False:")]),
+    ("TestPull.test_B7_a_pull_never_lands_through_a_symlink",
+     "    C.safe_makedirs(os.path.dirname(dest))          # never through a symlink (V1-B7)",
+     "    os.makedirs(os.path.dirname(dest), exist_ok=True)"),
     ("TestPull.test_a_transfer_plan_older_than_7_days_is_refused",
      '    if cfg.now() - plan["created"] >= TRANSFER_DAYS * C.DAY:', "    if False:"),
 ]

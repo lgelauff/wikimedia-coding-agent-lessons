@@ -40,6 +40,7 @@ import platform
 import plistlib
 import pwd
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -72,6 +73,11 @@ ROOT_MARKER = ".custody-scratch-root"
 IN_PROGRESS = "_in-progress"
 KEEP_LEASE = "KEEP"
 MIN0 = re.compile(r"(?:^|\|)\s*min-copies:0\b")
+# A receipt's command counts as a byte check by its verb, never by a word inside a path (V1-A18).
+BYTE_TOOLS = {"sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "shasum", "md5",
+              "md5sum", "b3sum", "cmp", "diff"}
+TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "copy"), ("hague_pull.py", "run")}
+FUTURE_SLACK = 300             # a receipt from the future is refused (V1-B2)
 HEX64 = re.compile(r"\b[0-9a-f]{64}\b")
 BYTE_CHECK = re.compile(r"sha\d*sum|shasum|md5|b3sum|rsync\s+[^;]*--checksum|\bdiff\b|\bcmp\b"
                         r"|custody\.py verify", re.I)
@@ -486,6 +492,16 @@ def seal_proven(path, cfg):
     return True, ""
 
 
+def safe_makedirs(path):
+    """Create path's missing folders only below an existing folder reached without a symlink."""
+    a = os.path.normpath(path)
+    while not os.path.lexists(a):
+        a = os.path.dirname(a)
+    if os.path.realpath(a) != a or not os.path.isdir(a):
+        raise Refused("%s is or passes through a symlink, or is not a folder; nothing created" % a)
+    os.makedirs(path, exist_ok=True)
+
+
 def bytes_now(path):
     total = 0
     for _, full in walk_files(path):
@@ -559,6 +575,35 @@ def tier(ds_rows):
 
 def min0(ds_rows):
     return any(MIN0.search(r["note"]) for r in ds_rows)
+
+
+def minimum_for(ds_rows):
+    """Counting copies a dataset must keep: 2 for irreplaceable (and unknown), else 1; 0 only for
+    a cache whose every row is class cache and carries the min-copies:0 mark (D31; V1-B6)."""
+    rows = live(ds_rows) or ds_rows
+    if tier(rows) in ("nr", "unknown"):
+        return 2
+    return 0 if min0(rows) and all(r["class"] == "cache" for r in rows) else 1
+
+
+def byte_check_command(command, remote=False):
+    """Does a receipt's command hash bytes? Judged by its program and verb (V1-A18, V1-B1). A
+    remote receipt counts only when custody.py verify wrote it (V1-B2)."""
+    try:
+        argv = shlex.split(command or "")
+    except ValueError:
+        return False
+    if argv and os.path.basename(argv[0]).startswith("python") and len(argv) > 1:
+        argv = argv[1:]
+    if not argv:
+        return False
+    tool = os.path.basename(argv[0])
+    verb = argv[1] if len(argv) > 1 else ""
+    if remote:
+        return (tool, verb) == ("custody.py", "verify")
+    if tool in BYTE_TOOLS or (tool, verb) in TOOL_VERBS:
+        return True
+    return tool == "rsync" and "--checksum" in argv
 
 
 def manifest_hash(row):
@@ -709,7 +754,7 @@ def verify(cfg, path):
     vol_uuid = cfg.drive_uuid if loc == "drive" else ""
     receipt = {"kind": "verify", "path": path, "location": loc, "volume_uuid": vol_uuid,
                "bytes": total, "files": len(entries), "manifest_sha256": sha,
-               "command": "custody.py verify %s" % path, "exit_code": 0,
+               "command": "custody.py verify %s" % shlex.quote(path), "exit_code": 0,
                "dataset_ids": ds_ids, "previous_manifest": previous, "changed": changed,
                "flagged": flagged, "personal": bool(pii)}
     name = write_receipt(cfg, receipt)
@@ -769,9 +814,13 @@ def ingest(cfg):
 def apply_receipt(cfg, rows, rc):
     """('applied'|'refused'|'waiting', why). Changes rows in place only when applied."""
     kind = rc["kind"]
+    if float(rc.get("epoch", 0)) > cfg.now() + FUTURE_SLACK:
+        return "refused", "receipt time lies in the future (V1-B2)"
     if kind == "verify":
-        if not BYTE_CHECK.search(rc.get("command", "")):
-            return "refused", "command is not a byte check (P017): %r" % rc.get("command")
+        remote = rc.get("location") not in LOCAL
+        if not byte_check_command(rc.get("command", ""), remote=remote):
+            return "refused", ("command is not a byte check (P017): %r" % rc.get("command")) + (
+                "; a remote receipt counts only from custody.py verify (V1-B2)" if remote else "")
         sha = rc.get("manifest_sha256", "")
         if not re.match(r"^[0-9a-f]{64}$", sha):
             return "refused", "no sha256 manifest hash"
@@ -804,7 +853,8 @@ def apply_receipt(cfg, rows, rc):
         for r in match:
             r["bytes"] = str(rc["bytes"])
             r["sha256_manifest"] = sha
-            r["verified_at"] = rc["time"][:10]
+            r["verified_at"] = time.strftime("%Y-%m-%d", time.localtime(float(rc.get("epoch") or 0))) \
+                if rc.get("epoch") else rc["time"][:10]
             r["verified_how"] = "custody.py verify: sha256 manifest, %s files (%s)" % (
                 rc["files"], rc.get("session") or "no session")
             r["updated_at"] = rc["time"][:16]
@@ -818,7 +868,25 @@ def apply_receipt(cfg, rows, rc):
         for r in match:
             r["status"] = "removed"
             r["note"] = (r["note"] + " | " if r["note"] else "") + \
-                "removed by custody.py apply %s" % rc["plan"][:12]
+                "removed by custody.py apply %s" % rc["plan"]
+            r["updated_at"] = rc["time"][:16]
+            r["updated_by"] = "custody.py ingest"
+        return "applied", ""
+    if kind == "restored":
+        match = [r for r in rows if r["status"] == "removed" and r["location"] == rc["location"]
+                 and os.path.normpath(r["path"]) == os.path.normpath(rc["path"])
+                 and rc["plan"] in r["note"]]
+        if not match:
+            return "refused", "no removed row of plan %s at this path" % rc["plan"][:12]
+        if os.path.lexists(rc["path"]) and bytes_now(rc["path"]) != int(rc["bytes"]):
+            return "refused", "bytes differ from the path now"
+        for r in match:
+            r["status"] = "present"
+            r["sha256_manifest"] = rc["manifest_sha256"]
+            r["bytes"] = str(rc["bytes"])
+            r["verified_at"] = rc["time"][:10]
+            r["verified_how"] = "custody.py restore: sha256 manifest, %s files" % rc["files"]
+            r["note"] = r["note"] + " | restored by custody.py restore %s" % rc["plan"]
             r["updated_at"] = rc["time"][:16]
             r["updated_by"] = "custody.py ingest"
         return "applied", ""
@@ -855,9 +923,7 @@ def copy(cfg, src, dest):
     if os.path.lexists(dest):
         raise Refused("destination exists; copy never overwrites: %s" % dest)
     parent = os.path.dirname(dest)
-    os.makedirs(parent, exist_ok=True)
-    if os.path.realpath(parent) != parent:
-        raise Refused("destination passes through a symlink")
+    safe_makedirs(parent)
     rows = read_tsv(cfg.register)
     src_loc = location_of(src, cfg)
     at, above, below = rows_at_or_above(rows, src, src_loc)
@@ -914,7 +980,8 @@ def copy(cfg, src, dest):
     write_receipt(cfg, {"kind": "verify", "path": dest, "location": dloc,
                         "volume_uuid": cfg.drive_uuid if dloc == "drive" else "",
                         "bytes": need, "files": len(entries), "manifest_sha256": sha,
-                        "command": "custody.py copy (sha256 while copying and read back)",
+                        "command": "custody.py copy %s %s" % (shlex.quote(src), shlex.quote(dest)),
+                        "method": "sha256 while copying and read back",
                         "exit_code": 0, "dataset_ids": sorted({r["dataset_id"] for r in at}),
                         "previous_manifest": [], "changed": False, "flagged": False,
                         "personal": False, "copied_from": src})
@@ -927,6 +994,12 @@ def young_copy(cfg, path):
     path = os.path.normpath(path)
     if path in RUN_COPIES:
         return "made in this run"
+    try:
+        born = getattr(os.lstat(path), "st_birthtime", None)
+    except OSError:
+        born = None
+    if born is not None and cfg.now() - born < FRESH_SECONDS:
+        return "created %s, less than 24 h ago" % time.strftime("%Y-%m-%d %H:%M", time.localtime(born))
     p = os.path.join(cfg.state, "copies.jsonl")
     if os.path.exists(p):
         with open(p) as f:
@@ -1102,13 +1175,18 @@ def gate_registered(cfg, rows, plan, path, loc, targets, lift, sudo, retiring_pa
                                "manifest": manifest_hash(r) or ""} for r in good]
         t = tier(live(ds_rows))
         if t in ("nr", "unknown"):
-            minimum = 2
             sealed = [r for r in good if r["location"] == "drive" and seal_proven(r["path"], cfg)[0]]
             if not sealed:
                 blocks.append("%s is irreplaceable and no sealed copy remains (unsealed original "
                               "or its only sealed copy): refused in every case" % ds)
-        else:
-            minimum = 0 if min0(live(ds_rows)) and any(r["class"] == "cache" for r in ds_rows) else 1
+        minimum = minimum_for(ds_rows)
+        if loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL]:
+            msg = ("%s: every remaining copy is remote and counts on a receipt alone; a remote "
+                   "receipt never makes the last local copy retirable (V1-B2)" % ds)
+            if "minimum" in lift:
+                notes.append("LIFTED by sudo: " + msg)
+            else:
+                blocks.append(msg + "; only Lodewijk's sudo run lifts it")
         if len(good) < minimum:
             msg = "%s: %d counting cop%s after, minimum %d (%s)" % (
                 ds, len(good), "y" if len(good) == 1 else "ies", minimum,
@@ -1364,19 +1442,39 @@ def remove_target(cfg, digest, plan, now_plan, sudo):
         if got != want:
             shutil.rmtree(entry)
             raise Refused("trash copy is not hash-equal to the target; the target stays")
-        meta = entry_meta(plan, digest, want, sudo)
+        meta = entry_meta(cfg, plan, digest, want, sudo)
         write_atomic(os.path.join(entry, "entry.json"), json.dumps(meta, indent=1, sort_keys=True).encode())
         clear_and_remove(path)
     else:
-        set_flags(path, stat.UF_IMMUTABLE, False)
-        meta = entry_meta(plan, digest, want, sudo)
+        meta = entry_meta(cfg, plan, digest, want, sudo)
         write_atomic(os.path.join(entry, "entry.json"), json.dumps(meta, indent=1, sort_keys=True).encode())
-        os.rename(path, payload)
+        try:
+            rename_flagged(path, payload)
+        except OSError as e:
+            shutil.rmtree(entry)
+            raise Refused("the drive copy could not be moved to the trash (%s); it stays where it "
+                          "was, with its flags (V1-B5)" % e)
     return entry
 
 
-def entry_meta(plan, digest, entries, sudo):
-    return {"plan": digest, "origin": plan["target"], "location": plan["location"],
+def rename_flagged(src, dst):
+    """Rename a folder whose top may carry uchg: lift the flag on the top only, rename, put it
+    back. On failure the top gets its flag back and the error is raised (V1-B5)."""
+    flags = os.lstat(src).st_flags
+    if flags & stat.UF_IMMUTABLE:
+        os.chflags(src, flags & ~stat.UF_IMMUTABLE, follow_symlinks=False)
+    try:
+        os.rename(src, dst)
+    except OSError:
+        if flags & stat.UF_IMMUTABLE:
+            os.chflags(src, flags, follow_symlinks=False)
+        raise
+    if flags & stat.UF_IMMUTABLE:
+        os.chflags(dst, flags, follow_symlinks=False)
+
+
+def entry_meta(cfg, plan, digest, entries, sudo):
+    return {"plan": digest, "applied": cfg.now(), "origin": plan["target"], "location": plan["location"],
             "class": plan["class"], "manifest": manifest_sha(entries), "entries": entries,
             "is_file": len(entries) == 1 and next(iter(entries)) == os.path.basename(plan["target"])
             and os.path.isfile(plan["target"]),
@@ -1442,16 +1540,29 @@ def restore(cfg, entry):
                       % "; ".join(diff_manifest(meta["entries"], held)[:5]))
     with Lock(cfg):
         if meta["location"] == "mac":
-            os.makedirs(os.path.dirname(origin), exist_ok=True)
+            safe_makedirs(os.path.dirname(origin))
             copy_tree_hashing(payload, origin)
         else:
-            os.rename(payload, origin)
-        got, _ = manifest_of(origin)
+            rename_flagged(payload, origin)
+        got, total = manifest_of(origin)
         if meta["is_file"]:
             got = {os.path.basename(origin): got[os.path.basename(origin)]}
         ok = got == meta["entries"]
+        flagged = False
         if ok:
             shutil.rmtree(entry)
+            ds_ids = sorted({t["dataset_id"] for t in meta["targets"] if t["dataset_id"]})
+            rows = read_tsv(cfg.register)
+            ds_rows = [r for r in rows if r["dataset_id"] in ds_ids]
+            if ds_ids and tier(ds_rows) in ("nr", "unknown"):        # M1b, V1-B4
+                set_flags(origin, stat.UF_IMMUTABLE, True)
+                flagged = True
+            if ds_ids:
+                write_receipt(cfg, {"kind": "restored", "location": meta["location"], "path": origin,
+                                    "plan": meta["plan"], "manifest_sha256": manifest_sha(got),
+                                    "bytes": total, "files": len(got), "dataset_ids": ds_ids,
+                                    "command": "custody.py restore %s" % shlex.quote(entry),
+                                    "flagged": flagged})
     log(cfg, "restore", entry=entry, origin=origin, ok=ok)
     if not ok:
         raise Refused("restored bytes differ from the plan's hashes; the trash entry stays")
@@ -1471,8 +1582,13 @@ def purge(cfg, sudo=False):
             if meta is None:
                 report["skipped"].append((entry, "no readable entry.json"))
                 continue
-            age = cfg.now() - os.lstat(os.path.join(entry, "entry.json")).st_mtime
-            if age < TRASH_DAYS * DAY:
+            applied = applied_at(cfg, entry)
+            if applied is None:
+                report["skipped"].append((entry, "no apply of this entry in the custody log"))
+                continue
+            age = cfg.now() - max(applied, float(meta.get("applied") or 0),
+                                  os.lstat(os.path.join(entry, "entry.json")).st_mtime)
+            if age < TRASH_DAYS * DAY:       # every time can only delay a purge (V1-B8)
                 continue
             why = purge_gate(cfg, rows, meta, sudo)
             if why:
@@ -1491,6 +1607,11 @@ def purge(cfg, sudo=False):
     log(cfg, "purge", purged=len(report["purged"]), skipped=len(report["skipped"]),
         stopped=report["stopped"], df_before=df_before, df_after=report["df_after"])
     return report
+
+
+def applied_at(cfg, entry):
+    times = [e["epoch"] for e in read_log(cfg) if e.get("event") == "apply" and e.get("trash") == entry]
+    return max(times) if times else None
 
 
 def purge_gate(cfg, rows, meta, sudo):
@@ -1513,7 +1634,7 @@ def purge_gate(cfg, rows, meta, sudo):
         if blocks:
             return "; ".join(blocks)
         t = tier(live(ds_rows) or ds_rows)
-        minimum = 2 if t in ("nr", "unknown") else (0 if min0(ds_rows) else 1)
+        minimum = minimum_for(ds_rows)
         if t in ("nr", "unknown") and not any(
                 r["location"] == "drive" and seal_proven(r["path"], cfg)[0] for r in good):
             return "%s: no sealed copy remains" % ds
