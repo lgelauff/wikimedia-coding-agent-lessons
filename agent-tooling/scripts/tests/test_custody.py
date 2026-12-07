@@ -6,8 +6,9 @@ every test here errors (run with CUSTODY_SCRIPT pointing at an empty file). (2) 
 for each guard, a copy of the tool with exactly that guard removed is loaded, and the test that
 covers the guard must fail against it. A guard whose mutant survives is a finding.
 
-Fixtures live under CUSTODY_TEST_ROOT (default: ~/agent/staging/storage-policy/test-roots while
-the D48 build's staging folder exists, else the system temp folder). A 30 MB APFS disk image is attached once as "the drive", so
+Fixtures live under CUSTODY_TEST_ROOT. The default, while the D48 build's staging folder exists:
+~/agent/staging/storage-policy/test-roots  (public-text: ok, documented agent hub)
+and otherwise the system temp folder. A 30 MB APFS disk image is attached once as "the drive", so
 the UUID and mount checks run on a real volume. The system-immutable flag needs root, so seals
 are made with the user flag (uchg) through the same code (as in test_cold_seal).
 
@@ -32,7 +33,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = Path(os.environ.get("CUSTODY_SCRIPT") or HERE.parent / "custody.py")
-_STAGED = os.path.expanduser("~/agent/staging/storage-policy/test-roots")
+_STAGED = os.path.expanduser("~/agent/staging/storage-policy/test-roots")  # public-text: ok (documented agent hub, AGENTS.md)
 TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or (
     _STAGED if os.path.isdir(_STAGED) else tempfile.gettempdir()))
 
