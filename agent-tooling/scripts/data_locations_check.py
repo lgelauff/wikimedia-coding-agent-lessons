@@ -2,7 +2,7 @@
 """Check the central data-locations record (what is where, and whether each copy counts).
 
 Usage: data_locations_check.py [PATH_TO_TSV] [--today YYYY-MM-DD] [--no-fs] [--registry REGISTRY_JSON ...] [--data-root DIR]
-       data_locations_check.py [PATH_TO_TSV] --before-delete DATASET_ID@LOCATION[#PATH_TEXT] [...]
+       data_locations_check.py [PATH_TO_TSV] --before-delete DATASET_ID@LOCATION[#EXACT_PATH] [...]
 Default TSV: ~/agent/notes/data-locations/DATA-LOCATIONS.tsv  (public-text: ok, documented default, also in AGENTS.md)
 Only that canonical register is read: a TSV at any other path is refused, whatever it holds (P047).
 Exit 0 = clean (warnings allowed), 1 = errors found, 2 = file missing, unreadable or not canonical.
@@ -40,8 +40,10 @@ counting copies that would REMAIN. One line per target:
     "KEEP-LIFTED YYYY-MM-DD by <lifter> (set by <setter>)[: <ref>]" and counts only when
     <lifter> is <setter>. With no "(set by ...)" the setter is unknown, and only Lodewijk lifts
     it. Any other lift text still BLOCKs. The register note is the log;
-  - a file named KEEP in the target folder or in any folder above it (a lease) BLOCKs a mac or
-    drive target. With --no-fs the lease cannot be seen, so those targets BLOCK and say so.
+  - a file named KEEP in the target folder, in any folder above it or in any folder below it
+    (a lease) BLOCKs a mac or drive target. Where a lease cannot be looked for, the target
+    BLOCKs and says so: with --no-fs, a path agents may not read, a relative path, a path that
+    is not there (drive not mounted) or a folder below that cannot be read. "~" is expanded.
 """
 import argparse
 import csv
@@ -261,16 +263,32 @@ def keep_marks(r):
 
 
 def keep_lease(path):
-    """A KEEP lease file in the folder or above it, or None."""
-    d = path.rstrip("/") or "/"
-    if not os.path.isdir(d):
+    """(lease file, None) if a KEEP lease covers path, (None, why) if it could not be looked for,
+    (None, None) if there is none. A lease covers the folder itself, every folder above it and
+    every folder below it: rm -r on the target takes those too (panel review of 17f09f7, M2).
+    Fail-closed (M1): a relative path, or one that is not there (drive not mounted, path gone),
+    cannot be searched, so it is reported, never read as "no lease"."""
+    p = os.path.expanduser(path)
+    if not os.path.isabs(p):
+        return None, "path %r is not absolute" % path
+    if not os.path.lexists(p):
+        return None, "%s is not reachable (drive not mounted, or path gone)" % path
+    d = p.rstrip("/") or "/"
+    if os.path.isdir(d):
+        errs = []
+        for root, _, files in os.walk(d, onerror=errs.append):
+            if KEEP_LEASE in files:
+                return os.path.join(root, KEEP_LEASE), None
+        if errs:
+            return None, "cannot read %s under the target" % getattr(errs[0], "filename", d)
+    else:
         d = os.path.dirname(d)
     while True:
         f = os.path.join(d, KEEP_LEASE)
         if os.path.isfile(f):
-            return f
+            return f, None
         if d == os.path.dirname(d):
-            return None
+            return None, None
         d = os.path.dirname(d)
 
 
@@ -283,7 +301,7 @@ def before_delete(rows, targets, today=None, check_fs=False):
     parsed = []
     for t in targets:
         # P047 (2026-12-05): two hf-private repos (old + v2) were one "location", so deleting the
-        # old repo also "deleted" v2. "#<path text>" names the one copy when a location has several.
+        # old repo also "deleted" v2. "#<its exact path>" names the one copy when a location has several.
         head, _, sel = t.partition("#")
         ds, sep, loc = head.rpartition("@")
         live = [r for r in rows if r["dataset_id"] == ds and r["location"] == loc
@@ -303,7 +321,7 @@ def before_delete(rows, targets, today=None, check_fs=False):
             continue
         if not sel and len({r["path"] for r in live}) > 1:
             out.append((False, "BLOCK %s: %d live copies at %s (%s); name the one to delete as "
-                        "%s@%s#<text from its path>" % (t, len(live), loc,
+                        "%s@%s#<its exact path, as listed>" % (t, len(live), loc,
                                                         " | ".join(sorted({r["path"] for r in live})), ds, loc)))
             continue
         if not targets_live:
@@ -340,14 +358,19 @@ def before_delete(rows, targets, today=None, check_fs=False):
         # E1728: KEEP marks and leases. A mark on another row of the dataset does not block this one.
         kept = [why for r in targets_live for why in [keep_marks(r)] if why]
         for r in targets_live:
-            if r["location"] not in ("mac", "drive") or denied(r["path"]):
+            if r["location"] not in ("mac", "drive"):
                 continue
-            if not check_fs:
+            if denied(os.path.expanduser(r["path"])):
+                # M4: agents may not read there, so no lease can be seen; that is not "no lease"
+                kept.append("KEEP lease not checked: %s is not agent-readable; Lodewijk checks it" % r["path"])
+            elif not check_fs:
                 kept.append("KEEP lease not checked (--no-fs); run with the file system")
             else:
-                lease = keep_lease(r["path"])
+                lease, why = keep_lease(r["path"])
                 if lease:
                     kept.append("KEEP lease %s" % lease)
+                elif why:
+                    kept.append("KEEP lease not checked: " + why)
         if kept:
             out.append((False, "BLOCK %s; %s; only the one who set a mark lifts it (D42), logged in the note as "
                         "KEEP-LIFTED YYYY-MM-DD by <lifter> (set by <setter>)" % (line, "; ".join(kept))))
@@ -473,7 +496,7 @@ def main(argv=None):
                     help="also cross-check a project registry.json against the TSV (repeatable)")
     ap.add_argument("--data-root", help="checkout that holds the registry's data "
                     "(default: the registry's git checkout, or the main one for a worktree)")
-    ap.add_argument("--before-delete", action="append", default=[], metavar="DATASET_ID@LOCATION[#PATH_TEXT]",
+    ap.add_argument("--before-delete", action="append", default=[], metavar="DATASET_ID@LOCATION[#EXACT_PATH]",
                     help="count the verified copies that would remain after deleting these (repeatable)")
     args = ap.parse_args(argv)
     today = parse_date(args.today) if args.today else date.today()

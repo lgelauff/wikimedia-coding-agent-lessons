@@ -4,6 +4,7 @@ Run: python3 -m unittest agent-tooling.scripts.tests.test_data_locations_check
 """
 import importlib.util
 import io
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -610,6 +611,86 @@ class CheckerGaps(unittest.TestCase):
         [(ok, line)] = self.gate(rows, "p/ds@mac", fs=False)
         self.assertFalse(ok, line)
         self.assertIn("KEEP lease not checked", line)
+
+
+class LeaseFailClosed(unittest.TestCase):
+    """Panel review of 17f09f7 (2026-12-06, M1-M4): the lease check said OK where it never looked.
+    Every case here returned OK on 17f09f7. Fail-closed: a lease it could not look for BLOCKs."""
+
+    gate = BeforeDelete.gate
+
+    def tmp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        return Path(t.name)
+
+    def rows_for(self, loc, path):
+        # two other verified copies, so only the lease check can block
+        return [row(location=loc, path=path, bytes=""), row(location="hague"),
+                row(location="hf-private", path="org/x")]
+
+    def assert_blocks(self, rows, target, fs, *phrases):
+        [(ok, line)] = self.gate(rows, target, fs=fs)
+        self.assertFalse(ok, line)
+        for p in phrases:
+            self.assertIn(p, line)
+
+    def test_m1_drive_not_mounted_blocks(self):
+        # the lease lives on the drive; with the drive away it cannot be seen
+        root = self.tmp() / "Research"  # never created: the drive is not mounted
+        with mock.patch.object(dlc, "DRIVE_ROOT", str(root)):
+            self.assert_blocks(self.rows_for("drive", str(root / "data")), "p/ds@drive", True,
+                               "KEEP lease not checked", "not reachable")
+
+    def test_m1_missing_mac_path_blocks(self):
+        self.assert_blocks(self.rows_for("mac", str(self.tmp() / "gone")), "p/ds@mac", True,
+                           "KEEP lease not checked", "not reachable")
+
+    def test_m1_relative_path_blocks_wherever_it_runs(self):
+        self.assert_blocks(self.rows_for("mac", "rel/data"), "p/ds@mac", True,
+                           "KEEP lease not checked", "not absolute")
+
+    def test_m1_home_path_is_expanded_before_the_walk(self):
+        home = self.tmp()
+        (home / "data").mkdir()
+        (home / "KEEP").write_text("lease\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            self.assert_blocks(self.rows_for("mac", "~/data"), "p/ds@mac", True, "KEEP lease %s" % (home / "KEEP"))
+
+    def test_m2_lease_in_a_subfolder_blocks(self):
+        # rm -r on the target takes the leased subfolder with it
+        d = self.tmp()
+        (d / "data" / "raw").mkdir(parents=True)
+        rows = self.rows_for("mac", str(d / "data"))
+        [(ok, line)] = self.gate(rows, "p/ds@mac", fs=True)
+        self.assertTrue(ok, line)  # no lease anywhere yet
+        (d / "data" / "raw" / "KEEP").write_text("lease\n")
+        self.assert_blocks(rows, "p/ds@mac", True, "KEEP lease %s" % (d / "data" / "raw" / "KEEP"))
+
+    def test_m4_agent_denied_target_blocks_with_and_without_fs(self):
+        d = self.tmp()
+        (d / "x").mkdir()
+        with mock.patch.object(dlc, "AGENT_DENIED", (str(d),)):
+            for fs in (True, False):
+                self.assert_blocks(self.rows_for("mac", str(d / "x")), "p/ds@mac", fs,
+                                   "KEEP lease not checked", "not agent-readable")
+
+    def test_m3_the_multi_copy_hint_round_trips(self):
+        # the BLOCK told the operator to use "#<text from its path>", which (a) now refuses
+        paths = ["org/a", "org/a-v2"]
+        rows = [row(location="hf-private", path=p) for p in paths] + [row(location="hague"), row(location="drive")]
+        [(ok, line)] = self.gate(rows, "p/ds@hf-private")
+        self.assertFalse(ok, line)
+        self.assertNotIn("text from its path", line)
+        self.assertIn("exact path", line)
+        for p in paths:
+            [(ok, line)] = self.gate(rows, "p/ds@hf-private#" + p)
+            self.assertNotIn("no live row", line)
+
+    def test_m3_no_stale_selector_wording_left(self):
+        src = (HERE.parent / "data_locations_check.py").read_text()
+        for stale in ("PATH_TEXT", "text from its path", "<path text>"):
+            self.assertNotIn(stale, src)
 
 
 if __name__ == "__main__":
