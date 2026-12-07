@@ -78,6 +78,7 @@ BYTE_TOOLS = {"sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "sh
               "md5sum", "b3sum", "cmp", "diff"}
 TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "copy"), ("hague_pull.py", "run")}
 FUTURE_SLACK = 300             # a receipt from the future is refused (V1-B2)
+RECHECK_SECONDS = DAY          # F3: a remote copy frees the last local copy on a recheck < 24 h old
 HEX64 = re.compile(r"\b[0-9a-f]{64}\b")
 BYTE_CHECK = re.compile(r"sha\d*sum|shasum|md5|b3sum|rsync\s+[^;]*--checksum|\bdiff\b|\bcmp\b"
                         r"|custody\.py verify", re.I)
@@ -1015,6 +1016,38 @@ def young_copy(cfg, path):
 
 # ---------------------------------------------------------------- the gate (M3)
 
+def remote_rechecked(cfg, r):
+    """F3 (Lodewijk, 2026-12-07: option 3). A remote copy may stand in for the last local copy
+    only when 'hague_pull.py recheck' read its hash list over ssh less than 24 h ago and the
+    list hashed to the row's manifest: the bytes were checked, not a receipt's claim about them.
+    Returns the recheck's time, or None."""
+    want = manifest_hash(r)
+    p = os.path.join(cfg.state, "rechecks.jsonl")
+    if not want or not os.path.exists(p):
+        return None
+    found = None
+    with open(p) as f:
+        for line in f:
+            try:
+                c = json.loads(line)
+                epoch = float(c["epoch"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if (c.get("location") == r["location"]
+                    and os.path.normpath(c.get("path", "")) == os.path.normpath(r["path"])
+                    and c.get("manifest") == want
+                    and stored_manifest_matches(cfg, want)
+                    and -FUTURE_SLACK <= cfg.now() - epoch < RECHECK_SECONDS):
+                found = c.get("time") or str(epoch)
+    return found
+
+
+def stored_manifest_matches(cfg, want):
+    """The recheck stored the full hash list; it must still hash to the row's manifest."""
+    entries = load_manifest(cfg, want)
+    return entries is not None and manifest_sha(entries) == want
+
+
 def remaining_copies(cfg, ds_rows, exclude, retiring_paths, notes):
     """Counting copies of a dataset that are not targets: re-hashed now (Mac, drive), receipt
     under 7 days (remote). Returns (counting rows, blocks)."""
@@ -1180,9 +1213,16 @@ def gate_registered(cfg, rows, plan, path, loc, targets, lift, sudo, retiring_pa
                 blocks.append("%s is irreplaceable and no sealed copy remains (unsealed original "
                               "or its only sealed copy): refused in every case" % ds)
         minimum = minimum_for(ds_rows)
-        if loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL]:
+        rechecked = [(r, remote_rechecked(cfg, r)) for r in good if r["location"] not in LOCAL]
+        rechecked = [(r, when) for r, when in rechecked if when]
+        if loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL] and rechecked:
+            for r, when in rechecked:
+                notes.append("%s:%s re-hashed over ssh by hague_pull.py recheck at %s (F3)"
+                             % (r["location"], r["path"], when))
+        elif loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL]:
             msg = ("%s: every remaining copy is remote and counts on a receipt alone; a remote "
-                   "receipt never makes the last local copy retirable (V1-B2)" % ds)
+                   "receipt never makes the last local copy retirable (V1-B2); run "
+                   "'hague_pull.py recheck %s PATH' first (F3)" % (ds, ds))
             if "minimum" in lift:
                 notes.append("LIFTED by sudo: " + msg)
             else:

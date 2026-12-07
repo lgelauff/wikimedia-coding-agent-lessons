@@ -926,6 +926,29 @@ class TestFixRound(Base):
         self.assertEqual(self.M.purge(self.cfg)["purged"], [])
         self.assertTrue(os.path.exists(entry))
 
+    def test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in(self):
+        # F3 (option 3); naive: any recheck line frees the last local copy, whatever its
+        # manifest or age. hague_pull.py writes these lines; its own test is in test_pull.
+        m = self.mac("f3")
+        self.row("proj/f3", "mac", m)
+        want = self.rows[0]["sha256_manifest"]
+        self.row("proj/f3", "hague", "/srv/f3", sha256_manifest=want)
+        log = os.path.join(self.cfg.state, "rechecks.jsonl")
+
+        def recheck(manifest, epoch):
+            self.M.append_line(log, {"location": "hague", "path": "/srv/f3", "manifest": manifest,
+                                     "epoch": epoch, "time": "t"})
+        recheck("d" * 64, time.time())                                  # other bytes
+        self.assertBlocks(self.plan(m), "remote receipt never makes the last local copy retirable")
+        recheck(want, time.time() - DAY - 60)                           # older than 24 h
+        self.assertBlocks(self.plan(m), "remote receipt never makes the last local copy retirable")
+        recheck(want, time.time() + 3 * DAY)                            # from the future
+        self.assertBlocks(self.plan(m), "remote receipt never makes the last local copy retirable")
+        recheck(want, time.time())
+        p = self.plan(m)
+        self.assertOK(p)
+        self.assertTrue(any("hague_pull.py recheck" in n for n in p["notes"]), p["notes"])
+
 
 # ============================================================== invocation
 
@@ -1071,7 +1094,18 @@ MUTANTS = [
     ("TestFixRound.test_B2b_a_remote_receipt_counts_only_from_custody_verify",
      '        return (tool, verb) == ("custody.py", "verify")', "        pass"),
     ("TestFixRound.test_B2c_a_remote_receipt_alone_never_frees_the_last_local_copy",
-     '        if loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL]:', "        if False:"),
+     '        elif loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL]:', "        elif False:"),
+    ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",   # the old gate
+     '        if loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL] and rechecked:',
+     "        if False:"),
+    ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",
+     '                    and c.get("manifest") == want', "                    and True"),
+    ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",
+     "                    and -FUTURE_SLACK <= cfg.now() - epoch < RECHECK_SECONDS):",
+     "                    and -FUTURE_SLACK <= cfg.now() - epoch):"),
+    ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",
+     "                    and -FUTURE_SLACK <= cfg.now() - epoch < RECHECK_SECONDS):",
+     "                    and cfg.now() - epoch < RECHECK_SECONDS):"),
     ("TestFixRound.test_A10_a_removed_row_carries_the_full_plan_digest",
      '"removed by custody.py apply %s" % rc["plan"]', '"removed by custody.py apply %s" % rc["plan"][:12]'),
     ("TestFixRound.test_A19_a_young_copy_stays_young_when_the_copies_log_is_gone",

@@ -245,6 +245,27 @@ class TestPull(PullBase):
         applied, refused, waiting = self.M.ingest(self.cfg)
         self.assertEqual((len(applied), refused), (1, []))
 
+    def test_F3_recheck_reads_the_bytes_and_only_a_match_frees_the_last_local_copy(self):
+        # F3 (option 3); naive: a recheck that records whatever the remote lists
+        m = self.mac("f3")
+        self.row("proj/ds", "mac", m, "derived")
+        self.assertBlocks(self.plan(m), "remote receipt never makes the last local copy retirable")
+        before = self.fake().snapshot()
+        with open(os.path.join(self.hague, "a.txt"), "ab") as f:      # the hague copy drifted
+            f.write(b"!")
+        t = self.fake()
+        with self.assertRaises(self.M.Refused):
+            self.P.recheck(self.cfg, "proj/ds", "/srv/proj/ds", t)
+        self.assertBlocks(self.plan(m), "remote receipt never makes the last local copy retirable")
+        with open(os.path.join(self.hague, "a.txt"), "wb") as f:       # put right again
+            f.write(b"alpha\n")
+        self.assertEqual(self.fake().snapshot(), before)
+        with self.assertRaises(self.M.Refused):                         # not a row's exact path
+            self.P.recheck(self.cfg, "proj/ds", "/srv/proj", t)
+        self.P.recheck(self.cfg, "proj/ds", "/srv/proj/ds", t)
+        self.assertEqual(t.writes(), [])                                # read-only on hague
+        self.assertOK(self.plan(m))
+
     def test_a_transfer_plan_older_than_7_days_is_refused(self):
         t = self.fake()
         digest = self.planned(t)
@@ -304,6 +325,14 @@ PULL_MUTANTS = [
     ("TestPull.test_B7_a_pull_never_lands_through_a_symlink",
      "    C.safe_makedirs(os.path.dirname(dest))          # never through a symlink (V1-B7)",
      "    os.makedirs(os.path.dirname(dest), exist_ok=True)"),
+    ("TestPull.test_F3_recheck_reads_the_bytes_and_only_a_match_frees_the_last_local_copy",
+     [("    if got != want:", "    if False:"),
+      ("""    C.append_line(os.path.join(cfg.state, "rechecks.jsonl"),
+                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
+                   "manifest": got,""",
+       """    C.append_line(os.path.join(cfg.state, "rechecks.jsonl"),
+                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
+                   "manifest": want,""")]),
     ("TestPull.test_a_transfer_plan_older_than_7_days_is_refused",
      '    if cfg.now() - plan["created"] >= TRANSFER_DAYS * C.DAY:', "    if False:"),
 ]

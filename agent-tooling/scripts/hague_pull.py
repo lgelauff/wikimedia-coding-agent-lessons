@@ -10,6 +10,10 @@ Usage:
                          hash the local files and write a plan; prints its digest.
   hague_pull.py run DIGEST
                          carry out one plan, by its digest only: no free paths.
+  hague_pull.py recheck DATASET REMOTE_PATH
+                         read the hash list of a registered hague copy over ssh and compare it
+                         with the row's manifest (F3). Reads only. A match lets that copy stand
+                         in for the last local copy in custody.py's gate for 24 h.
 
 A pull fetches exactly the plan's files into a transit folder beside the destination and checks
 every file's sha256 on arrival. A file not in the plan, a missing file or a wrong hash fails the
@@ -195,6 +199,34 @@ def plan_push(cfg, dataset, local_path, remote_dest, transport):
             "remote_dest": remote_dest, "files": files, "single": os.path.isfile(local_path)}
 
 
+def recheck(cfg, dataset, remote_path, transport):
+    """F3 (Lodewijk, 2026-12-07: option 3): re-hash a hague copy where it lies, read-only, and
+    record the result for custody.py's gate. Never writes or deletes on hague."""
+    if not os.path.isabs(remote_path):
+        raise Refused("remote path must be absolute")
+    remote_path = os.path.normpath(remote_path)
+    rows = [r for r in dataset_rows(cfg, dataset)
+            if r["location"] == "hague" and os.path.normpath(r["path"]) == remote_path]
+    if not rows:
+        raise Refused("no live hague row of %s at exactly %s" % (dataset, remote_path))
+    want = C.manifest_hash(rows[0])
+    if not want:
+        raise Refused("the row has no sha256 manifest hash to compare with")
+    files = transport.hashes(remote_path)
+    got = C.manifest_sha(files)
+    if got != want:
+        C.log(cfg, "recheck-failed", dataset=dataset, path=remote_path, manifest=got, want=want)
+        raise Refused("hague:%s does not match its row: manifest %s, row %s"
+                      % (remote_path, got[:16], want[:16]))
+    C.store_manifest(cfg, files)
+    C.append_line(os.path.join(cfg.state, "rechecks.jsonl"),
+                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
+                   "manifest": got, "files": len(files), "epoch": cfg.now(), "time": C.stamp(cfg),
+                   "command": "hague_pull.py recheck %s %s" % (shlex.quote(dataset), shlex.quote(remote_path))})
+    C.log(cfg, "recheck", dataset=dataset, path=remote_path, manifest=got)
+    return got
+
+
 def save(cfg, plan):
     digest, plan = C.save_plan(cfg, plan)
     C.log(cfg, "transfer-plan", digest=digest, kind=plan["kind"], dataset=plan["dataset_id"],
@@ -315,6 +347,9 @@ def main(argv, transport=None):
             return 0
         if argv[0] == "run":
             raise Refused("run takes a plan digest and nothing else")
+        if argv[0] == "recheck" and len(argv) == 3:
+            print("MATCH %s" % recheck(cfg, argv[1], argv[2], transport))
+            return 0
     except Refused as e:
         print("hague_pull: %s" % e, file=sys.stderr)
         return 2
