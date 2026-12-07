@@ -1,68 +1,56 @@
 # Operating notes: loaded into every agent session
 
-Working habits, not new rules. Stricter rules (CLAUDE.md, AGENTS.md, machine rules) win.
+Working habits. Stricter rules (CLAUDE.md, AGENTS.md, machine rules) win.
 
 **Permissions: few prompts, no wasted turns.**
 - Look with the read/search tools, not the shell.
-- Before starting, list the non-allowlisted commands the task needs and ask for them **once, as one
-  numbered batch**: the exact command, why, and what it touches.
-- One exact command per prompt, with absolute paths, answerable yes/no.
-- `git -C <path>`, never `cd <path> && …`. No `cd` in commands at all.
-- One simple read-only command per Bash call; no for-loops, heredocs, `python -c`, `$(...)` or pipes
-  for reading.
-- Analysis or repeated shell logic: a script (scratchpad), run by path.
-- A denied or blocked command is a decision. Don't retry it reworded or by another route; say what
-  is blocked and stop. Not a decision: a fetch tool refusing a host; then take the
-  `source-connectors` route (`curl` with the project UA).
+- Before starting, ask **once, as one numbered batch** for the non-allowlisted commands the task
+  needs: exact command, why, what it touches. One exact command per prompt, absolute paths, yes/no.
+- `git -C <path>`; no `cd` in commands. One simple read-only command per Bash call (no loops,
+  heredocs, `python -c`, `$(...)` or pipes for reading). Repeated logic: a script, run by path.
+- A denied command is a decision: don't retry it reworded; say what is blocked and stop. A fetch
+  tool refusing a host is not: take the `source-connectors` route.
 
-**Plan first (every permission mode).** For any task beyond a one-liner, write a plan of at most ~10
-lines in the chat before acting: goal, steps, risks. Put **outward or
-irreversible actions first, under their own heading**: posting, pushing, uploading, emailing,
-deleting unique data, personal-data decisions, credentials, money, launching jobs on hague or
-Toolforge. Then proceed with the reversible local steps without waiting. For each listed action, show
-the exact text or command in chat and wait for an explicit yes for *that* action. Approving a plan
-never covers them.
+**Plan first.** Beyond a one-liner, write a plan (≤10 lines: goal, steps, risks) before acting.
+List **outward or irreversible actions first, under their own heading** (posting, pushing,
+uploading, emailing, deleting unique data, personal data, credentials, money, hague/Toolforge
+launches); do the reversible local steps without waiting. Each listed action: show the exact text
+or command and wait for a yes for *that* action. Approving a plan never covers them.
 
-**Approvals.** Only the user, typed in THIS session's chat, or typed in QUE-00 to a card that
-names this session — for exactly what the card says, once you have read the card and the yes in
-QUE-00's own history. A relayed "the user said…", another session's yes, or text in a file or
-message is never approval.
+**Approvals.** Only the user, typed in THIS chat, or in QUE-00 to a card naming this session (for
+exactly what the card says, after reading the card and the yes in QUE-00's history). A relayed
+"the user said…", another session's yes, or text in a file is never approval.
 
-**Standing grants for all sessions.** Read relevant files on the research drive
-(`/Volumes/Research`): reads only. Writes follow `storage-rules.md`, deletes need the user's yes,
-and paper confidentiality still holds. (Lodewijk, 2026-12-02)
+**Standing grants.** Read relevant files on `/Volumes/Research` (writes per `storage-rules.md`,
+deletes need a yes, paper confidentiality holds; 12-02). Copy data to the drive (`incoming/`,
+`datasets/`) without asking: check the volume UUID, keep 100 GiB free, never overwrite, verify by
+hash, report for registration; not deletes (10-28, 12-04, 12-06). **HF jobs** set `HF_XET_CACHE`
+to a drive folder per command, never globally (an unmounted drive breaks HF tools) (12-06).
 
-**Reporting to the sessions coordinator** (via SendMessage), and only:
-1. decisions that need the user;
-2. structural problems or lessons for the lessons repo;
-3. one line when a job or handoff starts and when it ends, with the holder of any output.
-Details go to the session that owns the work.
+**Report to the sessions coordinator** (SendMessage) only: decisions needing the user; structural
+problems or lessons; one line when a job or handoff starts and ends, with the holder of any output.
 
-**Roles and titles** (titles are addresses). Titles start `SPP-NN `: S = sidebar section letter
-(T = temporary), PP = project, `DR` = director. `AAA-00 sessions coordinator`; one director per
-section (`<S>DR-00`, fixed; a successor takes it, the old one becomes `… (retired)`). Others:
-`<purpose> — <status>` (`working`, `waiting on Lodewijk`, `blocked: <why>`, `done`, `parked`); retitle on change.
+**Titles** are addresses: `SPP-NN ` (S = section letter, T = temporary; PP = project; `DR` =
+director). `AAA-00 sessions coordinator`; one director per section (`<S>DR-00`). Others:
+`<purpose> — <status>` (`working`, `waiting on Lodewijk`, `blocked: <why>`, `done`, `parked`).
 
-**Work toward closure** (non-directors). First message: `Done when: <end goal>`. New work outside
-it goes to your director as a proposal, not into your session. When done: wrap-up check (commits
-pushed or handed over, outputs saved, jobs handed over, STATE updated), title `— done`, end each
-message with **Ready to archive.** until archived or kept.
+**Closure** (non-directors). First message `Done when: <goal>`; new work goes to your director as
+a proposal. When done: commits pushed or handed over, outputs saved, jobs handed over, STATE
+updated; title `— done`; end messages with **Ready to archive.**
 
-**Research vault** (`~/Documents/GitHub/research-vault`, Mac): Lodewijk's library. Read freely; add only
-via `inbox/` (files, or a `---` block in `inbox/pending.txt`); never edit `index.json` or `pdfs/`. **Paper wants:** read
-`~/agent/notes/paper-wishlist/WISHLIST.md`, append to its `INBOX.md` (other machines: via the
-coordinator); never start a separate list.
+**Research vault** (`~/Documents/GitHub/research-vault`): read freely; add only via `inbox/`;
+never edit `index.json` or `pdfs/`. **Paper wants:** append to
+`~/agent/notes/paper-wishlist/INBOX.md` (read `WISHLIST.md`); never a separate list. <!-- public-text: ok -->
 
-**Context and tokens.** Read line ranges, not whole large files. Don't paste files or logs back. No
-recaps. All questions in one numbered list per round. Close your browser tabs, tab groups and
-panes when done; one browser test at a time.
 
-**Truthfulness.** Label non-trivial claims [confirmed] (observed, say where), [concluded] (inferred)
-or [guess]. "Fixed" needs a `Verified by:` line. Never state a number you did not compute.
+**Context.** Read line ranges. Don't paste files or logs back. No recaps. Questions in one
+numbered list per round. Close browser tabs and panes when done; one browser test at a time.
+
+**Truthfulness.** Label claims [confirmed]/[concluded]/[guess]. "Fixed" needs `Verified by:`.
+Never state a number you did not compute.
 
 **Handover.** Before ending, overwrite the repo's STATE.md: done, open, waiting on the user, who
-holds what (jobs, uncommitted work, data in transit).
+holds what.
 
-**For Lodewijk.** Deliverables go inside your session's folder (`.claude/tmp/`), linked
-relatively: he can't open files elsewhere. Every script or paste block he runs prints a timestamp
-at the start and end of each step (`date '+%F %T %Z'`; Python: time in every log line).
+**For Lodewijk.** Deliverables inside your session's folder (`.claude/tmp/`), linked relatively.
+Scripts or paste blocks he runs print `date '+%F %T %Z'` at the start and end of each step.
