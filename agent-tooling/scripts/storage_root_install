@@ -1,0 +1,151 @@
+#!/usr/bin/python3 -I
+"""Root part of the storage-policy swap (D48; Annex C, "The swap, in two parts").
+
+Usage:
+  sudo storage_root_install DIGEST     install the manifest's /usr/local/bin/ lines
+  sudo storage_root_install --restore  put every .prev back and remove the files it created
+
+DIGEST is the start (at least 12 hex characters) of the manifest's sha256, as the decision page
+gives it. The manifest is read from one fixed place: the calling user's
+~/agent/staging/storage-policy/MANIFEST.tsv. For each line whose destination is in
+/usr/local/bin/ it reads the staged file once, checks those bytes against the manifest's
+sha256, and writes the same bytes with the manifest's owner and mode. Every file is checked
+before the first is written. A file it replaces is kept beside it as <name>.prev; what it did is
+recorded in /usr/local/bin/.storage_root_install.json, which --restore undoes. It runs nothing it
+copies. Standard library only.
+
+Rehearsal (V5) only, never as root: --root DIR --manifest PATH point it at a throwaway tree.
+"""
+import csv
+import grp
+import hashlib
+import io
+import json
+import os
+import pwd
+import stat
+import sys
+
+BIN = "/usr/local/bin"
+STATE = ".storage_root_install.json"
+
+
+class Refused(Exception):
+    pass
+
+
+def read_nofollow(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Refused("not a regular file: %s" % path)
+        return f.read()
+
+
+def caller_manifest():
+    uid = int(os.environ.get("SUDO_UID", "-1"))
+    if uid <= 0:
+        raise Refused("run with sudo from your own account")
+    return os.path.join(pwd.getpwuid(uid).pw_dir, "agent", "staging", "storage-policy", "MANIFEST.tsv")
+
+
+def plan(manifest_bytes, digest, root):
+    full = hashlib.sha256(manifest_bytes).hexdigest()
+    if len(digest) < 12 or not all(c in "0123456789abcdef" for c in digest) or not full.startswith(digest):
+        raise Refused("manifest sha256 %s does not start with %s" % (full, digest))
+    items = []
+    for r in csv.DictReader(io.StringIO(manifest_bytes.decode()), delimiter="\t"):
+        if os.path.dirname(r["destination"]) != BIN:
+            continue
+        data = read_nofollow(r["path"])
+        if hashlib.sha256(data).hexdigest() != r["sha256"]:
+            raise Refused("staged file differs from the manifest: %s" % r["path"])
+        dest = root + r["destination"]
+        if os.path.lexists(dest + ".prev"):
+            raise Refused("%s.prev exists: an earlier install was not cleared" % dest)
+        if os.path.islink(dest):
+            raise Refused("destination is a symlink: %s" % dest)
+        items.append((dest, data, r["owner"], int(r["mode"], 8), r["sha256"]))
+    return full, items
+
+
+def install(manifest_path, digest, root):
+    state_p = os.path.join(root + BIN, STATE)
+    if os.path.lexists(state_p):
+        raise Refused("%s exists: restore or clear the earlier install first" % state_p)
+    full, items = plan(read_nofollow(manifest_path), digest, root)
+    state = {"manifest": full, "created": [], "replaced": []}
+    for dest, data, owner, mode, sha in items:
+        tmp = dest + ".installing"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            if os.geteuid() == 0:
+                user, _, group = owner.partition(":")
+                os.fchown(f.fileno(), pwd.getpwnam(user).pw_uid, grp.getgrnam(group or user).gr_gid)
+            os.fchmod(f.fileno(), mode)
+        if os.path.lexists(dest):
+            os.rename(dest, dest + ".prev")
+            state["replaced"].append(dest)
+        else:
+            state["created"].append(dest)
+        os.rename(tmp, dest)
+        write_state(state_p, state)
+        print("installed %s  sha256 %s" % (dest, sha))
+    write_state(state_p, state)
+    return state
+
+
+def write_state(p, state):
+    with open(p + ".tmp", "w") as f:
+        json.dump(state, f, sort_keys=True)
+    os.replace(p + ".tmp", p)
+
+
+def restore(root):
+    state_p = os.path.join(root + BIN, STATE)
+    with open(state_p) as f:
+        state = json.load(f)
+    for dest in state["created"]:
+        if os.path.lexists(dest):
+            os.remove(dest)
+        print("removed %s" % dest)
+    for dest in state["replaced"]:
+        os.rename(dest + ".prev", dest)
+        print("restored %s" % dest)
+    os.remove(state_p)
+
+
+def main(argv):
+    root, manifest = "", None
+    if "--root" in argv or "--manifest" in argv:
+        if os.geteuid() == 0:
+            print("storage_root_install: --root and --manifest are for the rehearsal, never as root", file=sys.stderr)
+            return 2
+        try:
+            root = os.path.realpath(argv[argv.index("--root") + 1])
+            manifest = argv[argv.index("--manifest") + 1] if "--manifest" in argv else None
+        except IndexError:
+            print(__doc__)
+            return 2
+        argv = [a for i, a in enumerate(argv) if a not in ("--root", "--manifest")
+                and (i == 0 or argv[i - 1] not in ("--root", "--manifest"))]
+    if len(argv) != 1:
+        print(__doc__)
+        return 2
+    try:
+        if argv[0] == "--restore":
+            restore(root)
+        else:
+            install(manifest or caller_manifest(), argv[0], root)
+    except (Refused, OSError, KeyError, ValueError) as e:
+        print("storage_root_install: REFUSED: %s" % e, file=sys.stderr)
+        return 1
+    print("OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

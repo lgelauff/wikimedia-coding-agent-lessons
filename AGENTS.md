@@ -119,6 +119,14 @@ python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_data_locations_check \
                     agent-tooling.scripts.tests.test_custody \
                     agent-tooling.scripts.tests.test_pull \
+                    agent-tooling.scripts.tests.test_worktree_guard \
+                    agent-tooling.scripts.tests.test_worktree_retire \
+                    agent-tooling.scripts.tests.test_mac_slot \
+                    agent-tooling.scripts.tests.test_detach_budget \
+                    agent-tooling.scripts.tests.test_storage_daily \
+                    agent-tooling.scripts.tests.test_storage_install \
+                    agent-tooling.policies.tests.test_is_data_delete \
+                    agent-tooling.hooks.tests.test_data_delete_guard \
                     agent-tooling.scripts.tests.test_check_public_text \
                     agent-tooling.scripts.tests.test_pre_archive_check \
                     agent-tooling.scripts.tests.test_commit_msg_hook \
