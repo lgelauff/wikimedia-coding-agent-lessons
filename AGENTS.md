@@ -117,6 +117,8 @@ python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_coordinator_takeover \
                     agent-tooling.scripts.tests.test_handoff \
                     agent-tooling.scripts.tests.test_data_locations_check \
+                    agent-tooling.scripts.tests.test_custody \
+                    agent-tooling.scripts.tests.test_pull \
                     agent-tooling.scripts.tests.test_check_public_text \
                     agent-tooling.scripts.tests.test_pre_archive_check \
                     agent-tooling.scripts.tests.test_commit_msg_hook \
