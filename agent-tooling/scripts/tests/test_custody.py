@@ -376,6 +376,14 @@ class TestStep5(Base):
 # ============================================================== step 8: retire, the gate
 
 class TestStep8(Base):
+    def test_S8_toolforge_never_counts_even_on_the_keep_register(self):
+        # Lodewijk, 2026-12-07: Toolforge is scratch space only. naive (before): a Toolforge row
+        # with keep_register=yes counted as a remaining copy.
+        tf = self.row("proj/tf", "toolforge", "/data/project/x", keep_register="yes")
+        self.assertFalse(self.M.counts(tf))
+        hg = self.row("proj/tf", "hague", "/srv/x")
+        self.assertTrue(self.M.counts(hg))
+
     def test_S8_01_extra_file_in_a_duplicate_target_blocks_and_is_named(self):
         # E2650; naive: compare the keeper's files only
         keeper = self.mac("keeper")
@@ -893,6 +901,9 @@ MUTANTS = [
     ("TestStep8.test_S8_only_the_canonical_register_is_read",
      "    if path is not None and os.path.realpath(path) != os.path.realpath(cfg.register):",
      "    if False:"),
+    ("TestStep8.test_S8_toolforge_never_counts_even_on_the_keep_register",
+     '    if row["location"] == "toolforge":     # scratch space only',
+     '    if row["location"] == "toolforge" and row["keep_register"] != "yes":     # scratch space only'),
     ("TestStep8.test_S8_remote_copies_count_only_on_a_receipt_under_7_days",
      "            if age >= REMOTE_FRESH_DAYS:", "            if False:"),
 ]

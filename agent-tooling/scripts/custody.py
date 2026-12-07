@@ -573,7 +573,7 @@ def byte_checked(row):
 def counts(row):
     if row["status"] != "present" or not byte_checked(row):
         return False
-    if row["location"] == "toolforge" and row["keep_register"] != "yes":
+    if row["location"] == "toolforge":     # scratch space only, never a copy (Lodewijk, 2026-12-07)
         return False
     return True
 
