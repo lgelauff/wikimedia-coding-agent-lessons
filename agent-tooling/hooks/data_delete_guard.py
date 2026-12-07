@@ -5,7 +5,7 @@ Thin Claude adapter: read the PreToolUse event, ask `policies/is_data_delete.py`
 
 **Ships log-only** (Annex C, "Three switches stay off at the swap"). It records every command
 with a delete shape, with what it would have decided, in
-~/agent/notes/data-locations/hook-log/<date>.jsonl, and always lets the command run. AAA-00
+~/agent/notes/data-locations/hook-log/<date>.jsonl, and always lets the command run. AAA-00  (public-text: ok)
 compares the log with what actually ran for 3-5 days; then Lodewijk switches blocking on by
 changing BLOCKING below to True (one setting). With BLOCKING on, a block exits 2 and an event it
 cannot read fails closed. In log-only mode nothing this hook does can stop a session: its own

@@ -7,7 +7,7 @@ Usage:
 
 DIGEST is the start (at least 12 hex characters) of the manifest's sha256, as the decision page
 gives it. The manifest is read from one fixed place: the calling user's
-~/agent/staging/storage-policy/MANIFEST.tsv. For each line whose destination is in
+~/agent/staging/storage-policy/MANIFEST.tsv. For each line whose destination is in  (public-text: ok)
 /usr/local/bin/ it reads the staged file once, checks those bytes against the manifest's
 sha256, and writes the same bytes with the manifest's owner and mode. Every file is checked
 before the first is written. A file it replaces is kept beside it as <name>.prev; what it did is

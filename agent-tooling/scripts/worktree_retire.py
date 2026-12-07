@@ -14,11 +14,11 @@ so a run from inside the worktree is refused. In order, any refusal keeps the wo
   5. its `.claude/` notes (files not equal to main's at the same path, scratch left out) are at
      most 50 MB; more is data, which moves through custody.py first;
   6. `pre_archive_check.py --whole-tree` says PASS (exit 0). FAIL, or "could not check", keeps it;
-  7. the notes are copied to ~/agent/notes/<repo>/worktree-notes/<name>/ with SHA256SUMS and
+  7. the notes are copied to ~/agent/notes/<repo>/worktree-notes/<name>/ with SHA256SUMS and  (public-text: ok)
      re-hashed there; the destination never exists beforehand (no overwrite);
   8. `git worktree remove` (no --force). If it refuses, every note it deleted or changed is
      put back from the copy and checked by hash (A5), and the worktree stays.
-Every run is logged in ~/agent/notes/<repo>/worktree-notes/retire-log.jsonl.
+Every run is logged in ~/agent/notes/<repo>/worktree-notes/retire-log.jsonl.  (public-text: ok)
 """
 import fnmatch
 import hashlib

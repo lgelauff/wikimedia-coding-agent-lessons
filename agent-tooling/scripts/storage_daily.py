@@ -19,7 +19,7 @@ the Mac slot is free, and runs its steps one after another:
      - a present remote row whose last verification is over 14 days old (M9).
      Toolforge rows are left out: Toolforge is scratch space only and never counts as a copy
      (Lodewijk, 2026-12-07).
-The report goes to ~/agent/notes/data-locations/daily/<date>.md; each director's daily report
+The report goes to ~/agent/notes/data-locations/daily/<date>.md; each director's daily report  (public-text: ok)
 reads it. A step that fails is reported and the next step still runs.
 """
 import csv

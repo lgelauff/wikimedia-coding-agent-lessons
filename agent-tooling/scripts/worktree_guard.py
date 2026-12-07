@@ -12,17 +12,17 @@ What it reports:
 - ignored files over 50 MB in a checkout or worktree, leaving out dependency caches and marked
   scratch (`.claude/scratch/` holding the root marker `.custody-scratch-root`);
 - marked scratch, counted: over 1 GiB per session, over 5 GiB in total on the home disk
-  (worktree scratch plus `~/agent/scratch`);
+  (worktree scratch plus `~/agent/scratch`);  (public-text: ok)
 - F5, the app's silent copy: in a worktree, a file under `.claude/` whose bytes equal main's file
   at the same path is a copy of main (a T8 duplicate, the director removes it), not the
   worktree's own data. A file the worktree had at the last run whose bytes now equal main's is
   reported OVERWRITTEN: the app's pool reuse replaced the worktree's own version;
 - a worktree holding its own ignored files outside marked scratch: not to be reused (P013);
-- folders in the data root `~/agent/data/<repo>/` with no register row, and in-progress folders
+- folders in the data root `~/agent/data/<repo>/` with no register row, and in-progress folders  (public-text: ok)
   with their age.
 
 The baseline (path, size, mtime, sha256 of each worktree's own `.claude/` files) is kept in
-`~/agent/notes/data-locations/worktree-guard/`. Without a baseline an overwrite cannot be seen;
+`~/agent/notes/data-locations/worktree-guard/`. Without a baseline an overwrite cannot be seen;  (public-text: ok)
 the copy of main still is. Stdlib only; git runs with the repo's command-running config off.
 """
 import csv

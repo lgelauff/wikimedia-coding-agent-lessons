@@ -10,7 +10,7 @@ prints the full hash before it does anything. Then:
   1. it refuses if any staged file's sha256 differs from the manifest (every line, root ones
      too), or if a destination it would replace no longer has the manifest's base_sha256
      (a new file's destination must not exist);
-  2. it saves every file it replaces to ~/agent/backups/storage-swap-<time>/ and installs the
+  2. it saves every file it replaces to ~/agent/backups/storage-swap-<time>/ and installs the  (public-text: ok)
      lines whose destination is not in /usr/local/bin/ (same bytes, the manifest's mode);
   3. it runs the user-level self-tests: every manifest destination, root ones included, hashes
      to the manifest; each tool refuses a bare invocation; the delete policy blocks a data
@@ -76,7 +76,7 @@ def default_selftests(cfg, rows):
 
     def policy():
         pol = os.path.join(REPO, "agent-tooling", "policies", "is_data_delete.py")
-        code1, _ = run(["/usr/bin/python3", pol, "--cwd", "/", "rm -rf ~/agent/data"])
+        code1, _ = run(["/usr/bin/python3", pol, "--cwd", "/", "rm -rf ~/agent/data"])  # public-text: ok (documented agent hub)
         code2, _ = run(["/usr/bin/python3", pol, "--cwd", "/", "ls -la"])
         return (code1, code2) == (1, 0), "policy exits %d/%d, want 1/0" % (code1, code2)
     tests.append(("delete policy", policy))

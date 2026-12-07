@@ -33,7 +33,7 @@ start.
                PATH only when the job exits 0 within budget, and never over an existing file
   transfer     needs --budget
 TMPDIR and the cache variables point into a job folder in the marked Mac scratch
-(~/agent/scratch, with a 7-day lease) when that root is marked, else into DIR/scratch.
+(~/agent/scratch, with a 7-day lease) when that root is marked, else into DIR/scratch.  (public-text: ok)
 
 Exit: 0 = job started (printed pgid and paths), 2 = usage error, a live job already uses DIR,
 or a budgeted job was refused before it started (reason printed).

@@ -16,12 +16,12 @@ shapes (`diskutil erase*|zeroDisk|randomDisk|secureErase|reformat|partitionDisk|
 `bash|sh|zsh -c "..."` and `eval` are judged by their inner command.
 
 Data paths: every path at or under a live register row on the Mac or the drive, the data root
-(~/agent/data), the drive (/Volumes/Research), a worktree's `.claude/`, and any `data/` folder in
-a checkout under the repo parents. A target that contains a data path counts too (`rm -r ~/agent`
+(~/agent/data), the drive (/Volumes/Research), a worktree's `.claude/`, and any `data/` folder in  (public-text: ok)
+a checkout under the repo parents. A target that contains a data path counts too (`rm -r ~/agent`  (public-text: ok)
 holds the data root). A target that cannot be resolved (a variable, a substitution, stdin for
 `xargs`) counts as a data path: the hook fails closed.
 
-Allowed, and nothing else: `rm` inside a scratch root (~/agent/scratch, a worktree's
+Allowed, and nothing else: `rm` inside a scratch root (~/agent/scratch, a worktree's  (public-text: ok)
 `.claude/scratch/` with the root marker) when the job folder holds a lease file and no register
 row lies beneath; and `rm -r` of a build folder (node_modules, .venv, __pycache__, dist, build)
 outside the data root, the drive and registered paths.
