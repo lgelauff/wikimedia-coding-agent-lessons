@@ -42,7 +42,13 @@ threat model and name paths. Read them locally.
 - **The boundary.** `~/dev/`, `~/agent/`, and `/usr/local/bin/` are the only writable locations
   (the latter two via `extra_allowed_paths`). Plus, for every agent: read the research vault
   (`~/Documents/GitHub/research-vault`) and add to its `inbox/` (drop files, append to
-  `pending.txt`) — never edit the rest of the vault (Lodewijk, 2026-09-27). `~/Data_pii/` (raw PII, root-owned, mode 700) and
+  `pending.txt`) — never edit the rest of the vault (Lodewijk, 2026-09-27).
+  Plus, for every agent: copy into the Research drive's `/Volumes/Research/incoming/` and
+  `/Volumes/Research/datasets/` under all conditions of the drive-copy line in
+  `agent-tooling/OPERATING-NOTES.md` (volume UUID checked first; copy only, never overwrite, move
+  or delete; a sealed folder is never unflagged to make room). Not personal data: that goes only
+  where the project's data card says, and until a card is confirmed, under the present rules.
+  (Lodewijk, 2026-10-28, 2026-12-04, confirmed 2026-12-06.) `~/Data_pii/` (raw PII, root-owned, mode 700) and
   `~/.config/voice-samples/` are denied to every agent on every harness. If a rule blocks you
   from doing the work, say so and stop — that is a design conversation, not an obstacle.
 - **Never allowlist arbitrary code execution.** Not `python:*`, not `npx *`, not `uv run`, not
