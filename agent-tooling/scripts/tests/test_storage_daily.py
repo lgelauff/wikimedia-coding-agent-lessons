@@ -258,7 +258,7 @@ class TestBalance(Base):
         self.assertEqual(sorted(os.listdir(data)), ["2000-01-01.json"])
 
     def test_V4R6_commands_quote_values_from_the_log(self):
-        evil = "/x`; rm -rf ~/agent/data; `"
+        evil = "/x`; rm -rf ~/precious; `"
         ev = [{"event": "plan", "target": evil, "blocks": ["the row has no manifest"], "epoch": NOW - 9 * DAY,
                "digest": "zz"}]
         items = self.M.stuck(ev, [], NOW)
