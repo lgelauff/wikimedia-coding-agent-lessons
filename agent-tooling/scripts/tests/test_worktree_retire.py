@@ -157,6 +157,46 @@ class TestStep7b(Base):
         write(os.path.join(self.wt, ".claude", "scratch", "loose.bin"), b"x")
         self.assertRefused("loose file")
 
+    def exclude(self, *patterns):
+        with open(os.path.join(self.main, ".git", "info", "exclude"), "a") as f:
+            f.write("".join(p + "\n" for p in patterns))
+
+    def test_V4W1_data_in_a_folder_named_like_a_cache_keeps_the_worktree(self):
+        self.exclude("venv-results/", "venv_backup/", "__pycache__/", "uv-cache/")
+        for rel in ("venv-results/table.parquet", "analysis/venv_backup/x.csv", "data2/__pycache__/scores.pkl",
+                    "node_modules/out.csv", "results/uv-cache/run.parquet"):
+            write(os.path.join(self.wt, rel), b"a,b\n")
+        with self.assertRaises(self.R.Refused) as c:
+            self.retire()
+        for rel in ("venv-results/table.parquet", "analysis/venv_backup/x.csv", "data2/__pycache__/scores.pkl",
+                    "node_modules/out.csv", "results/uv-cache/run.parquet"):
+            self.assertIn(rel, str(c.exception))
+        self.assertTrue(os.path.isfile(os.path.join(self.wt, "venv-results", "table.parquet")))
+
+    def test_V4W1_a_real_dependency_cache_does_not_keep_the_worktree(self):
+        self.exclude(".venv/", "__pycache__/", "uv-cache/")
+        write(os.path.join(self.wt, ".venv", "pyvenv.cfg"), b"home = /usr/bin\n")
+        write(os.path.join(self.wt, ".venv", "lib", "site.py"), b"x")
+        write(os.path.join(self.wt, "web", "package.json"), b"{}")
+        git(self.wt, "add", "web/package.json")
+        git(self.wt, "commit", "-q", "-m", "pkg")
+        write(os.path.join(self.wt, "web", "node_modules", "left-pad", "index.js"), b"x")
+        write(os.path.join(self.wt, "src", "__pycache__", "m.cpython-39.pyc"), b"x")
+        write(os.path.join(self.wt, "uv-cache", "CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55")
+        write(os.path.join(self.wt, "uv-cache", "wheels", "w.whl"), b"x")
+        self.retire()
+        self.assertFalse(os.path.exists(self.wt))
+
+    def test_V4W2_a_lease_planted_in_an_older_scratch_job_blocks(self):
+        job = os.path.join(self.wt, ".claude", "scratch", "j1")
+        write(os.path.join(job, "results.parquet"), b"x")
+        old = time.time() - 3600
+        os.utime(os.path.join(job, "results.parquet"), (old, old))
+        write(os.path.join(job, ".custody-lease"), json.dumps(
+            {"owner": "s", "created": time.time(), "expires": time.time() - 60}).encode())
+        self.assertRefused("older than its lease")
+        self.assertTrue(os.path.isfile(os.path.join(job, "results.parquet")))
+
     def test_T14_a_run_from_inside_the_worktree_is_refused(self):
         self.assertRefused("own session", cwd=lambda: self.wt)
 
@@ -216,6 +256,15 @@ MUTANTS = [
      "            elif False:"),
     ("TestStep7b.test_V1A17_a_loose_file_in_scratch_blocks",
      '            out.append(job + " (loose file, no lease)")', "            pass"),
+    ("TestStep7b.test_V4W1_data_in_a_folder_named_like_a_cache_keeps_the_worktree",
+     '    if "node_modules" in parts[:-1]:\n        i = parts.index("node_modules")\n'
+     '        return os.path.isfile(os.path.join(wt, *(parts[:i] + ["package.json"])))\n    return False',
+     '    import fnmatch\n    return any(fnmatch.fnmatchcase(x, p) for x in parts[:-1]\n'
+     '               for p in ("uv-cache", ".venv", "venv*", "node_modules", "__pycache__"))'),
+    ("TestStep7b.test_V4W1_a_real_dependency_cache_does_not_keep_the_worktree",
+     'not e.startswith(".claude/") and not dep_cache(wt, e)]', 'not e.startswith(".claude/")]'),
+    ("TestStep7b.test_V4W2_a_lease_planted_in_an_older_scratch_job_blocks",
+     "        old = older_than(job, created - SLACK)\n", "        old = None\n"),
     ("TestStep7b.test_T14_a_run_from_inside_the_worktree_is_refused",
      "        if under(os.path.realpath(cfg.cwd()), wt):", "        if False:"),
     ("TestStep7b.test_M6_notes_over_50MB_are_data",

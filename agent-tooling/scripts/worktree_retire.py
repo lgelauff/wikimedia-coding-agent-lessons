@@ -21,7 +21,6 @@ so a run from inside the worktree is refused. In order, any refusal keeps the wo
      put back from the copy and checked by hash (A5), and the worktree stays.
 Every run is logged in ~/agent/notes/<repo>/worktree-notes/retire-log.jsonl.  (public-text: ok)
 """
-import fnmatch
 import hashlib
 import json
 import os
@@ -36,7 +35,7 @@ NOTES_LIMIT = 50 * MB
 KEEP_LEASE = "KEEP"
 LEASE_FILE = ".custody-lease"
 ROOT_MARKER = ".custody-scratch-root"
-DEP_CACHE_DIRS = ("uv-cache", ".venv", "venv*", "node_modules", "__pycache__")
+SLACK = 2.0                      # seconds of clock slack for "created after the lease" (as custody.py)
 GIT_HARDENING = ("--no-optional-locks", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
                  "-c", "diff.external=", "-c", "core.pager=cat", "-c", "credential.helper=")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -133,13 +132,27 @@ def waiting_receipts(folder):
         return []
 
 
-def dep_cache(rel):
-    return any(fnmatch.fnmatchcase(part, p) for part in rel.split("/")[:-1] for p in DEP_CACHE_DIRS)
+def dep_cache(wt, rel):
+    """A file a dependency tool made and can make again (V4-W1: a folder's name alone is not enough):
+    a .pyc directly in __pycache__/; anything in a top-level .venv/ or venv/ holding pyvenv.cfg;
+    anything in node_modules/ beside a package.json; anything in a top-level uv-cache/ holding
+    CACHEDIR.TAG."""
+    parts = rel.split("/")
+    if len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith((".pyc", ".pyo")):
+        return True
+    if len(parts) >= 2 and parts[0] in (".venv", "venv") and os.path.isfile(os.path.join(wt, parts[0], "pyvenv.cfg")):
+        return True
+    if len(parts) >= 2 and parts[0] == "uv-cache" and os.path.isfile(os.path.join(wt, "uv-cache", "CACHEDIR.TAG")):
+        return True
+    if "node_modules" in parts[:-1]:
+        i = parts.index("node_modules")
+        return os.path.isfile(os.path.join(wt, *(parts[:i] + ["package.json"])))
+    return False
 
 
 def leftovers(wt):
     out = git_out(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
-    return [e for e in out.split("\0") if e and not e.startswith(".claude/") and not dep_cache(e)]
+    return [e for e in out.split("\0") if e and not e.startswith(".claude/") and not dep_cache(wt, e)]
 
 
 def nested_repos(wt):
@@ -159,7 +172,8 @@ def nested_repos(wt):
 
 
 def live_scratch(cfg, wt):
-    """Jobs in the worktree's marked scratch whose lease has not expired (or is unreadable)."""
+    """Jobs in the worktree's marked scratch whose lease has not expired, is unreadable, or was
+    added to a folder older than itself (V4-W2)."""
     scratch = os.path.join(wt, ".claude", "scratch")
     if not os.path.isdir(scratch):
         return []
@@ -173,13 +187,33 @@ def live_scratch(cfg, wt):
             continue
         try:
             with open(os.path.join(job, LEASE_FILE)) as f:
-                expires = float(json.load(f)["expires"])
+                lease = json.load(f)
+            expires, created = float(lease["expires"]), float(lease["created"])
         except (OSError, ValueError, KeyError, TypeError):
             out.append(job + " (no readable lease)")
             continue
         if cfg.now() < expires:
             out.append(job)
+            continue
+        old = older_than(job, created - SLACK)
+        if old:
+            out.append(job + " (%s is older than its lease: not temporary, the director decides)" % old)
     return out
+
+
+def older_than(job, created):
+    """The first entry in the job folder born before the lease was written (V4-W2; the same rule
+    as custody.py gate_temporary). Birth time follows a backdated mtime on APFS, so the earlier
+    of the two counts."""
+    for d, dirs, files in os.walk(job, followlinks=False):
+        for n in [""] + dirs + files:
+            if n == LEASE_FILE and d == job:
+                continue
+            q = os.path.join(d, n) if n else d
+            st = os.lstat(q)
+            if min(getattr(st, "st_birthtime", st.st_mtime), st.st_mtime) < created:
+                return q
+    return None
 
 
 def notes_of(main, wt):
@@ -273,7 +307,7 @@ def retire(cfg, wt, by):
             raise Refused("ignored leftover keeps the worktree: %s" % ", ".join(left[:5]))
         live = live_scratch(cfg, wt)
         if live:
-            raise Refused("scratch with an unexpired lease: %s" % ", ".join(live[:5]))
+            raise Refused("scratch with an unexpired lease, or a lease that does not hold: %s" % ", ".join(live[:5]))
         notes = notes_of(main, wt)
         size = sum(os.path.getsize(os.path.join(wt, ".claude", r)) for r in notes)
         if size > NOTES_LIMIT:

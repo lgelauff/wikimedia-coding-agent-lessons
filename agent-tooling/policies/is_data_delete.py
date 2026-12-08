@@ -15,6 +15,16 @@ shapes (`diskutil erase*|zeroDisk|randomDisk|secureErase|reformat|partitionDisk|
 `newfs*`, `dd of=/dev/...`, and `hdiutil` naming the drive or a disk device).
 `bash|sh|zsh -c "..."` and `eval` are judged by their inner command.
 
+V4 (2026-12-08). H1: reserved words (`{`, `if/then/else`, `do`, `!`, ...), `-c` inside an option
+cluster (`bash -ec`), a herestring or an echo/printf piped into a shell (any other upstream
+piped into a shell is treated as a delete), a command word from a variable or substitution,
+wrapper options with values (`exec -a`, `sudo -u`, `env -S`), `xargs sh -c '... rm ...'`, `find`
+options before the start path, and `grm`/`gunlink`/Finder delete through `osascript` are seen.
+H3: writing over an existing file or folder on a data path is a delete: `mv`/`cp`/`ln -f`/
+`install`/`ditto` onto it (not `-n`), `>`/`>|`/`&>` onto it, `tee` without `-a`, `truncate`,
+`dd of=`, `sed -i`, `rsync` onto it without `--ignore-existing`; and `git stash --all` anywhere.
+H4: a scratch job whose lease is younger than anything in it is not allowed.
+
 Data paths: every path at or under a live register row on the Mac or the drive, the data root
 (~/agent/data), the drive (/Volumes/Research), a worktree's `.claude/`, and any `data/` folder in  (public-text: ok)
 a checkout under the repo parents. A target that contains a data path counts too (`rm -r ~/agent`  (public-text: ok)
@@ -23,13 +33,15 @@ holds the data root). A target that cannot be resolved (a variable, a substituti
 
 Allowed, and nothing else: `rm` inside a scratch root (~/agent/scratch, a worktree's  (public-text: ok)
 `.claude/scratch/` with the root marker) when the job folder holds a lease file and no register
-row lies beneath; and `rm -r` of a build folder (node_modules, .venv, __pycache__, dist, build)
-outside the data root, the drive and registered paths.
+row lies beneath. A build folder (node_modules, .venv, __pycache__, dist, build) has no allow
+list of its own: off a data path `rm` passes anyway, and on one it blocks like any other
+target (V4-H2; Lodewijk, 2026-12-08: data-path protection wins).
 
 Honest limit: it matches command shapes. A script that calls shutil.rmtree, and the app's
 buttons, are not seen (hence M1 and M1b).
 """
 import csv
+import json
 import os
 import re
 import shlex
@@ -38,11 +50,19 @@ import sys
 LEASE_FILE = ".custody-lease"
 ROOT_MARKER = ".custody-scratch-root"
 DRIVE = "/Volumes/Research"
-BUILD_DIRS = {"node_modules", ".venv", "__pycache__", "dist", "build"}
 WRAPPERS = {"sudo", "doas", "env", "time", "nohup", "command", "exec", "builtin", "nice", "ionice",
             "stdbuf", "setsid", "timeout", "caffeinate", "gtimeout"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", "|&", ";;"}
+RESERVED = {"{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "fi", "done"}   # V4-H1
+RM_WORDS = {"rm", "unlink", "grm", "gunlink"}                                                    # V4-H1
+# Wrapper options that take a value (V4-H1: `exec -a NAME rm`, `sudo -u USER rm`, ...).
+WRAPPER_ARGS = {"exec": {"-a"}, "env": {"-u", "-C", "-P"}, "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"},
+                "doas": {"-u", "-C"}, "nice": {"-n"}, "timeout": {"-s", "-k"}, "gtimeout": {"-s", "-k"},
+                "ionice": {"-c", "-n", "-p"}, "stdbuf": {"-i", "-o", "-e"}}
+TRUNCATING = {">", ">|", "&>"}     # redirections that empty their target (V4-H3); kept with their target
+KEPT_REDIRS = TRUNCATING | {"<<<"}
+SCRATCH_WALK_LIMIT = 20000
 ERASE_DISKUTIL = re.compile(r"^(erase\w*|zerodisk|randomdisk|securerase|secureerase|reformat|partitiondisk)$", re.I)
 APFS_DELETE = re.compile(r"^(delete\w*|erase\w*)$", re.I)
 DEVICE = re.compile(r"(^|/)(r?disk\d+(s\d+)*)$")
@@ -153,6 +173,37 @@ def data_path(ctx, path):
     return None
 
 
+def scratch_job(ctx, path):
+    root = scratch_root(ctx, path)
+    return os.path.join(root, os.path.relpath(path, root).split(os.sep)[0]) if root else None
+
+
+def planted_lease(job):
+    """What in the job folder is older than its lease, or None (V4-H4; the rule of custody.py
+    gate_temporary: a lease added to an existing folder does not make it temporary)."""
+    try:
+        with open(os.path.join(job, LEASE_FILE)) as f:
+            created = float(json.load(f)["created"]) - 2.0
+    except (OSError, ValueError, KeyError, TypeError):
+        return "the lease file (unreadable, or no created time)"
+    seen = 0
+    for d, dirs, files in os.walk(job, followlinks=False):
+        for n in [""] + dirs + files:
+            if n == LEASE_FILE and d == job:
+                continue
+            seen += 1
+            if seen > SCRATCH_WALK_LIMIT:
+                return "more than %d entries, not checked" % SCRATCH_WALK_LIMIT
+            q = os.path.join(d, n) if n else d
+            try:
+                st = os.lstat(q)
+            except OSError:
+                continue
+            if min(getattr(st, "st_birthtime", st.st_mtime), st.st_mtime) < created:
+                return q
+    return None
+
+
 def allowed_scratch(ctx, path):
     root = scratch_root(ctx, path)
     if not root or not os.path.isfile(os.path.join(root, ROOT_MARKER)):
@@ -160,15 +211,9 @@ def allowed_scratch(ctx, path):
     job = os.path.join(root, os.path.relpath(path, root).split(os.sep)[0])
     if not os.path.isfile(os.path.join(job, LEASE_FILE)):
         return False
+    if planted_lease(job):
+        return False
     return not any(under(r["path"], job) for r in (ctx.rows() or []))
-
-
-def allowed_build(ctx, path):
-    if path is UNRESOLVED or os.path.basename(path) not in BUILD_DIRS:
-        return False
-    if any(overlaps(path, r["path"]) for r in (ctx.rows() or [])):
-        return False
-    return not (overlaps(path, ctx.data_root) or overlaps(path, ctx.drive))
 
 
 def newlines_to_separators(text):
@@ -201,8 +246,10 @@ def newlines_to_separators(text):
     return "".join(out)
 
 
-def segments(command):
-    """Simple commands as token lists; None when the command cannot be parsed."""
+def segments_ops(command):
+    """Simple commands as (tokens, separator before it); None when the command cannot be parsed.
+    Truncating redirections and herestrings stay in the tokens with their target (V4-H1, H3);
+    other redirections are dropped with their target."""
     text = newlines_to_separators(_HEREDOC.sub(" ", command))
     try:
         lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
@@ -211,35 +258,70 @@ def segments(command):
         tokens = list(lex)
     except ValueError:
         return None
-    out, cur, skip = [], [], False
+    out, cur, skip, sep = [], [], False, None
     for t in tokens:
         if skip:
             skip = False
             continue
         if t in SEPARATORS:
             if cur:
-                out.append(cur)
-            cur = []
+                out.append((cur, sep))
+            cur, sep = [], t
+        elif t in KEPT_REDIRS:
+            cur.append(t)
         elif t and set(t) <= set("<>&"):
-            skip = True                      # a redirection and its target
+            skip = True                      # another redirection and its target
         else:
             cur.append(t)
     if cur:
-        out.append(cur)
+        out.append((cur, sep))
     return out
 
 
+def segments(command):
+    """Simple commands as token lists; None when the command cannot be parsed."""
+    segs = segments_ops(command)
+    return None if segs is None else [w for w, _ in segs]
+
+
+def split_redirs(words):
+    """(words without kept redirections, [(operator, target)])."""
+    out, redirs, i = [], [], 0
+    while i < len(words):
+        if words[i] in KEPT_REDIRS:
+            if i + 1 < len(words):
+                redirs.append((words[i], words[i + 1]))
+            i += 2
+        else:
+            out.append(words[i])
+            i += 1
+    return out, redirs
+
+
 def strip_wrappers(words):
-    i = 0
+    words, i = list(words), 0
     while i < len(words):
         w = words[i]
         base = w.rsplit("/", 1)[-1]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+        if w in RESERVED or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
             i += 1
         elif base in WRAPPERS:
+            takes = WRAPPER_ARGS.get(base, set())
             i += 1
             while i < len(words) and (words[i].startswith("-") or re.match(r"^\d+(\.\d+)?[smhd]?$", words[i])):
-                i += 1
+                a = words[i]
+                split = None
+                if base == "env" and a in ("-S", "--split-string") and i + 1 < len(words):
+                    split, n = words[i + 1], 2
+                elif base == "env" and (a.startswith("-S") or a.startswith("--split-string=")):
+                    split, n = a[2:] if a.startswith("-S") else a.split("=", 1)[1], 1
+                if split is not None:             # V4-H1: env -S 'rm -rf X' is rm -rf X
+                    try:
+                        words[i:i + n] = shlex.split(split)
+                    except ValueError:
+                        words[i:i + n] = [split]
+                    break
+                i += 2 if a in takes else 1
         else:
             break
     return words[i:]
@@ -261,6 +343,42 @@ class Judge:
     def __init__(self, ctx, cwd):
         self.ctx, self.cwd = ctx, cwd
         self.shape = False
+        self.rm_vars = set()
+
+    def overwrite(self, what, tokens):
+        """Writing over an existing file or folder on a data path is a delete (V4-H3). A target that
+        does not exist yet is a new file, not an overwrite; an unresolved one is not judged."""
+        for t in tokens:
+            p = self.res(t)
+            if p is UNRESOLVED or not os.path.lexists(p):
+                continue
+            why = self.on_data(what, [p])
+            if why:
+                self.shape = True
+                return why
+        return None
+
+    def landing(self, srcs, dst):
+        """Where sources copied or moved to dst end up."""
+        d = self.res(dst)
+        if d is UNRESOLVED:
+            return []
+        if os.path.isdir(d) and not os.path.islink(d):
+            return [os.path.join(d, os.path.basename(s.rstrip("/"))) for s in srcs]
+        return [d]
+
+    def piped_shell(self, words, prev, depth):
+        """A shell reading its script from a pipe (V4-H1): judge an echo or printf upstream; an
+        upstream the hook cannot read is treated as a delete."""
+        if prev:
+            up = strip_wrappers(split_redirs(prev)[0])
+            cmd = up[0].rsplit("/", 1)[-1] if up else ""
+            if cmd == "echo":
+                return self.judge(" ".join(a for a in up[1:] if a not in ("-n", "-e", "-E")), depth=depth + 1)
+            if cmd == "printf" and len(up) > 1:
+                return self.judge(up[1].replace("\\n", "\n") + " " + " ".join(up[2:]), depth=depth + 1)
+        self.shape = True
+        return "%s reads a script from a pipe the hook cannot see; treated as a delete" % words[0]
 
     def res(self, tok):
         if self.cwd is UNRESOLVED:     # after a cd the hook cannot follow, relative targets are unknown
@@ -295,17 +413,17 @@ class Judge:
                     return "heredoc run by %s: %s" % (words[0], why)
         return None
 
-    def on_data(self, what, tokens, allow_build=False):
+    def on_data(self, what, tokens):
         if not tokens:
             return "%s with no target it can see; treated as data" % what
         for t in tokens:
             p = self.res(t)
-            if allow_build and allowed_build(self.ctx, p):
-                continue
             if p is not UNRESOLVED and scratch_root(self.ctx, p):
                 if not allowed_scratch(self.ctx, p):
+                    job = scratch_job(self.ctx, p)
+                    old = planted_lease(job) if job and os.path.isfile(os.path.join(job, LEASE_FILE)) else None
                     return "%s on %s: scratch job without the root marker or a lease file, or with a " \
-                           "register row beneath" % (what, t)
+                           "register row beneath%s" % (what, t, "; %s is older than its lease (V4-H4)" % old if old else "")
                 continue
             why = data_path(self.ctx, p)
             if why:
@@ -323,36 +441,92 @@ class Judge:
             why = self.heredoc_shells(command, depth)
             if why:
                 return why
-        every = [t for s in segs for t in s]
-        for seg in segs:
+        every = [t for s in segs for t in s if t not in KEPT_REDIRS]
+        prev = None
+        for seg, sep in segments_ops(command):
+            seg, redirs = split_redirs(seg)
+            for w in seg:                       # V4-H1: r=rm; $r -rf X
+                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", w)
+                if not m:
+                    break
+                if m.group(2).rsplit("/", 1)[-1] in RM_WORDS:
+                    self.rm_vars.add(m.group(1))
+            for op, target in redirs:           # V4-H3: > onto existing data
+                if op in TRUNCATING:
+                    why = self.overwrite("redirection %s" % op, [target])
+                    if why:
+                        return why
             words = strip_wrappers(seg)
+            here = [t for op, t in redirs if op == "<<<"]
             if words and words[0].rsplit("/", 1)[-1] in ("cd", "pushd", "popd"):
                 self.change_dir(words)
+            elif words and words[0].rsplit("/", 1)[-1] in SHELLS and depth < 5 and not self.shell_c(words[1:]):
+                script = [a for a in words[1:] if not a.startswith(("-", "+"))]
+                if here:                        # V4-H1: bash <<< 'rm -rf X'
+                    why = self.judge(here[0], depth=depth + 1)
+                elif sep in ("|", "|&") and not script:
+                    why = self.piped_shell(words, prev, depth)
+                else:
+                    why = None
+                if why:
+                    return why
+            else:
+                why = self.simple(words, every, depth)
+                if why:
+                    return why
+            prev = seg
+        return None
+
+    @staticmethod
+    def shell_c(args):
+        """The command string of `sh -c`, including option clusters such as -ec (V4-H1), or None."""
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-o", "+o", "-O", "+O"):
+                i += 2
                 continue
-            why = self.simple(words, every, depth)
-            if why:
-                return why
+            if a == "-c" or re.match(r"^-[A-Za-z]*c[A-Za-z]*$", a):
+                rest = [x for x in args[i + 1:] if not re.match(r"^[-+][A-Za-z]+$", x)]
+                return rest[0] if rest else ""
+            if not a.startswith(("-", "+")):
+                return None
+            i += 1
         return None
 
     def simple(self, w, every, depth):
         if not w:
             return None
-        cmd = w[0].rsplit("/", 1)[-1]
+        first = w[0]
+        if "$" in first or "`" in first or first.startswith("-"):
+            return self.hidden(w)
+        cmd = first.rsplit("/", 1)[-1]
         args = w[1:]
-        if cmd in SHELLS and "-c" in args and depth < 5:
-            i = args.index("-c")
-            return self.judge(args[i + 1], depth=depth + 1) if i + 1 < len(args) else None
+        if cmd in SHELLS and depth < 5:
+            inner = self.shell_c(args)
+            return self.judge(inner, depth=depth + 1) if inner else None
         if cmd == "eval" and depth < 5:
             return self.judge(" ".join(args), depth=depth + 1)
-        if cmd in ("rm", "unlink"):
+        if cmd == "osascript":
+            text = " ".join(args)
+            if "finder" in text.lower() and re.search(r"\b(delete|empty)\b", text, re.I):
+                self.shape = True
+                return self.on_data("osascript Finder delete", re.findall(r'POSIX file "([^"]+)"', text))
+            return None
+        if cmd in RM_WORDS:
             self.shape = True
-            return self.on_data("rm", operands(args), allow_build=True)
+            return self.on_data("rm", operands(args))
         if cmd == "rsync" and any(a.startswith("--delete") or a in ("--del", "--remove-source-files") for a in args):
             self.shape = True
             return self.on_data("rsync --delete", operands(args))
+        if cmd == "rsync":
+            ops = operands(args)
+            if len(ops) < 2 or "--ignore-existing" in args or re.match(r"^[^/]*:", ops[-1]):
+                return None
+            return self.overwrite("rsync onto", [ops[-1]])
         if cmd == "find":
             ex = [i for i, a in enumerate(args) if a in ("-exec", "-execdir", "-ok", "-okdir")]
-            deleting = "-delete" in args or any(i + 1 < len(args) and args[i + 1].rsplit("/", 1)[-1] in ("rm", "unlink")
+            deleting = "-delete" in args or any(i + 1 < len(args) and args[i + 1].rsplit("/", 1)[-1] in RM_WORDS
                                                 for i in ex)
             for i in ex:                       # V1-A6: -exec sh -c '... rm ...'
                 if (i + 3 < len(args) and args[i + 1].rsplit("/", 1)[-1] in SHELLS and args[i + 2] == "-c"
@@ -362,15 +536,26 @@ class Judge:
                     deleting = deleting or inner.shape
             if deleting:
                 self.shape = True
-                starts = []
-                for a in args:
+                starts, i = [], 0
+                while i < len(args) and args[i] in ("-L", "-H", "-P", "-E", "-X", "-d", "-s", "-x", "-f"):
+                    if args[i] == "-f" and i + 1 < len(args):     # V4-H1: options before the start path
+                        starts.append(args[i + 1])
+                        i += 1
+                    i += 1
+                for a in args[i:]:
                     if a.startswith("-") or a in ("(", "!"):
                         break
                     starts.append(a)
                 return self.on_data("find -delete/-exec rm", starts or ["."])
             return None
         if cmd == "xargs":
-            if any(a.rsplit("/", 1)[-1] in ("rm", "unlink") for a in args):   # V1-A4: any option form
+            shell = [i for i, a in enumerate(args) if a.rsplit("/", 1)[-1] in SHELLS]
+            removes = False
+            if shell and depth < 5:              # V4-H1: xargs sh -c 'rm -rf "$@"'
+                inner = Judge(self.ctx, self.cwd)
+                inner.judge(" ".join(shlex.quote(a) for a in args[shell[0]:]), depth=depth + 1)
+                removes = inner.shape
+            if removes or any(a.rsplit("/", 1)[-1] in RM_WORDS for a in args):   # V1-A4: any option form
                 self.shape = True
                 paths = [t for t in every if t.startswith(("/", "~", "./", "../")) or "/" in t]
                 return self.on_data("xargs rm", paths)
@@ -384,6 +569,10 @@ class Judge:
             why = self.on_data("mv out of", srcs)
             if why:
                 return why
+            if not self.no_clobber(args):
+                why = self.overwrite("mv onto", self.landing(srcs, ops[-1]))
+                if why:
+                    return why
             if dst is UNRESOLVED or scratch_root(self.ctx, dst) or any(
                     under(dst, r) for r in [self.ctx.mac_scratch] + ([self.ctx.scratch_volume] if self.ctx.scratch_volume else [])):
                 for s in srcs:
@@ -391,6 +580,28 @@ class Judge:
                     if sp is UNRESOLVED or not scratch_root(self.ctx, sp):
                         return "mv from outside into a scratch root: %s -> %s" % (s, ops[-1])
             return None
+        if cmd in ("cp", "gcp", "ln", "install", "ditto"):
+            ops = operands(args)
+            forced = any(a.startswith("-") and not a.startswith("--") and "f" in a for a in args)
+            if len(ops) < 2 or (cmd == "ln" and not forced) or (cmd != "ln" and self.no_clobber(args)):
+                return None
+            return self.overwrite("%s onto" % cmd, self.landing(ops[:-1], ops[-1]))
+        if cmd == "tee":
+            if any(a in ("-a", "--append") for a in args):
+                return None
+            return self.overwrite("tee onto", operands(args))
+        if cmd == "truncate":
+            files, i = [], 0
+            while i < len(args):
+                if args[i] in ("-s", "-r"):
+                    i += 2
+                    continue
+                if not args[i].startswith("-"):
+                    files.append(args[i])
+                i += 1
+            return self.overwrite("truncate", files)
+        if cmd in ("sed", "gsed") and any(a.startswith("-i") or a.startswith("--in-place") for a in args):
+            return self.overwrite("sed -i", self.sed_files(args))
         if cmd == "chflags":
             self.shape = True
             ops = operands(args)
@@ -401,6 +612,9 @@ class Judge:
                                                 for a in sub[1:]):
                 self.shape = True
                 return "git clean deletes ignored and untracked files in a worktree"
+            if sub[:1] == ["stash"] and any(a in ("-a", "--all") for a in sub[1:]):
+                self.shape = True
+                return "git stash --all moves ignored files (a worktree's .claude/) into a stash (V4-H3)"
             if sub[:2] == ["worktree", "remove"] or sub[:2] == ["worktree", "prune"]:
                 self.shape = True
                 return "git worktree %s: worktrees are removed only by worktree_retire.py (T14)" % sub[1]
@@ -418,6 +632,8 @@ class Judge:
         if cmd == "dd" and any(a.startswith("of=/dev/") for a in args):
             self.shape = True
             return "dd onto a device: erase shape (M1)"
+        if cmd == "dd":
+            return self.overwrite("dd of=", [a[3:] for a in args if a.startswith("of=")])
         if cmd == "hdiutil":
             for a in args:
                 if DEVICE.search(a) or under(self.res(a) if not a.startswith("-") else "/-", self.ctx.drive):
@@ -425,6 +641,43 @@ class Judge:
                     return "hdiutil on the drive or a disk device: erase shape (M1)"
             return None
         return None
+
+    def hidden(self, w):
+        """A command word built from a variable or a substitution (V4-H1): a variable known to hold
+        rm is rm; otherwise any operand on a data path blocks."""
+        m = re.match(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$", w[0])
+        if m and m.group(1) in self.rm_vars:
+            self.shape = True
+            return self.on_data("rm (through $%s)" % m.group(1), operands(w[1:]))
+        for t in operands(w[1:]):
+            p = self.res(t)
+            if p is UNRESOLVED:
+                continue
+            why = self.on_data("hidden command %s" % w[0], [t])
+            if why:
+                self.shape = True
+                return why
+        return None
+
+    @staticmethod
+    def no_clobber(args):
+        return any(a == "--no-clobber" or (a.startswith("-") and not a.startswith("--") and "n" in a) for a in args)
+
+    @staticmethod
+    def sed_files(args):
+        files, script_given, i = [], False, 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-e", "-f", "--expression", "--file"):
+                script_given, i = True, i + 2
+                continue
+            if a == "-i" and i + 1 < len(args) and (args[i + 1] == "" or args[i + 1].startswith(".")):
+                i += 2                            # BSD sed: -i SUFFIX
+                continue
+            if not a.startswith("-"):
+                files.append(a)
+            i += 1
+        return files if script_given else files[1:]
 
     @staticmethod
     def git_sub(args):
