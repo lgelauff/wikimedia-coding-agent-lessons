@@ -14,6 +14,9 @@ before the first is written. A file it replaces is kept beside it as <name>.prev
 recorded in /usr/local/bin/.storage_root_install.json, which --restore undoes. It runs nothing it
 copies. Standard library only.
 
+First, before anything is written, it checks that /, /usr and /usr/local are root-owned and
+closed to group and others, and makes /usr/local/custody as root:wheel 0755 (an existing one must
+already be that, never a symlink; AST-01 round 4). It never touches /usr/local/var.
 Then, before anything can delete (the user part loads the daily job; D52), it runs the tier
 snapshot: `/usr/bin/python3 -I /usr/local/bin/custody.py snapshot`, which seeds the root-owned
 notes/data-locations/custody/root/tiers.jsonl from today's register. The run must exit 0 and
@@ -40,6 +43,8 @@ import sys
 BIN = "/usr/local/bin"
 STATE = ".storage_root_install.json"
 OWNER = "root:wheel"
+BIN_PARENT = "/usr/local"
+CUSTODY_DIR = "/usr/local/custody"    # custody.py's root-written records (AST-01 round 4, V4 P2/P3)
 SNAPSHOT_LINE = re.compile(r"^tier snapshot: \d+ dataset\(s\) added", re.M)
 
 
@@ -114,6 +119,29 @@ def install(manifest_path, digest, root):
     return state
 
 
+def prepare_custody(root):
+    """Before anything is installed: /, /usr and /usr/local must be root-owned and closed to group
+    and others; then /usr/local/custody is made root:wheel 0755, or an existing one must already be
+    that (never a symlink). /usr/local/var is never touched. In the rehearsal the owner is the
+    rehearsing user."""
+    want = 0 if not root else os.getuid()
+    for d in (root + "/", root + "/usr", root + BIN_PARENT):
+        why = dir_problem(d, want)
+        if why:
+            raise Refused("%s; nothing installed" % why)
+    d = root + CUSTODY_DIR
+    if not os.path.lexists(d):
+        os.mkdir(d, 0o755)
+        if os.geteuid() == 0:
+            os.chown(d, 0, grp.getgrnam("wheel").gr_gid)
+        os.chmod(d, 0o755)
+    why = dir_problem(d, want)
+    if why:
+        raise Refused("%s; nothing installed" % why)
+    print("custody folder %s: %s 0755" % (d, OWNER if not root else "rehearsal owner"))
+    return d
+
+
 def run_snapshot(root):
     """`custody.py snapshot` from the file just installed (D52), as root in a real install."""
     try:
@@ -124,19 +152,26 @@ def run_snapshot(root):
         return 127, str(e)
 
 
-def root_state_problem(d, want_uid=0):
-    """Why custody.py would not trust the root-owned state folder d, or None (Builder A's install note 2)."""
+def dir_problem(d, want_uid):
+    """Why d is not a folder owned by want_uid and closed to group and others, or None."""
     try:
         st = os.lstat(d)
     except OSError as e:
         return "cannot read %s: %s" % (d, e)
+    if stat.S_ISLNK(st.st_mode):
+        return "%s is a symlink" % d
     if not stat.S_ISDIR(st.st_mode):
-        return "%s is not a folder (a symlink or a file)" % d
+        return "%s is not a folder" % d
     if st.st_uid != want_uid:
         return "%s: owner uid %d, not %d" % (d, st.st_uid, want_uid)
     if st.st_mode & 0o022:
         return "%s is writable by group or others (mode %o)" % (d, st.st_mode & 0o777)
     return None
+
+
+def root_state_problem(d, want_uid=0):
+    """Why custody.py would not trust the root-owned state folder d, or None (Builder A's install note 2)."""
+    return dir_problem(d, want_uid)
 
 
 def caller_root_state():
@@ -210,6 +245,7 @@ def main(argv):
         if argv[0] == "--restore":
             restore(root)
         else:
+            prepare_custody(root)
             install(manifest or caller_manifest(), argv[0], root)
             after_install(root, None if no_snapshot else run_snapshot, check_state=not root)
     except (Refused, OSError, KeyError, ValueError) as e:

@@ -190,6 +190,63 @@ class TestRootPart(Base):
         os.chmod(str(d), 0o775)
         self.assertIn("writable", mod.root_state_problem(str(d), want_uid=os.getuid()) or "")
 
+    # AST-01 round 4 (V4 P2/P3): /usr/local/custody, root:wheel 0755, made before the snapshot.
+    def custody_dir(self):
+        return self.root / "usr/local/custody"
+
+    def test_P3_the_custody_folder_is_made_before_the_snapshot(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.custody_dir()
+        self.assertTrue(d.is_dir() and not d.is_symlink())
+        self.assertEqual(oct(d.stat().st_mode & 0o777), "0o755")
+        self.assertLess(r.stdout.index("custody folder"), r.stdout.index("tier snapshot"))
+
+    def test_P3_an_existing_custody_symlink_is_refused(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        self.custody_dir().symlink_to(elsewhere)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symlink", r.stderr)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_P3_an_existing_custody_folder_writable_by_others_is_refused(self):
+        self.custody_dir().mkdir()
+        os.chmod(str(self.custody_dir()), 0o775)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("writable", r.stderr)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_P3_an_existing_custody_folder_not_owned_by_root_is_refused(self):
+        mod = load(self.ROOT, "root_install_p3_%d" % abs(hash(str(self.ROOT))))
+        self.custody_dir().mkdir()
+        os.chmod(str(self.custody_dir()), 0o755)
+        self.assertTrue(hasattr(mod, "dir_problem"), "no owner check for the custody folder")
+        self.assertIsNone(mod.dir_problem(str(self.custody_dir()), os.getuid()))
+        self.assertIn("owner", mod.dir_problem(str(self.custody_dir()), 0) or "")
+
+    def test_P3_usr_local_or_usr_writable_by_others_is_refused(self):
+        for d in ("usr/local", "usr"):
+            os.chmod(str(self.root / d), 0o775)
+            r = self.install()
+            self.assertNotEqual(r.returncode, 0, d)
+            self.assertIn("writable", r.stderr)
+            self.assertFalse(self.bin("custody.py").exists())
+            self.assertFalse(self.custody_dir().exists())
+            os.chmod(str(self.root / d), 0o755)
+
+    def test_P3_usr_local_var_is_never_touched(self):
+        # Conformance: on this Mac /usr/local/var is uid 501, group admin, 0775; the installer leaves it.
+        var = self.root / "usr/local/var"
+        var.mkdir()
+        (var / "keep.txt").write_text("x")
+        os.chmod(str(var), 0o775)
+        before = (var.stat().st_mode, var.stat().st_uid, sorted(os.listdir(str(var))))
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual((var.stat().st_mode, var.stat().st_uid, sorted(os.listdir(str(var)))), before)
+
     def test_root_bare_invocation_is_refused(self):
         self.assertEqual(self.root_run().returncode, 2)
 
@@ -295,6 +352,18 @@ ROOT_MUTANTS = [
      "        if code != 0 or not SNAPSHOT_LINE.search(out):", "        if code != 0:"),
     ("TestRootPart.test_D52_the_root_state_folder_must_be_root_owned_and_closed_to_others",
      "    if st.st_mode & 0o022:", "    if False:"),
+    ("TestRootPart.test_P3_the_custody_folder_is_made_before_the_snapshot",
+     "        os.mkdir(d, 0o755)", "        pass"),
+    ("TestRootPart.test_P3_an_existing_custody_symlink_is_refused",
+     "    if stat.S_ISLNK(st.st_mode):", "    if False:"),
+    ("TestRootPart.test_P3_an_existing_custody_folder_writable_by_others_is_refused",
+     "    if st.st_mode & 0o022:\n        return \"%s is writable", "    if False:\n        return \"%s is writable"),
+    ("TestRootPart.test_P3_an_existing_custody_folder_not_owned_by_root_is_refused",
+     "    if st.st_uid != want_uid:\n        return \"%s: owner", "    if False:\n        return \"%s: owner"),
+    ("TestRootPart.test_P3_usr_local_or_usr_writable_by_others_is_refused",
+     "    for d in (root + \"/\", root + \"/usr\", root + BIN_PARENT):", "    for d in ():"),
+    ("TestRootPart.test_P3_usr_local_var_is_never_touched",
+     "    return d\n\n\ndef run_snapshot", "    os.chmod(root + \"/usr/local/var\", 0o755) if os.path.isdir(root + \"/usr/local/var\") else None\n    return d\n\n\ndef run_snapshot"),
     ("TestRootPart.test_V5_root_a_second_install_over_an_uncleared_one_is_refused",
      "    if os.path.lexists(state_p):\n        raise", "    if False:\n        raise"),
 ]
