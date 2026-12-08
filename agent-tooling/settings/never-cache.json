@@ -1,0 +1,8 @@
+{
+  "_about": "Never a dependency cache, whatever folder holds it: worktree_retire keeps such a file and the worktree with it (Lodewijk, 2026-12-08, 'go' in AAA-00's chat on the R4/W1 design). Checked before the package records. Folder names are matched against every folder in the path (globs allowed); types against the end of the file name. Directors add their project folder names before switch-on; every change goes through review.",
+  "folders": ["data", "output*", "out", "results", "figures", "notebooks", "runs", "reports", "exports",
+              ".claude", "snapshots"],
+  "types": [".parquet", ".csv", ".tsv", ".jsonl", ".json.gz", ".gz", ".zst", ".sqlite", ".db", ".npz", ".pkl",
+            ".feather", ".xlsx", ".pdf", ".png"],
+  "max_file_bytes": 50000000
+}

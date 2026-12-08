@@ -35,6 +35,7 @@ def load(path, name):
 
 
 retire_mod = load(SCRIPT, "worktree_retire_under_test")
+REPO_NEVER = str(HERE.parent.parent / "settings" / "never-cache.json")
 
 
 def write(path, data):
@@ -72,8 +73,27 @@ class Base(unittest.TestCase):
             self.checks.append(wt)
             return 0, "PASS"
         base = dict(check=check, cwd=lambda: self.tmp)
+        if hasattr(self.R.Cfg(self.home), "never_cache"):      # D53; absent in older versions
+            base.update(never_cache=self.installed_never(), never_owner=os.getuid())
         base.update(kw)
         return self.R.Cfg(self.home, **base)
+
+    def installed_never(self, source=None):
+        """A stand-in for /usr/local/bin/never-cache.json, copied ("installed") from the repo copy."""
+        p = os.path.join(self.tmp, "usr-local-bin", "never-cache.json")
+        if not os.path.exists(p) or source:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            shutil.copyfile(source or REPO_NEVER, p)
+            os.chmod(p, 0o644)
+        return p
+
+    def left(self):
+        """leftovers() as {path: reason}; also for the pre-D53 signature leftovers(wt) -> [paths],
+        so each D53 test can be shown red by assertion on the older code."""
+        try:
+            return self.R.leftovers(self.cfg, self.wt)
+        except TypeError:
+            return {p: "(old code: no reason)" for p in self.R.leftovers(self.wt)}
 
     def tearDown(self):
         subprocess.run(["/usr/bin/chflags", "-R", "nouchg", self.tmp], capture_output=True)
@@ -167,28 +187,144 @@ class TestStep7b(Base):
                 "node_modules/out.csv", "results/uv-cache/run.parquet", "venv-results/summary.md")
         for rel in rels:
             write(os.path.join(self.wt, rel), b"a,b\n")
-        left = self.R.leftovers(self.wt)
+        left = self.left()
         for rel in rels:
             self.assertIn(rel, left)
         with self.assertRaises(self.R.Refused):
             self.retire()
         self.assertTrue(os.path.isfile(os.path.join(self.wt, "venv-results", "table.parquet")))
 
-    def test_V4W1_a_real_dependency_cache_does_not_keep_the_worktree(self):
-        self.exclude(".venv/", "__pycache__/", "uv-cache/")
-        write(os.path.join(self.wt, ".venv", "pyvenv.cfg"), b"home = /usr/bin\n")
-        write(os.path.join(self.wt, ".venv", "bin", "activate"), b"x")
-        write(os.path.join(self.wt, ".venv", "lib", "python3.9", "site-packages", "pkg", "__init__.py"), b"x")
-        write(os.path.join(self.wt, "web", "package.json"), b"{}")
-        git(self.wt, "add", "web/package.json")
-        git(self.wt, "commit", "-q", "-m", "pkg")
-        write(os.path.join(self.wt, "web", "node_modules", "left-pad", "index.js"), b"x")
-        write(os.path.join(self.wt, "web", "node_modules", "left-pad", "package.json"), b"{}")
+    # Lodewijk, 2026-12-08 ("go", AAA-00 chat): a never-cache list first, then the package records.
+    def venv(self, name=".venv", extra=(), unlisted=()):
+        """A venv as pip leaves it: every file under site-packages is in a dist-info RECORD."""
+        top = os.path.join(self.wt, name)
+        write(os.path.join(top, "pyvenv.cfg"), b"home = /usr/bin\n")
+        write(os.path.join(top, "bin", "python3"), b"x")
+        sp = os.path.join(top, "lib", "python3.9", "site-packages")
+        listed = ["pkg/__init__.py", "pkg-1.0.dist-info/METADATA"] + list(extra)
+        for rel in listed + list(unlisted):
+            write(os.path.normpath(os.path.join(sp, rel)), b"x")
+        write(os.path.join(sp, "pkg-1.0.dist-info", "RECORD"), "".join(
+            "%s,sha256=x,1\n" % r for r in listed + ["pkg-1.0.dist-info/RECORD"]).encode())
+        write(os.path.join(sp, "pkg", "__pycache__", "__init__.cpython-39.pyc"), b"x")
+        return sp
+
+    def test_D53_5_a_fully_recorded_cache_is_dropped(self):
+        self.exclude(".venv/", "node_modules/", "__pycache__/")
+        self.venv(extra=["../../../etc/jupyter/x.json"])          # pip may install outside lib/
+        write(os.path.join(self.wt, "node_modules", ".package-lock.json"),
+              json.dumps({"packages": {"node_modules/left-pad": {}, "node_modules/@s/p": {}}}).encode())
+        write(os.path.join(self.wt, "node_modules", "left-pad", "index.js"), b"x")
+        write(os.path.join(self.wt, "node_modules", "@s", "p", "index.js"), b"x")
         write(os.path.join(self.wt, "src", "__pycache__", "m.cpython-39.pyc"), b"x")
-        write(os.path.join(self.wt, "uv-cache", "CACHEDIR.TAG"), b"Signature: 8a477f597d28d172789f06886806bc55")
-        write(os.path.join(self.wt, "uv-cache", "wheels", "w.whl"), b"x")
+        self.assertEqual(self.left(), {})
         self.retire()
         self.assertFalse(os.path.exists(self.wt))
+
+    def test_D53_1_a_data_folder_with_a_planted_package_json_or_pyvenv_cfg_is_kept(self):
+        self.exclude("venv/", "node_modules/")
+        write(os.path.join(self.wt, "venv", "pyvenv.cfg"), b"home = /usr/bin\n")     # planted
+        write(os.path.join(self.wt, "venv", "lib", "notes.md"), b"x")
+        write(os.path.join(self.wt, "package.json"), b"{}")
+        write(os.path.join(self.wt, "node_modules", "x", "package.json"), b"{}")
+        write(os.path.join(self.wt, "node_modules", "x", "draft.md"), b"x")
+        left = self.left()
+        self.assertIn("venv/lib/notes.md", left)
+        self.assertIn("node_modules/x/draft.md", left)
+        self.assertRefused("ignored leftover")
+
+    def test_V4N_never_cache_files_inside_a_real_venv_are_kept(self):
+        self.exclude(".venv/")
+        self.venv(extra=["pkg/data.csv", "pkg/figure.png", "results/x.py"])
+        left = self.left()
+        for rel, why in (("pkg/data.csv", "type"), ("pkg/figure.png", "type"), ("results/x.py", "folder")):
+            key = ".venv/lib/python3.9/site-packages/" + rel
+            self.assertIn(key, left)
+            self.assertIn(why, left[key])
+        self.assertRefused("ignored leftover")
+
+    def test_D53_2_a_node_modules_folder_with_one_unrecorded_file_is_kept(self):
+        self.exclude("node_modules/")
+        write(os.path.join(self.wt, "package.json"), b"{}")
+        write(os.path.join(self.wt, "node_modules", ".package-lock.json"),
+              json.dumps({"packages": {"node_modules/left-pad": {}}}).encode())
+        write(os.path.join(self.wt, "node_modules", "left-pad", "package.json"), b"{}")
+        write(os.path.join(self.wt, "node_modules", "left-pad", "index.js"), b"x")
+        write(os.path.join(self.wt, "node_modules", "stray.md"), b"x")             # recorded by nothing
+        self.assertIn("node_modules/stray.md", self.left())
+        self.assertRefused("ignored leftover")
+
+    def test_V4N_a_planted_package_folder_not_in_the_lock_is_kept(self):
+        # Beside D53_2, which is a conformance test (green on the older code too): this case the
+        # older marker rule accepted as a cache.
+        self.exclude("node_modules/")
+        write(os.path.join(self.wt, "package.json"), b"{}")
+        write(os.path.join(self.wt, "node_modules", ".package-lock.json"),
+              json.dumps({"packages": {"node_modules/left-pad": {}}}).encode())
+        write(os.path.join(self.wt, "node_modules", "notes", "package.json"), b"{}")   # planted, not in the lock
+        write(os.path.join(self.wt, "node_modules", "notes", "draft.md"), b"x")
+        self.assertIn("node_modules/notes/draft.md", self.left())
+        self.assertRefused("ignored leftover")
+
+    def test_D53_3_a_never_cache_folder_is_kept_whatever_it_holds(self):
+        self.exclude("__pycache__/")
+        write(os.path.join(self.wt, "results", "__pycache__", "m.cpython-39.pyc"), b"x")
+        self.assertIn("results", self.left().get("results/__pycache__/m.cpython-39.pyc", ""))
+        self.assertRefused("ignored leftover")
+
+    def test_D53_4_a_file_over_50MB_inside_a_recorded_cache_keeps_the_folder(self):
+        self.exclude(".venv/")
+        sp = self.venv(extra=["pkg/model.bin"])
+        with open(os.path.join(sp, "pkg", "model.bin"), "wb") as f:
+            f.truncate(51 * 10 ** 6)
+        self.assertIn("50 MB", self.left().get(".venv/lib/python3.9/site-packages/pkg/model.bin", ""))
+        self.assertRefused("ignored leftover")
+
+    def test_D53_the_tool_reads_the_installed_root_owned_list_not_the_repo_copy(self):
+        fresh = self.R.Cfg(self.home)
+        self.assertEqual(getattr(fresh, "never_cache", None), "/usr/local/bin/never-cache.json")
+        self.assertEqual(getattr(fresh, "never_owner", None), 0)
+        self.exclude("results/")
+        write(os.path.join(self.wt, "results", "a.py"), b"x")
+        source = os.path.join(self.tmp, "repo-copy.json")          # stands in for the repo file
+        shutil.copyfile(REPO_NEVER, source)
+        self.installed_never(source)
+        self.assertIn("never-cache folder", self.left()["results/a.py"])
+        edited = json.loads(Path(source).read_text())
+        edited["folders"].remove("results")
+        Path(source).write_text(json.dumps(edited))                 # an agent edits the repo copy
+        self.assertIn("never-cache folder", self.left()["results/a.py"])     # nothing changes
+        self.installed_never(source)                                # until it is reinstalled
+        self.assertNotIn("never-cache folder", self.left()["results/a.py"])
+        os.chmod(self.installed_never(), 0o664)                     # a writable copy is not trusted
+        self.assertRefused("never-cache list")
+
+    def test_V4N_a_path_with_a_live_register_row_is_kept(self):
+        self.exclude(".venv/")
+        sp = self.venv()
+        reg = os.path.join(self.home, "agent", "notes", "data-locations", "DATA-LOCATIONS.tsv")
+        write(reg, ("dataset_id\tpath\tstatus\np/pkg\t%s\tpresent\n" % os.path.join(sp, "pkg")).encode())
+        left = self.left()
+        self.assertIn("register", left.get(".venv/lib/python3.9/site-packages/pkg/__init__.py", ""))
+
+    def test_V4N_node_modules_entries_not_in_the_lock_and_pycache_non_pyc_are_kept(self):
+        self.exclude("node_modules/", "__pycache__/")
+        write(os.path.join(self.wt, "node_modules", ".package-lock.json"),
+              json.dumps({"packages": {"node_modules/left-pad": {}}}).encode())
+        write(os.path.join(self.wt, "node_modules", "left-pad", "index.js"), b"x")
+        write(os.path.join(self.wt, "node_modules", "evil", "index.js"), b"x")
+        write(os.path.join(self.wt, "src", "__pycache__", "notes.txt"), b"x")
+        left = self.left()
+        self.assertEqual(sorted(left), ["node_modules/evil/index.js", "src/__pycache__/notes.txt"])
+
+    def test_V4N_the_never_cache_list_is_one_tracked_file(self):
+        self.assertEqual(getattr(self.R, "REPO_NEVER_CACHE", None), REPO_NEVER)
+        never = json.loads(Path(REPO_NEVER).read_text())
+        for name in ("data", "output*", "results", ".claude", "snapshots"):
+            self.assertIn(name, never["folders"])
+        for ext in (".parquet", ".csv", ".json.gz", ".png", ".pdf"):
+            self.assertIn(ext, never["types"])
+        self.assertEqual(never["max_file_bytes"], 50 * 10 ** 6)
 
     def test_V4R4_a_planted_marker_does_not_make_data_a_cache(self):
         self.exclude("venv/", "node_modules/", ".venv/")
@@ -199,11 +335,11 @@ class TestStep7b(Base):
         write(os.path.join(self.wt, "package.json"), b"{}")
         write(os.path.join(self.wt, "node_modules", "x", "package.json"), b"{}")
         write(os.path.join(self.wt, "node_modules", "x", "interviews.csv"), b"a,b\n")
-        with self.assertRaises(self.R.Refused) as c:
-            self.retire()
+        left = self.left()
         for rel in ("venv/results.csv", ".venv/lib/python3.9/site-packages/interviews.parquet",
                     "node_modules/x/interviews.csv"):
-            self.assertIn(rel, str(c.exception))
+            self.assertIn(rel, left)
+        self.assertRefused("ignored leftover")
 
     def test_V4R2_a_forged_created_time_in_a_scratch_lease_does_not_help(self):
         job = os.path.join(self.wt, ".claude", "scratch", "j1")
@@ -285,13 +421,37 @@ MUTANTS = [
     ("TestStep7b.test_V1A17_a_loose_file_in_scratch_blocks",
      '            out.append(job + " (loose file, no lease)")', "            pass"),
     ("TestStep7b.test_V4W1_data_in_a_folder_named_like_a_cache_keeps_the_worktree",
-     '    parts = rel.split("/")\n', '    return True\n'),
-    ("TestStep7b.test_V4W1_a_real_dependency_cache_does_not_keep_the_worktree",
-     'not e.startswith(".claude/") and not dep_cache(wt, e)]', 'not e.startswith(".claude/")]'),
+     "        if why is None and not caches.accounted(rel):", "        if False:"),
+    ("TestStep7b.test_D53_5_a_fully_recorded_cache_is_dropped",
+     "                                listed.add(", "                                (lambda x: None)("),
+    ("TestStep7b.test_D53_1_a_data_folder_with_a_planted_package_json_or_pyvenv_cfg_is_kept",
+     '            return False\n        if "node_modules" in parts[:-1]:', '            return True\n        if "node_modules" in parts[:-1]:'),
+    ("TestStep7b.test_V4N_never_cache_files_inside_a_real_venv_are_kept",
+     '    if rel.lower().endswith(never["types"]):', "    if False:"),
+    ("TestStep7b.test_D53_4_a_file_over_50MB_inside_a_recorded_cache_keeps_the_folder",
+     '        if os.lstat(full).st_size > never["max_file_bytes"]:', "        if False:"),
+    ("TestStep7b.test_V4N_a_path_with_a_live_register_row_is_kept",
+     "        if under(full, r):", "        if False:"),
+    ("TestStep7b.test_V4N_node_modules_entries_not_in_the_lock_and_pycache_non_pyc_are_kept",
+     '            return len(rest) > (2 if rest[0].startswith("@") else 1) and "node_modules/" + entry in self.lock(nm)',
+     "            return True"),
+    ("TestStep7b.test_D53_2_a_node_modules_folder_with_one_unrecorded_file_is_kept",
+     '            return len(rest) > (2 if rest[0].startswith("@") else 1) and "node_modules/" + entry in self.lock(nm)',
+     "            return True"),
+    ("TestStep7b.test_V4N_a_planted_package_folder_not_in_the_lock_is_kept",
+     '            return len(rest) > (2 if rest[0].startswith("@") else 1) and "node_modules/" + entry in self.lock(nm)',
+     '            return len(rest) > 1'),
+    ("TestStep7b.test_D53_3_a_never_cache_folder_is_kept_whatever_it_holds",
+     "            if fnmatch.fnmatchcase(d, pat):", "            if False:"),
+    ("TestStep7b.test_D53_the_tool_reads_the_installed_root_owned_list_not_the_repo_copy",
+     "        self.never_cache = NEVER_CACHE\n", "        self.never_cache = REPO_NEVER_CACHE\n"),
+    ("TestStep7b.test_V4N_the_never_cache_list_is_one_tracked_file",
+     'REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "never-cache.json")',
+     'REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "other.json")'),
     ("TestStep7b.test_V4W2_a_lease_planted_in_an_older_scratch_job_blocks",
      "        old = older_than(job, created - SLACK)\n", "        old = None\n"),
     ("TestStep7b.test_V4R4_a_planted_marker_does_not_make_data_a_cache",
-     "    if rel.lower().endswith(DATA_EXT):\n        return False", "    if False:\n        return False"),
+     "        if why:\n            left[rel] = why", "        if False:\n            left[rel] = why"),
     ("TestStep7b.test_V4R2_a_forged_created_time_in_a_scratch_lease_does_not_help",
      "        created = lease_created(job)\n", "        created = float(lease[\"created\"])\n"),
     ("TestStep7b.test_T14_a_run_from_inside_the_worktree_is_refused",

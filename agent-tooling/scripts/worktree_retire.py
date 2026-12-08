@@ -21,6 +21,9 @@ so a run from inside the worktree is refused. In order, any refusal keeps the wo
      put back from the copy and checked by hash (A5), and the worktree stays.
 Every run is logged in ~/agent/notes/<repo>/worktree-notes/retire-log.jsonl.  (public-text: ok)
 """
+import csv
+import fnmatch
+import glob
 import hashlib
 import json
 import os
@@ -35,17 +38,14 @@ NOTES_LIMIT = 50 * MB
 KEEP_LEASE = "KEEP"
 LEASE_FILE = ".custody-lease"
 ROOT_MARKER = ".custody-scratch-root"
-VENV_DIRS = ("bin", "lib", "lib64", "include", "share")
-# Never a dependency cache, whatever folder holds it (V4 re-check R4). A real venv that ships such
-# files (a package's sample data) keeps the worktree: remove the venv first, which the hook allows.
-DATA_EXT = (".csv", ".tsv", ".parquet", ".feather", ".arrow", ".pkl", ".pickle", ".jsonl", ".ndjson",
-            ".xlsx", ".xls", ".sqlite", ".sqlite3", ".db", ".h5", ".hdf5", ".npz", ".npy", ".zst", ".bz2",
-            ".xz", ".gz", ".zip", ".tar", ".dta", ".sav", ".rds", ".rdata", ".mat", ".nc", ".pt", ".ckpt",
-            ".safetensors")
 SLACK = 2.0                      # seconds of clock slack for "created after the lease" (as custody.py)
 GIT_HARDENING = ("--no-optional-locks", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
                  "-c", "diff.external=", "-c", "core.pager=cat", "-c", "credential.helper=")
 HERE = os.path.dirname(os.path.abspath(__file__))
+# D53: the tool reads the INSTALLED, root-owned copy, never the repo copy, which agents can write.
+# storage_root_install installs the repo copy there with its hash in the manifest.
+NEVER_CACHE = "/usr/local/bin/never-cache.json"
+REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "never-cache.json")
 
 
 class Refused(Exception):
@@ -72,6 +72,9 @@ class Cfg:
         self.remover = git_remove
         self.now = time.time
         self.cwd = os.getcwd
+        self.register = os.path.join(home, "agent", "notes", "data-locations", "DATA-LOCATIONS.tsv")
+        self.never_cache = NEVER_CACHE
+        self.never_owner = 0
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError("unknown Cfg field %s" % k)
@@ -139,37 +142,130 @@ def waiting_receipts(folder):
         return []
 
 
-def dep_cache(wt, rel):
-    """A file a dependency tool made and can make again. A marker file is only a hint, since an agent
-    can write one (V4 re-check R4), so a file with a data extension is never a cache, and the cache
-    must have its tool's own layout: a .pyc directly in __pycache__/; a file under bin/, lib/,
-    include/ or share/ of a top-level .venv/ or venv/ whose pyvenv.cfg names a home (and that file); a file inside a
-    package folder of node_modules/ that holds its own package.json, with a package.json beside
-    node_modules/; anything in a top-level uv-cache/ holding CACHEDIR.TAG."""
-    if rel.lower().endswith(DATA_EXT):
-        return False
-    parts = rel.split("/")
-    if len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith((".pyc", ".pyo")):
-        return True
-    if parts[0] in (".venv", "venv") and (parts[1:] == ["pyvenv.cfg"] or (len(parts) >= 3 and parts[1] in VENV_DIRS)):
+def load_never(path, owner=0):
+    """The never-cache list (D53), from the installed copy: a regular file owned by `owner` (root)
+    and closed to group and others. Anything else refuses, so the retire keeps the worktree."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Refused("installed never-cache list %s not readable (%s); storage_root_install installs it" % (path, e))
+    with os.fdopen(fd) as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+            raise Refused("never-cache list %s is not a root-owned file closed to others (uid %d, mode %o); "
+                          "reinstall it" % (path, st.st_uid, st.st_mode & 0o777))
         try:
-            with open(os.path.join(wt, parts[0], "pyvenv.cfg")) as f:
-                return any(line.split("=")[0].strip() == "home" for line in f)
-        except (OSError, UnicodeDecodeError):
+            never = json.load(f)
+        except ValueError as e:
+            raise Refused("never-cache list %s is not valid JSON: %s" % (path, e))
+    return {"folders": list(never["folders"]), "types": tuple(t.lower() for t in never["types"]),
+            "max_file_bytes": int(never["max_file_bytes"])}
+
+
+def register_paths(cfg):
+    """Paths of live register rows. An unreadable register keeps every worktree (fails closed)."""
+    try:
+        with open(cfg.register, newline="") as f:
+            return [r["path"] for r in csv.DictReader(f, delimiter="\t")
+                    if r.get("status") != "removed" and os.path.isabs(r.get("path") or "")]
+    except FileNotFoundError:
+        return []
+    except (OSError, KeyError, ValueError, csv.Error) as e:
+        raise Refused("register %s not readable (%s): every leftover counts" % (cfg.register, e))
+
+
+def never_reason(wt, rel, never, regs):
+    """Why rel is never a dependency cache, or None. Checked first (Lodewijk, 2026-12-08)."""
+    parts = rel.split("/")
+    for d in parts[:-1]:
+        for pat in never["folders"]:
+            if fnmatch.fnmatchcase(d, pat):
+                return "never-cache folder %s" % d
+    if rel.lower().endswith(never["types"]):
+        return "never-cache file type"
+    full = os.path.join(wt, rel)
+    try:
+        if os.lstat(full).st_size > never["max_file_bytes"]:
+            return "a file over %d MB" % (never["max_file_bytes"] // MB)
+    except OSError:
+        pass
+    for r in regs:
+        if under(full, r):
+            return "a live register row covers it: %s" % r
+    return None
+
+
+class Caches:
+    """Package records of the worktree's dependency caches. A file is a cache file only when its
+    tool accounts for it: a Python venv's dist-info RECORD (or bin/, or a .pyc in __pycache__),
+    node_modules' .package-lock.json, or a .pyc in __pycache__. A marker alone proves nothing."""
+
+    def __init__(self, wt):
+        self.wt, self._records, self._locks = wt, {}, {}
+
+    def records(self, venv):
+        if venv not in self._records:
+            listed = set()
+            top = os.path.join(self.wt, venv)
+            for rec in glob.glob(os.path.join(top, "lib*", "python*", "site-packages", "*.dist-info", "RECORD")):
+                if os.path.islink(rec):
+                    continue
+                sp = os.path.dirname(os.path.dirname(rec))
+                try:
+                    with open(rec, newline="") as f:
+                        for row in csv.reader(f):
+                            if row:
+                                listed.add(os.path.relpath(os.path.normpath(os.path.join(sp, row[0])), self.wt))
+                except (OSError, UnicodeDecodeError, csv.Error):
+                    continue
+            self._records[venv] = listed
+        return self._records[venv]
+
+    def lock(self, nm):
+        if nm not in self._locks:
+            try:
+                with open(os.path.join(self.wt, nm, ".package-lock.json")) as f:
+                    self._locks[nm] = set(json.load(f).get("packages", {}))
+            except (OSError, ValueError, AttributeError):
+                self._locks[nm] = set()
+        return self._locks[nm]
+
+    def accounted(self, rel):
+        parts = rel.split("/")
+        if len(parts) >= 2 and parts[-2] == "__pycache__":
+            return parts[-1].endswith(".pyc")
+        if parts[0] in (".venv", "venv") and len(parts) >= 2:
+            if rel in self.records(parts[0]):
+                return True
+            if parts[1:] == ["pyvenv.cfg"] or parts[1] == "bin":
+                return bool(self.records(parts[0]))      # a venv with no package record is no venv
             return False
-    if len(parts) >= 2 and parts[0] == "uv-cache" and os.path.isfile(os.path.join(wt, "uv-cache", "CACHEDIR.TAG")):
-        return True
-    if "node_modules" in parts[:-1]:
-        i = parts.index("node_modules")
-        pkg = parts[:i + 3] if i + 1 < len(parts) and parts[i + 1].startswith("@") else parts[:i + 2]
-        return (len(parts) > len(pkg) and os.path.isfile(os.path.join(wt, *(pkg + ["package.json"])))
-                and os.path.isfile(os.path.join(wt, *(parts[:i] + ["package.json"]))))
-    return False
+        if "node_modules" in parts[:-1]:
+            i = parts.index("node_modules")
+            nm = "/".join(parts[:i + 1])
+            rest = parts[i + 1:]
+            if rest == [".package-lock.json"] or rest[0] == ".bin":
+                return bool(self.lock(nm))
+            entry = "/".join(rest[:2]) if rest[0].startswith("@") else rest[0]
+            return len(rest) > (2 if rest[0].startswith("@") else 1) and "node_modules/" + entry in self.lock(nm)
+        return False
 
 
-def leftovers(wt):
+def leftovers(cfg, wt):
+    """{path: reason} for every ignored file outside .claude/ that keeps the worktree: a file on the
+    never-cache list, or one no package record accounts for (V4-W1, R4; Lodewijk, 2026-12-08)."""
     out = git_out(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
-    return [e for e in out.split("\0") if e and not e.startswith(".claude/") and not dep_cache(wt, e)]
+    never, regs, caches = load_never(cfg.never_cache, cfg.never_owner), register_paths(cfg), Caches(wt)
+    left = {}
+    for rel in out.split("\0"):
+        if not rel or rel.startswith(".claude/"):
+            continue
+        why = never_reason(wt, rel, never, regs)
+        if why is None and not caches.accounted(rel):
+            why = "not accounted for by a package record"
+        if why:
+            left[rel] = why
+    return left
 
 
 def nested_repos(wt):
@@ -327,9 +423,10 @@ def retire(cfg, wt, by):
         if nested:
             raise Refused("nested repository or worktrees folder inside .claude/ keeps the worktree: %s"
                           % ", ".join(nested[:5]))
-        left = leftovers(wt)
+        left = leftovers(cfg, wt)
         if left:
-            raise Refused("ignored leftover keeps the worktree: %s" % ", ".join(left[:5]))
+            raise Refused("ignored leftover keeps the worktree: %s" % "; ".join(
+                "%s (%s)" % (k, left[k]) for k in sorted(left)[:5]))
         live = live_scratch(cfg, wt)
         if live:
             raise Refused("scratch with an unexpired lease, or a lease that does not hold: %s" % ", ".join(live[:5]))

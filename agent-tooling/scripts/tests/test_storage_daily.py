@@ -271,11 +271,31 @@ class TestBalance(Base):
                "digest": "x; rm -rf /"}]
         self.assertNotIn("rm -rf", self.M.stuck(ev, [], NOW)[0]["command"])
 
+    def test_D53_6_everything_kept_shows_up_in_the_daily_report(self):
+        kept = os.path.join(self.tmp, "wt-kept")
+        gone = os.path.join(self.tmp, "wt-gone")
+        later = os.path.join(self.tmp, "wt-removed")
+        os.makedirs(kept)
+        os.makedirs(later)
+        ev = [{"event": "refused", "worktree": kept, "why": "ignored leftover keeps the worktree: a.csv (never-cache file type)",
+               "time": "2026-12-19 10:00:00"},
+              {"event": "refused", "worktree": gone, "why": "x", "time": "2026-12-19 10:00:00"},
+              {"event": "refused", "worktree": later, "why": "y", "time": "2026-12-18 10:00:00"},
+              {"event": "removed", "worktree": later, "time": "2026-12-19 10:00:00"}]
+        self.assertTrue(hasattr(self.M, "kept_worktrees"), "the daily report has no kept-worktree list")
+        lines = self.M.kept_lines(self.M.kept_worktrees(ev))
+        text = "\n".join(lines)
+        self.assertIn("wt-kept", text)
+        self.assertIn("never-cache file type", text)
+        self.assertNotIn("wt-gone", text)
+        self.assertNotIn("wt-removed", text)
+
     def test_the_report_has_the_four_sections(self):
         Path(self.cfg.register).write_text("\t".join(COLS) + "\n")
         code, lines = self.M.run(self.cfg)
         text = "\n".join(lines)
-        for h in ("## blocked more than 7 days", "## space balance", "## unknown tier", "## backlog"):
+        for h in ("## blocked more than 7 days", "## space balance", "## unknown tier", "## backlog",
+                  "## worktrees kept by worktree_retire"):
             self.assertIn(h, text)
 
 
@@ -335,6 +355,8 @@ MUTANTS += [
      "    sealed = set()"),
 ]
 MUTANTS += [
+    ("TestBalance.test_D53_6_everything_kept_shows_up_in_the_daily_report",
+     "            kept.pop(e.get(\"worktree\"), None)", "            pass"),
     ("TestBalance.test_V4R5_old_snapshots_are_removed_only_by_date_name_and_never_through_a_symlink",
      "        if SNAPSHOT_NAME.match(n) and n[:-5] < cutoff:", "        if n.endswith(\".json\") and n[:-5] < cutoff:"),
     ("TestBalance.test_V4R6_commands_quote_values_from_the_log",

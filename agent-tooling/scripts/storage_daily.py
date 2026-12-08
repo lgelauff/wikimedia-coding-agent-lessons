@@ -30,6 +30,7 @@ the Mac slot is free, and runs its steps one after another:
      - unknown-tier datasets older than 14 days, by owner (reported, not enforced). A dataset has a
        tier when a row's class is irreplaceable, paper-output or pii, or `custody.py tier` set one;
        a "tested" note in the register does not count (12-08). Age is its oldest row's updated_at;
+     - every worktree that worktree_retire kept, with its reason, from its latest refusal;
      - two backlog counts: live Mac/drive rows without a sha256 manifest (the verify queue), and
        irreplaceable, personal or paper-output datasets without a sealed drive row (the seal
        queue, D50(b)).
@@ -296,6 +297,25 @@ def stuck_lines(items):
     return out
 
 
+def kept_worktrees(retire_events, exists=os.path.lexists):
+    """Worktrees whose latest worktree_retire run refused and that still exist: [(path, why, time)].
+    Whatever retire keeps is listed every day with its reason (Lodewijk, 2026-12-08)."""
+    kept = {}
+    for e in retire_events:
+        if e.get("event") in ("refused", "remove-refused"):
+            kept[e.get("worktree")] = (e.get("why") or "git worktree remove refused", e.get("time", ""))
+        elif e.get("event") == "removed":
+            kept.pop(e.get("worktree"), None)
+    return [(w, why, t) for w, (why, t) in sorted(kept.items()) if w and exists(w)]
+
+
+def kept_lines(kept):
+    if not kept:
+        return ["none"]
+    return ["- %s (refused %s): %s" % (shlex.quote(w), t, why.replace("`", "'").replace("\n", " ")[:600])
+            for w, why, t in kept]
+
+
 def as_int(text):
     try:
         return int(float(text))
@@ -444,6 +464,10 @@ def balance_report(cfg):
             untiered_lines(untiered(rows, tiered, cfg.today())) + [""]
     except Exception as e:
         out += ["## unknown tier", "", "section failed: %r" % e, ""]
+    try:
+        out += ["## worktrees kept by worktree_retire", ""] + kept_lines(kept_worktrees(retire)) + [""]
+    except Exception as e:
+        out += ["## worktrees kept by worktree_retire", "", "section failed: %r" % e, ""]
     try:
         b = backlog(rows)
         out += ["## backlog", "", "- verify queue: %d Mac/drive rows without a sha256 manifest (%s)" % (b["verify"], hb(b["verify_bytes"])),
