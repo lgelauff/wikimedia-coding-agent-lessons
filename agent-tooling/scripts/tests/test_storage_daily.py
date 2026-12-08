@@ -129,6 +129,125 @@ class TestM9(Base):
         self.assertTrue(os.path.exists(os.path.join(self.cfg.reports, "2026-12-20.md")))
 
 
+NOW = 1797163200.0          # 2026-12-13 12:00 UTC; fixtures only use differences
+DAY = 86400.0
+
+
+def drow(ds, loc, cls="derived", owner="O1", status="present", manifest="", keep="", updated="2026-11-01",
+         rebuild="", bytes_="0", path=None):
+    r = {c: "" for c in COLS}
+    r.update(dataset_id=ds, location=loc, path=path or "/x/" + ds + "/" + loc, status=status, owner=owner,
+             sha256_manifest=manifest, keep_register=keep, updated_at=updated, rebuild=rebuild,
+             bytes=bytes_, verified_at=updated)
+    r["class"] = cls
+    return r
+
+
+class TestBalance(Base):
+    """Lodewijk, 2026-12-08 (E2865), via AAA-00: report what is stuck and whether space keeps up."""
+
+    def stuck_fixture(self, wt_exists=True):
+        parent = "a register row at a parent path covers the target: /data/p (p/x)"
+        keep = "KEEP lease: /data/k/KEEP"
+        ev = [
+            {"event": "plan", "target": "/t1", "blocks": [parent], "epoch": NOW - 8 * DAY, "digest": "d1"},
+            {"event": "plan", "target": "/t1", "blocks": [parent], "epoch": NOW - 1 * DAY, "digest": "d1b"},
+            {"event": "plan", "target": "/t2", "blocks": [keep], "epoch": NOW - 9 * DAY, "digest": "d2"},
+            {"event": "plan", "target": "/t3", "blocks": [keep], "epoch": NOW - 2 * DAY, "digest": "d3"},
+            {"event": "plan", "target": "/t4", "blocks": [keep], "epoch": NOW - 9 * DAY, "digest": "d4"},
+            {"event": "plan", "target": "/t4", "blocks": [], "epoch": NOW - 3 * DAY, "digest": "d4b"},
+            {"event": "plan", "target": "/t5", "blocks": ["something new nobody mapped"], "epoch": NOW - 8 * DAY},
+            {"event": "purge-skip", "entry": "/trash/e1", "why": "no apply of this entry in the custody log",
+             "epoch": NOW - 10 * DAY},
+        ]
+        wt = os.path.join(self.tmp, "repo", ".claude", "worktrees", "w1")
+        if wt_exists:
+            os.makedirs(wt)
+        retire = [{"event": "refused", "worktree": wt, "why": "receipts wait for ingest: r1.json",
+                   "time": __import__("time").strftime("%Y-%m-%d %H:%M:%S",
+                                                       __import__("time").localtime(NOW - 8 * DAY))}]
+        exists = lambda p: p == "/trash/e1" or os.path.lexists(p)
+        return self.M.stuck(ev, retire, NOW, exists=exists)
+
+    def test_B1_blocks_older_than_7_days_are_listed_by_reason(self):
+        items = self.stuck_fixture()
+        whats = sorted(i["what"] for i in items)
+        self.assertIn("/t1", whats)
+        self.assertIn("/t2", whats)
+        self.assertIn("/trash/e1", whats)
+        self.assertTrue(any("w1" in w for w in whats))
+        self.assertNotIn("/t3", whats)                     # blocked 2 days only
+        lines = "\n".join(self.M.stuck_lines(items))
+        self.assertIn("### ", lines)                       # grouped by reason
+
+    def test_B1_a_block_that_cleared_is_not_listed(self):
+        whats = [i["what"] for i in self.stuck_fixture(wt_exists=False)]
+        self.assertNotIn("/t4", whats)                     # a later plan had no block
+        self.assertFalse(any("w1" in w for w in whats))    # the worktree is gone
+
+    def test_B1_each_block_names_the_command_that_clears_it_or_no_command(self):
+        by = {i["what"]: i["command"] for i in self.stuck_fixture()}
+        self.assertEqual(by["/t1"], "custody.py retire /data/p")
+        self.assertEqual(by["/t2"], "no command: Lodewijk")
+        self.assertEqual(by["/t5"], "no command: Lodewijk")       # unmapped: never invented
+        self.assertEqual(by["/trash/e1"], "no command: Lodewijk")
+        self.assertEqual([c for w, c in by.items() if "w1" in w], ["custody.py ingest"])
+
+    def test_B2_weekly_balance_freed_vs_added_per_location(self):
+        old = {"rows": {"mac": {"a": 100, "b": 50}, "drive": {"c": 10}}, "free": {"mac": 1000, "drive": 5000},
+               "stuck": 3, "date": "2026-12-13"}
+        new = {"rows": {"mac": {"a": 100, "d": 30}, "drive": {"c": 10, "e": 5}}, "free": {"mac": 900, "drive": None},
+               "stuck": 5, "date": "2026-12-20"}
+        text = "\n".join(self.M.balance_lines(old, new))
+        self.assertIn("mac: added 30 B, freed 50 B, net -20 B", text)
+        self.assertIn("drive: added 5 B, freed 0 B, net +5 B", text)
+        self.assertIn("stuck list: 3 -> 5", text)
+
+    def test_B2_the_balance_compares_with_the_snapshot_from_a_week_ago(self):
+        Path(self.cfg.register).write_text("\t".join(COLS) + "\n")
+        days = [date(2026, 12, 1), date(2026, 12, 3), date(2026, 12, 8)]
+        for d in days:
+            cfg = self.M.Cfg(self.tmp, today=lambda d=d: d, on_power=lambda: True, steps=[],
+                             runner=lambda argv: (0, ""), free=lambda p: 10 ** 9, drive=None)
+            code, lines = self.M.run(cfg)
+        text = "\n".join(lines)
+        self.assertIn("since 2026-12-01", text)
+        rep3 = Path(self.cfg.reports, "2026-12-03.md").read_text()
+        self.assertIn("no snapshot from 7 days ago yet", rep3)
+
+    def test_B3_unknown_tier_over_14_days_is_listed_by_owner(self):
+        rows = [drow("p/old", "mac", owner="A", updated="2026-11-01"),
+                drow("p/young", "mac", owner="B", updated="2026-12-15"),
+                drow("p/tested-text", "drive", owner="B", updated="2026-10-01", rebuild="tested 2026-11-01")]
+        out = self.M.untiered(rows, set(), TODAY)
+        self.assertEqual(sorted(out), ["A", "B"])
+        self.assertEqual([d for d, _, _ in out["A"]], ["p/old"])
+        self.assertEqual([d for d, _, _ in out["B"]], ["p/tested-text"])   # free text is no tier (12-08)
+
+    def test_B3_a_tiered_class_or_a_tier_set_by_the_tool_is_not_listed(self):
+        rows = [drow("p/irr", "mac", cls="irreplaceable"), drow("p/paper", "drive", cls="paper-output"),
+                drow("p/set", "mac")]
+        self.assertEqual(self.M.untiered(rows, {"p/set"}, TODAY), {})
+
+    def test_B4_the_verify_queue_counts_local_rows_without_a_manifest(self):
+        rows = [drow("p/a", "mac"), drow("p/b", "drive", manifest=D), drow("p/c", "hague"),
+                drow("p/d", "mac", status="removed"), drow("p/e", "drive", manifest="SHA256SUMS (in folder)")]
+        self.assertEqual(self.M.backlog(rows)["verify"], 2)
+
+    def test_B4_the_seal_queue_counts_irreplaceable_personal_and_paper_output_without_a_sealed_drive_row(self):
+        rows = [drow("p/s", "drive", cls="irreplaceable", keep="sealed"), drow("p/s", "mac", cls="irreplaceable"),
+                drow("p/u", "drive", cls="irreplaceable"), drow("p/w", "mac", cls="paper-output"),
+                drow("p/x", "drive", cls="derived"), drow("p/pii", "mac", cls="pii")]
+        self.assertEqual(self.M.backlog(rows)["seal"], 3)          # D50(b): personal data is sealed too
+
+    def test_the_report_has_the_four_sections(self):
+        Path(self.cfg.register).write_text("\t".join(COLS) + "\n")
+        code, lines = self.M.run(self.cfg)
+        text = "\n".join(lines)
+        for h in ("## blocked more than 7 days", "## space balance", "## unknown tier", "## backlog"):
+            self.assertIn(h, text)
+
+
 class TestInvocation(unittest.TestCase):
     def test_the_launchd_template_runs_the_daily_job(self):
         import plistlib
@@ -162,7 +281,30 @@ MUTANTS = [
     ("TestM9.test_M9_the_slot_holder_goes_first", "        if slot_busy(cfg):", "        if False:"),
     ("TestM9.test_M9_one_run_at_a_time", "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)", "            pass"),
 ]
+MUTANTS += [
+    ("TestBalance.test_B1_blocks_older_than_7_days_are_listed_by_reason",
+     "    return [i for i in items if now - i[\"since\"] > STUCK_DAYS * DAY]", "    return items"),
+    ("TestBalance.test_B1_a_block_that_cleared_is_not_listed",
+     "            else:\n                first.pop(t, None)", "            else:\n                pass"),
+    ("TestBalance.test_B1_each_block_names_the_command_that_clears_it_or_no_command",
+     '    return "unclassified", NO_COMMAND', '    return "unclassified", "custody.py retire " + target'),
+    ("TestBalance.test_B2_weekly_balance_freed_vs_added_per_location",
+     "                freed += o[k] - n.get(k, 0)", "                pass"),
+    ("TestBalance.test_B2_the_balance_compares_with_the_snapshot_from_a_week_ago",
+     "    want = (today - timedelta(days=7)).isoformat()", "    want = (today - timedelta(days=2)).isoformat()"),
+    ("TestBalance.test_B3_unknown_tier_over_14_days_is_listed_by_owner",
+     "        if first is not None and (today - first).days <= UNTIERED_DAYS:", "        if False:"),
+    ("TestBalance.test_B3_a_tiered_class_or_a_tier_set_by_the_tool_is_not_listed",
+     "        if classes & TIERED or ds in tiered:", "        if False:"),
+    ("TestBalance.test_B4_the_verify_queue_counts_local_rows_without_a_manifest",
+     '    verify = [r for r in lv if r.get("location") in LOCAL and not HEX64_FULL.match(r.get("sha256_manifest", ""))]',
+     '    verify = [r for r in lv if not HEX64_FULL.match(r.get("sha256_manifest", ""))]'),
+    ("TestBalance.test_B4_the_seal_queue_counts_irreplaceable_personal_and_paper_output_without_a_sealed_drive_row",
+     '    sealed = {r["dataset_id"] for r in lv if r.get("location") == "drive" and r.get("keep_register") == "sealed"}',
+     "    sealed = set()"),
+]
 EXEMPT = {"TestStep9Remote.test_the_digest_is_read_from_the_custody_log",
+          "TestBalance.test_the_report_has_the_four_sections",
           "TestM9.test_steps_run_in_order_and_the_report_is_written"}
 
 
@@ -191,7 +333,7 @@ class MutantControls(unittest.TestCase):
 
     def test_every_guard_test_has_a_mutant(self):
         covered = {m[0] for m in MUTANTS} | EXEMPT
-        missing = ["%s.%s" % (c.__name__, n) for c in (TestStep9Remote, TestM9)
+        missing = ["%s.%s" % (c.__name__, n) for c in (TestStep9Remote, TestM9, TestBalance)
                    for n in dir(c) if n.startswith("test_") and "%s.%s" % (c.__name__, n) not in covered]
         self.assertEqual(missing, [])
 

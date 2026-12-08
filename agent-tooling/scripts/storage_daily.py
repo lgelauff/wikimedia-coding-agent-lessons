@@ -19,14 +19,30 @@ the Mac slot is free, and runs its steps one after another:
      - a present remote row whose last verification is over 14 days old (M9).
      Toolforge rows are left out: Toolforge is scratch space only and never counts as a copy
      (Lodewijk, 2026-12-07).
+  7. the balance report (Lodewijk, 2026-12-08, E2865: space must not fill faster than it is freed):
+     - everything blocked for more than 7 days, by reason, with the one command that clears it, or
+       "no command: Lodewijk" where none exists (never an invented one). Sources: blocked
+       `custody.py` plans and purge skips in the custody log, and worktree_retire refusals. Not
+       covered: reaper refusals, which custody.py does not log;
+     - the space balance over the last 7 days for the Mac and the drive: registered bytes added and
+       freed, free disk, and the trend of the blocked list, from a daily snapshot in
+       daily/balance/<date>.json;
+     - unknown-tier datasets older than 14 days, by owner (reported, not enforced). A dataset has a
+       tier when a row's class is irreplaceable, paper-output or pii, or `custody.py tier` set one;
+       a "tested" note in the register does not count (12-08). Age is its oldest row's updated_at;
+     - two backlog counts: live Mac/drive rows without a sha256 manifest (the verify queue), and
+       irreplaceable, personal or paper-output datasets without a sealed drive row (the seal
+       queue, D50(b)).
 The report goes to ~/agent/notes/data-locations/daily/<date>.md; each director's daily report  (public-text: ok)
 reads it. A step that fails is reported and the next step still runs.
 """
 import csv
 import fcntl
+import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -37,6 +53,36 @@ SCRATCH_ONLY = ("toolforge",)
 REMOTE_RECEIPT_DAYS = 14
 TURNED_DAYS = 14
 HEX64 = re.compile(r"\b[0-9a-f]{64}\b")
+HEX64_FULL = re.compile(r"^[0-9a-f]{64}$")
+DAY = 86400.0
+STUCK_DAYS = 7
+UNTIERED_DAYS = 14
+BALANCE_KEEP_DAYS = 21
+LOCAL = ("mac", "drive")
+TIERED = {"irreplaceable", "paper-output", "pii"}
+SEAL_CLASSES = {"irreplaceable", "pii", "paper-output"}   # D50(b): only these are sealed
+NO_COMMAND = "no command: Lodewijk"
+# (pattern on the block text, reason, the command that clears it or NO_COMMAND). Commands only where
+# one exists at this build and clears the block by itself (V3b section 2); {0} is the pattern's
+# group, {target} the blocked path, {digest} the plan.
+CLEARS = [
+    (r"register row at a parent path covers the target: (\S+)", "a parent row covers the target", "custody.py retire {0}"),
+    (r"rows? (?:lies |lie )?(?:only )?under the target", "register rows lie under the target", NO_COMMAND),
+    (r"already in another plan", "the target is in another plan", "custody.py cancel <the other plan's digest>"),
+    (r"KEEP lease", "a KEEP lease", NO_COMMAND),
+    (r"\bKEEP\b", "a KEEP mark", NO_COMMAND),
+    (r"receipt is \d+ days old", "a remote receipt is stale (no working verify on hague)", NO_COMMAND),
+    (r"remaining copy (?:(?:mac|drive):)?(/[^:\s]+).*(?:is not there|changed since|cannot be checked)",
+     "a remaining copy is missing or changed", "custody.py verify {0}"),
+    (r"not mounted", "the drive is not mounted", NO_COMMAND),
+    (r"sealed", "needs a sealed copy", NO_COMMAND),
+    (r"below the minimum", "below the minimum", "sudo custody.py apply {digest}  (Lodewijk)"),
+    (r"older than the lease", "a lease added to an existing folder", NO_COMMAND),
+    (r"no manifest|differs from its manifest|unlisted file|changed since", "the target needs a fresh manifest",
+     "custody.py verify {target}"),
+    (r"no apply of this entry", "a trash entry with no apply in the log", NO_COMMAND),
+    (r"receipts wait for ingest", "receipts wait for ingest", "custody.py ingest"),
+]
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -60,6 +106,10 @@ class Cfg:
             ("worktree guard", ["/usr/bin/python3", os.path.join(HERE, "worktree_guard.py"), "report"]),
         ]
         self.runner = run_step
+        self.notes = os.path.join(home, "agent", "notes")
+        self.drive = "/Volumes/Research"
+        self.now = time.time
+        self.free = lambda p: shutil.disk_usage(p).free
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError("unknown Cfg field %s" % k)
@@ -138,6 +188,244 @@ def remote_findings(cfg):
     return remote_check(rows, known_digests(cfg.custody_log), cfg.today())
 
 
+def read_jsonl(path):
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def classify(text, target, digest):
+    for pattern, reason, command in CLEARS:
+        m = re.search(pattern, text or "")
+        if m:
+            return reason, command.format(*m.groups(), target=target, digest=digest or "<digest>")
+    return "unclassified", NO_COMMAND
+
+
+def parse_time(text):
+    try:
+        return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M:%S"))
+    except (TypeError, ValueError):
+        return None
+
+
+def stuck(events, retire_events, now, exists=os.path.lexists):
+    """Blocks that have held for more than STUCK_DAYS: [{kind, what, since, reason, command, text}]."""
+    first, info, by_digest = {}, {}, {}
+    for e in events:
+        ev, ep = e.get("event"), float(e.get("epoch") or 0)
+        if ev == "plan":
+            t = ("plan", e.get("target"))
+            if e.get("digest"):
+                by_digest[e["digest"]] = t
+            if e.get("blocks"):
+                first.setdefault(t, ep)
+                info[t] = (e["blocks"][0], e.get("digest", ""))
+            else:
+                first.pop(t, None)
+        elif ev in ("apply", "cancel"):
+            first.pop(("plan", e.get("target")) if e.get("target") else by_digest.get(e.get("digest")), None)
+        elif ev == "purge-skip":
+            t = ("purge", e.get("entry"))
+            first.setdefault(t, ep)
+            info[t] = (e.get("why", ""), "")
+        elif ev == "purge-entry":
+            first.pop(("purge", e.get("entry")), None)
+    for e in retire_events:
+        t = ("worktree", e.get("worktree"))
+        if e.get("event") in ("refused", "remove-refused"):
+            ep = parse_time(e.get("time"))
+            if ep is not None:
+                first.setdefault(t, ep)
+                info[t] = (e.get("why") or "git worktree remove refused", "")
+        elif e.get("event") == "removed":
+            first.pop(t, None)
+    items = []
+    for t, since in first.items():
+        kind, what = t
+        if kind != "plan" and not exists(what):
+            continue
+        text, digest = info[t]
+        reason, command = classify(text, what, digest)
+        items.append({"kind": kind, "what": what, "since": since, "reason": reason, "command": command,
+                      "text": text})
+    return [i for i in items if now - i["since"] > STUCK_DAYS * DAY]
+
+
+def stuck_lines(items):
+    if not items:
+        return ["nothing blocked for more than %d days" % STUCK_DAYS]
+    out = []
+    for reason in sorted({i["reason"] for i in items}):
+        mine = sorted((i for i in items if i["reason"] == reason), key=lambda i: i["since"])
+        out += ["### %s (%d)" % (reason, len(mine)), ""]
+        for i in mine:
+            out.append("- %s %s, blocked since %s: `%s`" % (
+                i["kind"], i["what"], time.strftime("%Y-%m-%d", time.localtime(i["since"])), i["command"]))
+        out.append("")
+    return out
+
+
+def as_int(text):
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return 0
+
+
+def hb(n):
+    for unit, size in (("GB", 1e9), ("MB", 1e6), ("kB", 1e3)):
+        if n >= size:
+            return "%.1f %s" % (n / size, unit)
+    return "%d B" % n
+
+
+def snapshot(cfg, rows, stuck_count):
+    snap = {"date": cfg.today().isoformat(), "rows": {loc: {} for loc in LOCAL}, "stuck": stuck_count,
+            "free": {"mac": cfg.free(cfg.home),
+                     "drive": cfg.free(cfg.drive) if cfg.drive and os.path.ismount(cfg.drive) else None}}
+    for r in rows:
+        if r.get("status") == "present" and r.get("location") in LOCAL:
+            key = "%s\t%s" % (r.get("dataset_id", ""), r.get("path", ""))
+            snap["rows"][r["location"]][key] = as_int(r.get("bytes"))
+    return snap
+
+
+def week_old(folder, today):
+    want = (today - timedelta(days=7)).isoformat()
+    low = (today - timedelta(days=10)).isoformat()
+    try:
+        names = sorted(n[:-5] for n in os.listdir(folder) if n.endswith(".json"))
+    except OSError:
+        return None
+    pick = want if want in names else max([d for d in names if low <= d <= want] or [None], key=lambda d: d or "")
+    if not pick:
+        return None
+    with open(os.path.join(folder, pick + ".json")) as f:
+        return json.load(f)
+
+
+def balance_lines(old, new):
+    lines = ["Last 7 days, since %s (registered bytes on present rows; free disk as measured):" % old["date"], ""]
+    for loc in LOCAL:
+        o, n = old["rows"].get(loc, {}), new["rows"].get(loc, {})
+        added = freed = 0
+        for k in n:
+            if n[k] > o.get(k, 0):
+                added += n[k] - o.get(k, 0)
+        for k in o:
+            if o[k] > n.get(k, 0):
+                freed += o[k] - n.get(k, 0)
+        net = added - freed
+        a, b = old["free"].get(loc), new["free"].get(loc)
+        disk = "free disk %s -> %s" % (hb(a), hb(b)) if a is not None and b is not None else "free disk: not measured on both dates"
+        lines.append("- %s: added %s, freed %s, net %s%s; %s" % (loc, hb(added), hb(freed), "+" if net >= 0 else "-",
+                                                                 hb(abs(net)), disk))
+    lines.append("- stuck list: %d -> %d" % (old.get("stuck", 0), new.get("stuck", 0)))
+    return lines
+
+
+def save_snapshot(cfg, snap):
+    folder = os.path.join(cfg.reports, "balance")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, snap["date"] + ".json"), "w") as f:
+        json.dump(snap, f, sort_keys=True)
+    cutoff = (cfg.today() - timedelta(days=BALANCE_KEEP_DAYS)).isoformat()
+    for n in os.listdir(folder):            # this job's own snapshots only
+        if n.endswith(".json") and n[:-5] < cutoff:
+            os.remove(os.path.join(folder, n))
+
+
+def untiered(rows, tiered, today):
+    """{owner: [(dataset, oldest updated_at or None, largest row bytes)]} for datasets with no tier
+    older than UNTIERED_DAYS. Reported, not enforced."""
+    by = {}
+    for r in rows:
+        if r.get("status") != "removed":
+            by.setdefault(r.get("dataset_id", ""), []).append(r)
+    out = {}
+    for ds, rs in sorted(by.items()):
+        classes = {r.get("class", "") for r in rs}
+        if classes & TIERED or ds in tiered:
+            continue
+        dates = [d for d in (parse_day(r.get("updated_at")) for r in rs) if d]
+        first = min(dates) if dates else None
+        if first is not None and (today - first).days <= UNTIERED_DAYS:
+            continue
+        owner = next((r.get("owner") for r in rs if r.get("owner")), "(no owner)")
+        out.setdefault(owner, []).append((ds, first, max(as_int(r.get("bytes")) for r in rs)))
+    return out
+
+
+def untiered_lines(out):
+    if not out:
+        return ["none"]
+    lines = []
+    for owner in sorted(out):
+        mine = out[owner]
+        lines.append("- %s: %d datasets, %s (largest copy each): %s" % (
+            owner, len(mine), hb(sum(b for _, _, b in mine)), ", ".join(d for d, _, _ in mine[:20])
+            + (" and %d more" % (len(mine) - 20) if len(mine) > 20 else "")))
+    return lines
+
+
+def backlog(rows):
+    lv = [r for r in rows if r.get("status") != "removed"]
+    verify = [r for r in lv if r.get("location") in LOCAL and not HEX64_FULL.match(r.get("sha256_manifest", ""))]
+    sealed = {r["dataset_id"] for r in lv if r.get("location") == "drive" and r.get("keep_register") == "sealed"}
+    need = {r["dataset_id"] for r in lv if r.get("class") in SEAL_CLASSES} - sealed
+    return {"verify": len(verify), "verify_bytes": sum(as_int(r.get("bytes")) for r in verify),
+            "seal": len(need), "seal_bytes": sum(max(as_int(r.get("bytes")) for r in lv if r["dataset_id"] == d)
+                                                 for d in need)}
+
+
+def balance_report(cfg):
+    out = []
+    try:
+        rows = read_rows(cfg.register)
+    except OSError as e:
+        return ["## balance report", "", "register not readable: %s" % e, ""]
+    events = read_jsonl(cfg.custody_log)
+    retire = [e for p in sorted(glob.glob(os.path.join(cfg.notes, "*", "worktree-notes", "retire-log.jsonl")))
+              for e in read_jsonl(p)]
+    items = []
+    try:
+        items = stuck(events, retire, cfg.now())
+        out += ["## blocked more than 7 days", ""] + stuck_lines(items) + [""]
+    except Exception as e:                   # one section failing must not stop the report
+        out += ["## blocked more than 7 days", "", "section failed: %r" % e, ""]
+    try:
+        snap = snapshot(cfg, rows, len(items))
+        old = week_old(os.path.join(cfg.reports, "balance"), cfg.today())
+        out += ["## space balance", ""] + (balance_lines(old, snap) if old else
+                                           ["no snapshot from 7 days ago yet; today's is saved"]) + [""]
+        save_snapshot(cfg, snap)
+    except Exception as e:
+        out += ["## space balance", "", "section failed: %r" % e, ""]
+    try:
+        tiered = {e.get("dataset_id") for e in events if e.get("event") == "tier"}
+        out += ["## unknown tier, over %d days, by owner (reported, not enforced)" % UNTIERED_DAYS, ""] + \
+            untiered_lines(untiered(rows, tiered, cfg.today())) + [""]
+    except Exception as e:
+        out += ["## unknown tier", "", "section failed: %r" % e, ""]
+    try:
+        b = backlog(rows)
+        out += ["## backlog", "", "- verify queue: %d Mac/drive rows without a sha256 manifest (%s)" % (b["verify"], hb(b["verify_bytes"])),
+                "- seal queue: %d irreplaceable, personal or paper-output datasets without a sealed drive row (%s)"
+                % (b["seal"], hb(b["seal_bytes"])), ""]
+    except Exception as e:
+        out += ["## backlog", "", "section failed: %r" % e, ""]
+    return out
+
+
 def slot_busy(cfg):
     return os.path.exists(cfg.slot_lock)
 
@@ -163,6 +451,7 @@ def run(cfg):
             lines += ["## %s (exit %d)" % (name, code), "", "```", out[-20000:], "```", ""]
         rf = remote_findings(cfg)
         lines += ["## remote check", ""] + (["- " + f for f in rf] or ["nothing to report"]) + [""]
+        lines += balance_report(cfg)
         return (1 if failed or rf else 0), write_report(cfg, today, lines)
     finally:
         os.close(fd)
