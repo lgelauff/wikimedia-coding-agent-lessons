@@ -341,10 +341,10 @@ class BeforeDelete(unittest.TestCase):
 
     def test_the_cold_case_is_blocked(self):
         # hague + drive, delete hague: only the drive would remain (the 2026-11-19 failure)
-        [(ok, line)] = self.gate([row(), row(location="drive")], "p/ds@hague")
+        [(ok, line)] = self.gate([row(**{"class": "irreplaceable"}), row(location="drive", **{"class": "irreplaceable"})], "p/ds@hague")
         self.assertFalse(ok)
         self.assertIn("remaining verified copies: drive (1)", line)
-        self.assertIn("1 would remain, needs 2 (tier unknown", line)
+        self.assertIn("1 would remain, needs 2 (not recreatable", line)
 
     def test_two_remaining_ok_and_count_printed(self):
         [(ok, line)] = self.gate([row(), row(location="drive"), row(location="mac")], "p/ds@hague")
@@ -352,8 +352,9 @@ class BeforeDelete(unittest.TestCase):
         self.assertIn("remaining verified copies: drive, mac (2)", line)
 
     def test_unverified_or_removed_copies_do_not_remain(self):
-        rows = [row(), row(location="drive"), row(location="mac", verified_how="ls -l sizes match"),
-                row(location="hf-private", status="removed")]
+        rows = [row(**{"class": "irreplaceable"}), row(location="drive", **{"class": "irreplaceable"}),
+                row(location="mac", verified_how="ls -l sizes match", **{"class": "irreplaceable"}),
+                row(location="hf-private", status="removed", **{"class": "irreplaceable"})]
         [(ok, line)] = self.gate(rows, "p/ds@hague")
         self.assertFalse(ok)
         self.assertIn("(1)", line)
@@ -372,27 +373,27 @@ class BeforeDelete(unittest.TestCase):
         self.assertTrue(any("needs two counting copies, has 1" in x for x in e))
 
     def test_targets_deleted_together(self):
-        rows = [row(), row(location="mac"), row(location="drive")]
+        rows = [row(**{"class": "irreplaceable"}), row(location="mac", **{"class": "irreplaceable"}), row(location="drive", **{"class": "irreplaceable"})]
         res = self.gate(rows, "p/ds@hague", "p/ds@mac")
         self.assertFalse(any(ok for ok, _ in res))
 
     def test_recorded_exception_and_rebuildable_cache(self):
-        rows = [row(), row(location="drive", note="delete-exception: D-1119-03 superseded")]
+        rows = [row(**{"class": "irreplaceable"}), row(location="drive", note="delete-exception: D-1119-03 superseded", **{"class": "irreplaceable"})]
         [(ok, line)] = self.gate(rows, "p/ds@hague")
         self.assertTrue(ok)
         self.assertIn("D-1119-03", line)
         [(ok, _)] = self.gate([row(**{"class": "cache"}, rebuild="tested 2026-10-01: make cache, identical")], "p/ds@hague")
         self.assertTrue(ok)
-        # a cache with rebuild=none (articletopic-cache) is still blocked
-        [(ok, _)] = self.gate([row(**{"class": "cache"}), row(**{"class": "cache"}, location="drive")], "p/ds@hague")
+        # a cache with rebuild=none (articletopic-cache) is tier unknown: blocked while only the Mac would hold it
+        [(ok, _)] = self.gate([row(**{"class": "cache"}), row(**{"class": "cache"}, location="mac")], "p/ds@hague")
         self.assertFalse(ok)
 
     def test_two_repos_at_one_location_are_told_apart(self):
         # P047 (2026-12-05): old private HF repo + v2 repo are both hf-private; deleting the
         # old repo by location also "deleted" v2, so the gate could not see v2 would remain.
-        old = row(location="hf-private", path="hf private owner/workdata @d5d11600 : item")
-        v2 = row(location="hf-private", path="hf://datasets/owner/workdata-v2/ item")
-        rows = [old, v2, row(location="drive")]
+        old = row(location="hf-private", path="hf private owner/workdata @d5d11600 : item", **{"class": "irreplaceable"})
+        v2 = row(location="hf-private", path="hf://datasets/owner/workdata-v2/ item", **{"class": "irreplaceable"})
+        rows = [old, v2, row(location="drive", **{"class": "irreplaceable"})]
         # without a selector the target is ambiguous: refuse, and say how to name it
         [(ok, line)] = self.gate(rows, "p/ds@hf-private")
         self.assertFalse(ok)
@@ -403,7 +404,8 @@ class BeforeDelete(unittest.TestCase):
         self.assertTrue(ok, line)
         self.assertIn("remaining verified copies: drive, hf (2)", line)
         # if v2 is unverified, deleting the old repo leaves only the drive
-        rows2 = [old, row(location="hf-private", path=v2["path"], verified_how="ls sizes"), row(location="drive")]
+        rows2 = [old, row(location="hf-private", path=v2["path"], verified_how="ls sizes", **{"class": "irreplaceable"}),
+                 row(location="drive", **{"class": "irreplaceable"})]
         [(ok, line)] = self.gate(rows2, "p/ds@hf-private#" + old["path"])
         self.assertFalse(ok)
         self.assertIn("remaining verified copies: drive (1)", line)
@@ -423,16 +425,32 @@ class BeforeDelete(unittest.TestCase):
         self.assertTrue(ok, line)
         self.assertIn("1-copy tier", line)
 
-    def test_untested_recipe_blocks_freeing_the_last_hague_copy(self):
+    def test_untested_recipe_is_tier_unknown_one_copy_off_the_mac(self):
+        # D50 (Lodewijk 2026-12-08): tier unknown may lose a copy while one counting copy off the Mac remains
         rows = [row(rebuild="rerun job 49"), row(location="drive", rebuild="rerun job 49")]
         [(ok, line)] = self.gate(rows, "p/ds@hague")
+        self.assertTrue(ok, line)
+        self.assertIn("tier unknown: 1 copy off the Mac (D50)", line)
+        # ...but never its last copy without a recorded exception
+        [(ok, line)] = self.gate(rows, "p/ds@hague", "p/ds@drive")[-1:]
         self.assertFalse(ok, line)
-        self.assertIn("tier unknown", line)
 
-    def test_unknown_tier_needs_two(self):
+    def test_unknown_tier_mac_copy_may_go_when_drive_holds_it(self):
+        # the D50 case: free the Mac, the verified drive copy stays (file system checked, no KEEP lease)
+        with tempfile.TemporaryDirectory() as d:
+            f, g = os.path.join(d, "x.bin"), os.path.join(d, "drive-x.bin")
+            for p_ in (f, g):
+                with open(p_, "wb") as fh:
+                    fh.write(b"\0" * 100)
+            [(ok, line)] = self.gate([row(location="mac", path=f), row(location="drive", path=g)],
+                                     "p/ds@mac", fs=True)
+        self.assertTrue(ok, line)
+        self.assertIn("tier unknown: 1 copy off the Mac (D50)", line)
+
+    def test_unknown_tier_needs_a_copy_off_the_mac(self):
         [(ok, line)] = self.gate([row(), row(location="mac")], "p/ds@hague")
         self.assertFalse(ok)
-        self.assertIn("tier unknown", line)
+        self.assertIn("no counting copy off the Mac would remain (only: mac)", line)
 
     def test_hf_counts_once_at_delete(self):
         rows = [row(**{"class": "irreplaceable"}), row(location="hf-private", **{"class": "irreplaceable"}),
@@ -443,7 +461,7 @@ class BeforeDelete(unittest.TestCase):
 
     def test_stale_remaining_copy_means_ask(self):
         # storage-rules: remaining checks under 7 days; older -> ask; over 30 -> ask with a warning
-        rows = [row(), row(location="drive", verified_at="2026-10-12"), row(location="mac")]
+        rows = [row(**{"class": "irreplaceable"}), row(location="drive", verified_at="2026-10-12", **{"class": "irreplaceable"}), row(location="mac", **{"class": "irreplaceable"})]
         [(ok, line)] = self.gate(rows, "p/ds@hague")
         self.assertFalse(ok)
         self.assertTrue(line.startswith("ASK"), line)
@@ -453,7 +471,7 @@ class BeforeDelete(unittest.TestCase):
         [(ok, line)] = self.gate(rows, "p/ds@hague")
         self.assertIn("WARNING", line)
         # a fresh spare copy is enough: the freshest two decide
-        rows.append(row(location="github"))
+        rows.append(row(location="github", **{"class": "irreplaceable"}))
         [(ok, line)] = self.gate(rows, "p/ds@hague")
         self.assertTrue(ok, line)
 

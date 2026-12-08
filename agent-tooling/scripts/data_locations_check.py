@@ -13,7 +13,8 @@ Rules: agent-tooling/storage-rules.md (finalized with Lodewijk 2026-11-26).
   location (hf);
 - tier: not recreatable (paper-output, irreplaceable, pii) needs 2 locations; 1-copy tier
   (input/derived/cache with a TESTED rebuild recipe) needs 1, and the drive alone is enough;
-  tier unknown (no tested recipe) counts as not recreatable at delete time;
+  tier unknown (no tested recipe): at delete time 1 counting copy must remain and it must be off the
+  Mac (D50, Lodewijk 2026-12-08); its last copy goes only by a recorded delete-exception (his sudo list);
 - a rebuild recipe counts only when its text records a test: "tested YYYY-MM-DD: <how, result>"
   (D-1201-14, Lodewijk 2026-12-02). Any other text, including "(not tested)", is a note, not a recipe;
 - paths under ~/Data_pii are never touched by agents; Lodewijk's own check is the verification;
@@ -239,7 +240,7 @@ def check(rows, today, check_fs=True):
         elif t == "unknown" and len(places) < 2:
             untested = any(r["rebuild"] and r["rebuild"] != "none" for r in ds_rows)
             warnings.append("%s: single copy (%s), tier unknown (%s): owner assigns a "
-                            "tier; counts as not recreatable when deleting" % (
+                            "tier; at delete time it needs 1 copy off the Mac (D50)" % (
                                 ds, ", ".join(places),
                                 "rebuild text is not a tested recipe ('tested YYYY-MM-DD: ...')" if untested
                                 else "no rebuild recipe"))
@@ -412,17 +413,24 @@ def before_delete(rows, targets, today=None, check_fs=False):
             continue
         exc = next((m.group(1).strip() for r in ds_rows for m in [EXCEPTION.search(r["note"])] if m), None)
         tr = tier(ds_rows)
-        need = 1 if tr == "1c" else 2
-        label = {"nr": "not recreatable", "1c": "1-copy tier", "unknown": "tier unknown, counts as not recreatable"}[tr]
+        need = 2 if tr == "nr" else 1  # D50 (2026-12-08): tier unknown needs 1, off the Mac
+        label = {"nr": "not recreatable", "1c": "1-copy tier",
+                 "unknown": "tier unknown: 1 copy off the Mac (D50)"}[tr]
+        # D50: for tier unknown only a copy off the Mac satisfies the minimum; Mac copies do not.
+        enough = [r for r in left if place(r) != "mac"] if tr == "unknown" else left
         if {r["class"] for r in ds_rows} <= {"cache"} and has_recipe(ds_rows):
             need, label = 0, "cache, rebuildable"
-        if len(left) < need and not exc:
-            why = "nothing would remain" if not left else "%d would remain" % len(left)
+        if len(enough) < need and not exc:
+            if tr == "unknown" and left:
+                why = "no counting copy off the Mac would remain (only: %s)" % ", ".join(
+                    sorted({place(r) for r in left}))
+            else:
+                why = "nothing would remain" if not left else "%d would remain" % len(left)
             out.append((False, "BLOCK %s; %s, needs %d (%s; or a recorded delete-exception)"
                         % (line, why, need, label)))
             continue
-        note = "; recorded exception: " + exc if len(left) < need else "; " + label
-        used = left[:need] if len(left) >= need else left
+        note = "; recorded exception: " + exc if len(enough) < need else "; " + label
+        used = enough[:need] if len(enough) >= need else enough
         ages = [(today - parse_date(r["verified_at"])).days for r in used]
         oldest = max(ages) if ages else 0
         if oldest > STALE_DAYS:
