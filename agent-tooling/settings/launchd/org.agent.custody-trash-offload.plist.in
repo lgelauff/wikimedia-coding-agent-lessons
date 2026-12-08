@@ -2,8 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Storage policy v5, D55: the trash offload, its own job and nothing else (custody.py
      trash-offload). Hourly, and whenever a volume is mounted; the command takes its own
-     single-instance lock, so a run started while another runs exits at once. Template: @HOME@
-     and @REPO@ are filled in when the file is staged, as for org.agent.storage-daily. -->
+     single-instance lock, so a run started while another runs exits at once. It runs the
+     INSTALLED, root-owned /usr/local/bin/custody.py (hash in the swap's manifest), never the
+     repo copy, which agents can write (AST-02, AAA-00 12-08). Template: @HOME@ is filled in
+     when the file is staged, as for org.agent.storage-daily. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -12,7 +14,7 @@
   <array>
     <string>/usr/bin/python3</string>
     <string>-I</string>
-    <string>@REPO@/agent-tooling/scripts/custody.py</string>
+    <string>/usr/local/bin/custody.py</string>
     <string>trash-offload</string>
   </array>
   <key>StartInterval</key>

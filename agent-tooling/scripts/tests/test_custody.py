@@ -1660,19 +1660,38 @@ class TestRound5(Base):
         return os.path.join(self.home, "dev", "repo", ".claude", "worktrees", name)
 
     def venv(self, wt, extra=None, backdate=True):
-        """A worktree .venv with one package whose RECORD lists every file, EXTRA included
-        (paths relative to site-packages: a record forged at creation)."""
+        """A worktree .venv with one package whose RECORD lists every file with its sha256,
+        EXTRA included (paths relative to site-packages: a record forged at creation), and the
+        python symlinks venv makes itself."""
+        import base64
         sp = ".venv/lib/python3.12/site-packages/"
         extra = extra or {}
         files = {sp + "pkg/__init__.py": b"x = 1\n" + wt.encode(),
                  sp + "pkg-1.0.dist-info/METADATA": b"Name: pkg\n"}
         files.update({sp + k: v for k, v in extra.items()})
-        listed = [k[len(sp):] for k in files] + ["pkg-1.0.dist-info/RECORD"]
-        files[sp + "pkg-1.0.dist-info/RECORD"] = "".join("%s,,\n" % x for x in listed).encode()
+        h = lambda b: base64.urlsafe_b64encode(hashlib.sha256(b).digest()).rstrip(b"=").decode()
+        lines = ["%s,sha256=%s,%d" % (k[len(sp):], h(v), len(v)) for k, v in files.items()]
+        files[sp + "pkg-1.0.dist-info/RECORD"] = "".join(
+            l + "\n" for l in lines + ["pkg-1.0.dist-info/RECORD,,"]).encode()
         files[".venv/pyvenv.cfg"] = b"home = /usr/bin\n"
-        files[".venv/bin/python"] = b"#!/bin/sh\n"
         make(wt, files, backdate=backdate)
+        os.makedirs(os.path.join(wt, ".venv", "bin"), exist_ok=True)
+        os.symlink("/usr/bin/python3", os.path.join(wt, ".venv", "bin", "python3"))
+        os.symlink("python3", os.path.join(wt, ".venv", "bin", "python"))
+        os.symlink("lib", os.path.join(wt, ".venv", "lib64"))
         return os.path.join(wt, ".venv")
+
+    def node_modules(self, wt):
+        """A worktree node_modules as npm installs it: the project's package.json tracked by
+        git, the package at the version the lock gives."""
+        make(wt, {"package.json": b'{"name": "proj"}\n',
+                  "node_modules/.package-lock.json": json.dumps(
+                      {"packages": {"node_modules/left": {"version": "1.0.0"}}}).encode(),
+                  "node_modules/left/package.json": b'{"name": "left", "version": "1.0.0"}',
+                  "node_modules/left/index.js": b"module.exports = 1\n"})
+        subprocess.run(["/usr/bin/git", "-C", wt, "init", "-q"], check=True)
+        subprocess.run(["/usr/bin/git", "-C", wt, "add", "package.json"], check=True)
+        return os.path.join(wt, "node_modules")
 
     def drive_away(self):
         self.cfg.drive_uuid = "00000000-0000-0000-0000-000000000000"
@@ -1684,7 +1703,7 @@ class TestRound5(Base):
         # D54 (b), D55, AAA-00 12-08 (staging only); naive: no command; worktree_retire could
         # only delete a cache outright
         v = self.venv(self.wt())
-        want, _ = self.M.manifest_of(v)
+        want = {rel: self.M.sha256_file(f) for rel, f in self.M.cache_walk(v)[0]}
         r = self.M.trash_cache(self.cfg, v, self.wt(), by="XDR-00")   # drive mounted: still staging
         self.assertEqual((r["where"], r["flags"]), ("mac", []))
         self.assertTrue(self.M.strictly_under(r["entry"], self.cfg.trash_staging), r)
@@ -1693,30 +1712,39 @@ class TestRound5(Base):
         self.assertEqual(got, want)
         meta = json.loads(Path(r["entry"], "entry.json").read_text())
         self.assertEqual((meta["kind"], meta["by"], meta["files"], meta["origin"]),
-                         ("worktree-cache", "XDR-00", 5, v))
+                         ("worktree-cache", "XDR-00", 4, v))
+        self.assertEqual(meta["links"], {"bin/python3": "/usr/bin/python3", "bin/python": "python3",
+                                         "lib64": "lib"})
         self.assertEqual(meta["reasons"][".venv/pyvenv.cfg"], "own")
         self.assertEqual(meta["reasons"][".venv/lib/python3.12/site-packages/pkg/__init__.py"], "record")
         self.M.trash_offload(self.cfg)
         on_drive = os.path.join(self.cfg.trash, *r["entry"].split(os.sep)[-2:])
         self.M.restore(self.cfg, on_drive)                              # restore from the drive
+        self.assertEqual(os.readlink(os.path.join(v, "bin", "python3")), "/usr/bin/python3")
+        os.unlink(os.path.join(v, "bin", "python3")); os.unlink(os.path.join(v, "bin", "python"))
+        os.unlink(os.path.join(v, "lib64"))
         self.assertEqual(self.M.manifest_of(v)[0], want)
         self.drive_away()
         v2 = self.venv(self.wt("wt2"))
-        want2, _ = self.M.manifest_of(v2)
+        want2 = {rel: self.M.sha256_file(f) for rel, f in self.M.cache_walk(v2)[0]}
         r2 = self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
         self.assertEqual(r2["where"], "mac")
         self.assertTrue(self.M.strictly_under(r2["entry"], self.cfg.trash_staging), r2)
         self.assertFalse(os.path.lexists(v2))
         self.M.restore(self.cfg, r2["entry"])                           # restore from the Mac
-        self.assertEqual(self.M.manifest_of(v2)[0], want2)
+        self.assertEqual({rel: self.M.sha256_file(f) for rel, f in self.M.cache_walk(v2)[0]}, want2)
         Path(v2, "lib", "stray.txt").write_text("mine\n")              # no record lists it
         with self.assertRaises(self.M.Refused):
             self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
         self.assertTrue(os.path.exists(os.path.join(v2, "lib", "stray.txt")))
         os.unlink(os.path.join(v2, "lib", "stray.txt"))
+        os.symlink(self.home, os.path.join(v2, "bin", "data"))         # a link venv never makes
+        with self.assertRaises(self.M.Refused):
+            self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
+        os.unlink(os.path.join(v2, "bin", "data"))
         with self.assertRaises(self.M.Refused):                         # outside the worktree
             self.M.trash_cache(self.cfg, self.mac("notwt"), os.path.dirname(self.mac("notwt")))
-        self.row("proj/v2", "mac", v2)                                  # a registered folder
+        self.row("proj/v2", "mac", os.path.join(v2, "lib"))             # a registered folder inside
         with self.assertRaises(self.M.Refused):
             self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
 
@@ -1808,9 +1836,7 @@ class TestRound5(Base):
         staged = self.M.trash_cache(self.cfg, self.venv(self.wt()), self.wt())["entry"]
         self.M.trash_offload(self.cfg)
         on_drive = os.path.join(self.cfg.trash, *staged.split(os.sep)[-2:])
-        nm = make(os.path.join(self.wt("wt3"), "node_modules"), {
-            ".package-lock.json": json.dumps({"packages": {"node_modules/left": {}}}).encode(),
-            "left/index.js": b"module.exports = 1\n"})
+        nm = self.node_modules(self.wt("wt3"))
         self.drive_away()
         on_mac = self.M.trash_cache(self.cfg, nm, self.wt("wt3"))["entry"]
         self.assertTrue(self.M.strictly_under(on_mac, self.cfg.trash_staging))
@@ -1847,7 +1873,8 @@ class TestRound5(Base):
     def test_a_cache_entry_matching_a_removed_register_row_stays_unplaced(self):
         # AAA-00 (a); naive: a removed row is no live copy, so nothing held the entry
         v = self.venv(self.wt())
-        man = self.M.store_manifest(self.cfg, self.M.manifest_of(v)[0])  # a copy that was elsewhere
+        man = self.M.store_manifest(self.cfg, {rel: self.M.sha256_file(f) for rel, f in
+                                                self.M.cache_walk(v)[0]})   # a copy that was elsewhere
         self.row("proj/was", "drive", "/Volumes/Gone/was", status="removed", sha256_manifest=man)
         r = self.M.trash_cache(self.cfg, v, self.wt())                  # not live: no refusal
         self.cfg.now = lambda: time.time() + 8 * DAY
@@ -1857,12 +1884,37 @@ class TestRound5(Base):
         self.assertIn(self.M.UNPLACED, why)
         self.assertIn("proj/was", why)
 
+    def test_tightened_rule_in_the_trash_pycache_and_tampered_bytes(self):
+        # AST-02 05d3c79 in custody.py, payload mode (G30, G33); naive (a489658): a .pyc was any
+        # name, a RECORD line needed no hash, and a trashed __pycache__ (no source beside it)
+        # could never be judged
+        pc = make(os.path.join(self.wt(), "src", "__pycache__"),
+                  {"mod.cpython-312.pyc": b"\xcb\x0d\r\n" + b"\0" * 12 + b"code"})
+        Path(self.wt(), "src", "mod.py").write_text("x = 1\n")
+        r = self.M.trash_cache(self.cfg, pc, self.wt())
+        bad = make(os.path.join(self.wt("wt2"), "src", "__pycache__"), {"rows.cpython-312.pyc": b"id,title\n1,a\n"})
+        Path(self.wt("wt2"), "src", "rows.py").write_text("x = 1\n")
+        with self.assertRaises(self.M.Refused):                         # no pyc header
+            self.M.trash_cache(self.cfg, bad, self.wt("wt2"))
+        v = self.venv(self.wt("wt3"))
+        r3 = self.M.trash_cache(self.cfg, v, self.wt("wt3"))
+        init = os.path.join(r3["entry"], "payload", ".venv", "lib", "python3.12", "site-packages", "pkg", "__init__.py")
+        os.chmod(init, 0o644)
+        Path(init).write_bytes(b"x = 2\n")                             # bytes no longer the RECORD's
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [r["entry"]])
+        self.assertIn("no package record accounts for", dict(rep["skipped"])[r3["entry"]])
+
     def test_offload_job_runs_hourly_and_when_a_volume_mounts(self):
         # D55 "mounting the drive starts a run": the launchd template (conformance; installed by
         # the user install step, not by this module)
         t = Path(SCRIPT).parent.parent / "settings" / "launchd" / "org.agent.custody-trash-offload.plist.in"
         job = plistlib.loads(t.read_bytes())
-        self.assertEqual(job["ProgramArguments"][-2:], ["@REPO@/agent-tooling/scripts/custody.py", "trash-offload"])
+        self.assertEqual(job["ProgramArguments"][-2:], ["/usr/local/bin/custody.py", "trash-offload"])
+        for arg in job["ProgramArguments"]:            # the installed, root-owned copy only
+            self.assertTrue(not arg.startswith("/") or arg.startswith(("/usr/local/bin/", "/usr/bin/")), arg)
+            self.assertNotIn("@REPO@", arg)
         self.assertEqual((job["StartOnMount"], job["StartInterval"]), (True, 3600))
 
     def test_trash_cache_cli_prints_one_json_line(self):
@@ -1879,7 +1931,7 @@ class TestRound5(Base):
             rc = self.M.main(["trash-cache", v, "--worktree", self.wt()])
         self.assertEqual(rc, 0)
         r = json.loads(out.getvalue().splitlines()[1])
-        self.assertEqual((r["where"], r["files"]), ("mac", 5))
+        self.assertEqual((r["where"], r["files"]), ("mac", 4))
 
 
 # ============================================================== invocation
@@ -2241,8 +2293,8 @@ MUTANTS += [
      "                if cfg.free(cfg.drive) - size < cfg.drive_floor:",
      "                if False:"),
     ("TestRound5.test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day",
-     "        shutil.copyfile(full, os.path.join(dest, rel))",
-     "        shutil.copy2(full, os.path.join(dest, rel))"),
+     "                shutil.copyfile(q, os.path.join(dest, rel))",
+     "                shutil.copy2(q, os.path.join(dest, rel))"),
     ("TestRound5.test_offload_never_overwrites_and_leaves_one_listed_entry_when_stopped",
      "        if theirs != whole:\n            raise Refused(",
      "        if False:\n            raise Refused("),
@@ -2279,7 +2331,26 @@ MUTANTS += [
     ("TestRound5.test_trash_cache_cli_prints_one_json_line",
      '        if cmd == "trash-cache" and len(args) in (3, 5) and args[1] == "--worktree" and (',
      '        if cmd == "trash-cache" and len(args) in (3, 5) and args[1] == "--wt" and ('),
+    ("TestRound5.test_purge_removes_a_real_cache_entry_after_7_days_wherever_it_sits",
+     "    caches = Caches(payload, payload=True)         # no git in the trash; every hash still checked",
+     "    caches = Caches(payload)"),
+    ("TestRound5.test_tightened_rule_in_the_trash_pycache_and_tampered_bytes",
+     '            return pyc_ok(os.path.join(self.wt, rel), need_source=not self.payload) and "pyc"',
+     '            return pyc_ok(os.path.join(self.wt, rel)) and "pyc"'),
+    ("TestRound5.test_tightened_rule_in_the_trash_pycache_and_tampered_bytes",
+     '    return len(head) == 4 and head[2:4] == b"\\r\\n" and (not need_source or os.path.isfile(src))',
+     '    return len(head) == 4 and (not need_source or os.path.isfile(src))'),
+    ("TestRound5.test_tightened_rule_in_the_trash_pycache_and_tampered_bytes",
+     '            return rel in rec and not os.path.islink(full) and record_hash_of(full) == rec[rel] and "record"',
+     '            return rel in rec and not os.path.islink(full) and "record"'),
+    ("TestRound5.test_trash_cache_always_goes_to_staging_and_restores_from_either_place",
+     '        if caches.accounted(os.path.relpath(os.path.join(path, rel), wt)) != "own":',
+     '        if False:'),
+    ("TestRound5.test_trash_cache_always_goes_to_staging_and_restores_from_either_place",
+     "                    os.symlink(target, q)          # only venv's own python links (D54)",
+     "                    pass"),
 ]
+
 
 
 def run_mutant(test_id, old, new=None, script=SCRIPT, prefix="custody"):
