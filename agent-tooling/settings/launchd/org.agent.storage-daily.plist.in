@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Storage policy v5, M9: the daily storage job (storage_daily.py run). Template: @HOME@ and
+     @REPO@ are filled in when the file is staged; the staged copy is in the swap's manifest.
+     Installed by storage_user_install.py; started by the one launchctl command it prints. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.agent.storage-daily</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>@REPO@/agent-tooling/scripts/storage_daily.py</string>
+    <string>run</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>6</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>@HOME@/agent/notes/data-locations/daily/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/agent/notes/data-locations/daily/launchd.log</string>
+</dict>
+</plist>

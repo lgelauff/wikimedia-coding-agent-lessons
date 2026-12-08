@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Storage policy v5, D55: the trash offload, its own job and nothing else (custody.py
+     trash-offload). Hourly, and whenever a volume is mounted; the command takes its own
+     single-instance lock, so a run started while another runs exits at once. It runs the
+     INSTALLED, root-owned /usr/local/bin/custody.py (hash in the swap's manifest), never the
+     repo copy, which agents can write (AST-02, AAA-00 12-08). Template: @HOME@ is filled in
+     when the file is staged, as for org.agent.storage-daily. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.agent.custody-trash-offload</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>/usr/local/bin/custody.py</string>
+    <string>trash-offload</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>StartOnMount</key>
+  <true/>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>@HOME@/agent/notes/data-locations/custody/offload-launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/agent/notes/data-locations/custody/offload-launchd.log</string>
+</dict>
+</plist>

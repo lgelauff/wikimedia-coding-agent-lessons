@@ -119,7 +119,7 @@ def cmd_setup():
         with open(os.path.join(p, "sibling-keep.txt"), "w") as f:
             f.write("sibling\n")
     with open(os.path.join(ROOT, "README.txt"), "w") as f:
-        f.write("Seal feasibility test, storage policy v4.1 step 2. Test files only. Safe to delete "
+        f.write("Seal feasibility test, storage policy v5 Annex C step 2. Test files only. Safe to delete "
                 "once unsealed (sudo chflags -R noschg).\n")
     print("created", ROOT)
 
