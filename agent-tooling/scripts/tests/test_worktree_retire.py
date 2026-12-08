@@ -415,6 +415,20 @@ class TestStep7b(Base):
         for name, (_, want) in cases.items():
             self.assertEqual(bool(self.R.pyc_ok(os.path.join(d, name), need_source=False)), want, name)
 
+    def test_N6_1_only_a_file_named_pyc_counts_as_a_pyc(self):
+        # V4 N6-1: data_flags reads past the header only for *.pyc, so a real header on
+        # __pycache__/d.dat hid data from it. In the trash and in the worktree alike.
+        good = PYC_MAGIC + b"\0" * 12 + b"\xe3"
+        d = os.path.join(self.wt, "pl", "__pycache__")
+        write(os.path.join(d, "m.cpython-39.pyc"), good)
+        write(os.path.join(d, "d.dat"), good)
+        write(os.path.join(self.wt, "pl", "m.py"), b"x = 1\n")
+        write(os.path.join(self.wt, "pl", "d.py"), b"x = 1\n")
+        for payload in (True, False):
+            c = self.R.Caches(self.wt, payload=payload)
+            self.assertTrue(c.accounted("pl/__pycache__/m.cpython-39.pyc"), payload)
+            self.assertFalse(c.accounted("pl/__pycache__/d.dat"), "a non-.pyc name passed as a pyc (payload=%s)" % payload)
+
     def test_D54_the_register_is_found_from_the_account_not_from_HOME(self):
         self.assertTrue(hasattr(self.R, "account_home"), "the home still comes from $HOME")
         old = os.environ.get("HOME")
@@ -715,6 +729,9 @@ MUTANTS = [
      "            and int.from_bytes(head[4:8], \"little\") in PYC_FLAGS)"),
     ("TestStep7b.test_N5_1_in_the_trash_only_a_real_pyc_header_passes",
      "            head = f.read(17)", "            head = f.read(16)"),
+    ("TestStep7b.test_N6_1_only_a_file_named_pyc_counts_as_a_pyc",
+     '        if len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith(".pyc"):',
+     '        if len(parts) >= 2 and parts[-2] == "__pycache__":'),
     ("TestStep7b.test_V4N_the_never_cache_list_is_one_tracked_file",
      'REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "never-cache.json")',
      'REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "other.json")'),
