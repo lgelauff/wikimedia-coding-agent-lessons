@@ -270,14 +270,17 @@ def under(path, top):
     return path == top or path.startswith(top + os.sep)
 
 
+SEALABLE = {"irreplaceable", "paper-output"}   # D21, D49-1, D50(b): never unknown or untested data
+
+
 def check_register(entry, rows, manifest_sha):
     """Class, drive row and the manifest hash against every other counting row of the dataset."""
     ds = [r for r in rows if r.get("dataset_id") == entry["dataset_id"]]
     if not ds:
         raise Refused("no register rows for %s" % entry["dataset_id"])
     classes = {r.get("class") for r in ds}
-    if classes != {"irreplaceable"}:
-        raise Refused("class is %s, not irreplaceable only (D21)"
+    if not classes or not classes <= SEALABLE:
+        raise Refused("class is %s, not irreplaceable or paper-output only (D21, D49-1)"
                       % ",".join(sorted(str(c) for c in classes)))
     seal = entry["seal_path"]
     drive = [r for r in ds if r.get("location") == "drive" and r.get("status") == "present"
@@ -599,7 +602,8 @@ def seal_flow(ok, refused, digest, typed, list_name, receipt_path, apply, verify
 # ---------------------------------------------------------------- unsealed list
 
 def unsealed(rows, today=None, proven=seal_proven, datasets=DATASETS):
-    """(dataset_id, bytes, age_days, why) for every irreplaceable dataset with no proven seal."""
+    """(dataset_id, bytes, age_days, why) for every irreplaceable or paper-output dataset with no
+    proven seal (D49-1)."""
     today = today or time.strftime("%Y-%m-%d")
     t0 = time.mktime(time.strptime(today, "%Y-%m-%d"))
     by = {}
@@ -608,7 +612,7 @@ def unsealed(rows, today=None, proven=seal_proven, datasets=DATASETS):
     out = []
     for ds, rs in sorted(by.items(), key=lambda kv: str(kv[0])):
         live = [r for r in rs if r.get("status") == "present"]
-        if not live or not any(r.get("class") == "irreplaceable" for r in live):
+        if not live or not any(r.get("class") in SEALABLE for r in live):
             continue
         marked = [r for r in live if r.get("location") == "drive"
                   and r.get("keep_register") == "sealed"]

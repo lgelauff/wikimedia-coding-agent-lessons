@@ -267,6 +267,26 @@ class TestPull(PullBase):
         self.assertEqual(t.writes(), [])                                # read-only on hague
         self.assertOK(self.plan(m))
 
+    def test_D49_a_sudo_recheck_is_the_hague_rows_verify_receipt(self):
+        # D49-2 (V3b R1b); naive (c6c764e): a recheck wrote no receipt, so a hague row's receipt
+        # could never be freshened after the handover (U6)
+        self.rows[0]["verified_at"] = "2026-01-01"
+        self.save_rows()
+        os.makedirs(os.path.dirname(self.cfg.ingest_target), exist_ok=True)
+        shutil.copyfile(self.cfg.register, self.cfg.ingest_target)
+        t = self.fake()
+        self.cfg.root_uid = 0                                           # run as the user: ignored
+        self.P.recheck(self.cfg, "proj/ds", "/srv/proj/ds", t)
+        applied, refused, waiting = self.M.ingest(self.cfg)
+        self.assertEqual((len(applied), len(refused)), (0, 1))
+        self.cfg.root_uid = os.getuid()                                 # sudo recheck (root stand-in)
+        self.P.recheck(self.cfg, "proj/ds", "/srv/proj/ds", t)
+        applied, refused, waiting = self.M.ingest(self.cfg)
+        self.assertEqual(len(applied), 1)
+        row = [r for r in self.M.read_tsv(self.cfg.ingest_target) if r["location"] == "hague"][0]
+        self.assertEqual(row["verified_at"], tc.TODAY)
+        self.assertEqual(t.writes(), [])
+
     def test_a_transfer_plan_older_than_7_days_is_refused(self):
         t = self.fake()
         digest = self.planned(t)
@@ -328,10 +348,11 @@ PULL_MUTANTS = [
      "    os.makedirs(os.path.dirname(dest), exist_ok=True)"),
     ("TestPull.test_F3_recheck_reads_the_bytes_and_only_a_match_frees_the_last_local_copy",
      [("    if got != want:", "    if False:"),
-      ("""                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
-                   "manifest": got,""",
-       """                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
-                   "manifest": want,""")]),
+      ('    record = {"location": "hague", "path": remote_path, "dataset_id": dataset, "manifest": got,',
+       '    record = {"location": "hague", "path": remote_path, "dataset_id": dataset, "manifest": want,')]),
+    ("TestPull.test_D49_a_sudo_recheck_is_the_hague_rows_verify_receipt",
+     "    C.write_receipt(cfg, {\"kind\": \"verify\", \"path\": remote_path, \"location\": \"hague\",",
+     "    (lambda *a, **k: None)(cfg, {\"kind\": \"verify\", \"path\": remote_path, \"location\": \"hague\","),
     ("TestPull.test_a_transfer_plan_older_than_7_days_is_refused",
      '    if cfg.now() - plan["created"] >= TRANSFER_DAYS * C.DAY:', "    if False:"),
 ]

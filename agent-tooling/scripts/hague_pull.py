@@ -225,18 +225,23 @@ def recheck(cfg, dataset, remote_path, transport):
         C.log(cfg, "recheck-failed", dataset=dataset, path=remote_path, manifest=got, want=want)
         raise Refused("hague:%s does not match its row: manifest %s, row %s"
                       % (remote_path, got[:16], want[:16]))
-    rooted = os.geteuid() == cfg.root_uid
-    if rooted:                          # the only record the gate trusts (12-08, V4-A3)
-        if not os.path.isdir(cfg.root_state):
-            os.makedirs(cfg.root_state, mode=0o755)
-    else:
-        C.store_manifest(cfg, files)    # as the caller: informational, the gate ignores it
-    C.append_line(os.path.join(cfg.root_state if rooted else cfg.state, "rechecks.jsonl"),
-                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
-                   "manifest": got, "files": len(files), "epoch": cfg.now(), "time": C.stamp(cfg),
-                   "command": "hague_pull.py recheck %s %s" % (shlex.quote(dataset), shlex.quote(remote_path))})
-    if rooted:
-        C.store_manifest(cfg, files)
+    C.store_manifest(cfg, files)
+    command = "hague_pull.py recheck %s %s" % (shlex.quote(dataset), shlex.quote(remote_path))
+    record = {"location": "hague", "path": remote_path, "dataset_id": dataset, "manifest": got,
+              "files": len(files), "command": command}
+    rooted = os.getuid() == cfg.root_uid
+    if rooted:                          # the only record the gate and ingest trust (D49-2, -3)
+        C.write_root_record(cfg, "rechecks", record)
+    else:                               # as the caller: informational, ignored by gate and ingest
+        C.append_line(os.path.join(cfg.state, "rechecks.jsonl"),
+                      dict(record, epoch=cfg.now(), time=C.stamp(cfg)))
+    # D49-2: the recheck is the hague copy's verify receipt; ingest takes it only when a root
+    # recheck record with the same path and manifest backs it (V3b L3)
+    C.write_receipt(cfg, {"kind": "verify", "path": remote_path, "location": "hague",
+                          "volume_uuid": "", "bytes": None, "files": len(files),
+                          "manifest_sha256": got, "command": command, "exit_code": 0,
+                          "dataset_ids": [dataset], "previous_manifest": [want], "changed": False,
+                          "flagged": False, "personal": False})
     C.log(cfg, "recheck", dataset=dataset, path=remote_path, manifest=got, root_written=rooted)
     return got
 

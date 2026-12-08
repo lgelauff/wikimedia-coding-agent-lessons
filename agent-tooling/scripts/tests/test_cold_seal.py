@@ -175,6 +175,20 @@ class TestManifestAndRegister(ImageCase):
         with self.assertRaisesRegex(cs.Refused, "D21"):
             self.check(e, rows)
 
+    def test_paper_output_is_sealable_unknown_is_not(self):
+        # D49-1, D50(b); naive (c6c764e): only class irreplaceable could ever be sealed, so the
+        # gate asked paper-output for a seal no tool could make
+        _, e = self.make_ds()
+        rows = self.rows_for(e)
+        for r in rows:
+            r["class"] = "paper-output"
+        self.check(e, rows)                                             # no Refused
+        rows[1]["class"] = "irreplaceable"
+        self.check(e, rows)                                             # mixed nr classes: fine
+        rows[1]["class"] = "input"
+        with self.assertRaisesRegex(cs.Refused, "D21"):
+            self.check(e, rows)
+
     def test_no_drive_row_refused(self):
         _, e = self.make_ds()
         rows = self.rows_for(e)[1:]
@@ -306,6 +320,16 @@ class TestProofAtDeleteTime(ImageCase):
                             proven=lambda p: cs.seal_proven(p, **self.vol()))
         self.assertEqual([i[0] for i in items], [e["dataset_id"]])
         self.assertIn("marked sealed, not proven", items[0][3])
+
+    def test_unsealed_lists_paper_output_too(self):
+        # D49-1; naive: the unsealed list showed class irreplaceable only
+        top, e = self.make_ds()
+        rows = self.rows_for(e)
+        for r in rows:
+            r["class"] = "paper-output"
+        items = cs.unsealed(rows, today="2026-12-06",
+                            proven=lambda p: cs.seal_proven(p, **self.vol()))
+        self.assertEqual([i[0] for i in items], [e["dataset_id"]])
 
     def test_flag_on_folder_but_not_inside_does_not_count(self):
         top, _ = self.make_ds()

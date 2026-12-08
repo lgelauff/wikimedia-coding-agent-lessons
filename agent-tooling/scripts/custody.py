@@ -18,12 +18,12 @@ Usage:
   custody.py restore ENTRY          put a trash entry back, checked against the plan's hashes
   custody.py purge [ENTRY ...]      remove trash entries older than 7 days; re-runs the gate.
                                     Under sudo, named entries may go below the minimum
-  custody.py keep-lift DATASET      log that the setter lifts the dataset's KEEP mark (D42)
   custody.py keep-release PATH      remove one KEEP lease file (the director's; logged)
-  custody.py import-tested --list FILE
-                                    write the one-time list of rows whose recipe says 'tested'
-  sudo custody.py import-tested FILE
-                                    accept that list once (its sha256 is shown and typed back)
+  custody.py accept --list-tested FILE
+                                    write the list of 'tested' facts not yet accepted
+  sudo custody.py accept FILE       Lodewijk accepts a per-dataset list (ACTION<TAB>DATASET<TAB>ARG:
+                                    tested, min0, keep-lift PATH|DATE, tier CLASS, delete-last);
+                                    each line re-checked, sha256 typed back, root-recorded
   custody.py lease-extend JOB DAYS  extend a scratch job's lease (at most 30 days a time)
                                     without rewriting the lease file
   custody.py reaper                 list expired scratch leases; remove what stayed listed 48 h
@@ -35,6 +35,8 @@ Usage:
   custody.py tier DATASET CLASS [--min0 --inputs ID,ID]
                                     the only way to change a tier; logged, applied by ingest
   custody.py selftest               the tool's own checks; the root-only part runs under sudo
+  sudo custody.py snapshot          write the root tier snapshot from today's register (D52);
+                                    the first step of the install, before anything can delete
 
 The register is read from one fixed path; there is no flag or environment variable that
 relaxes a check (A12). Under sudo the tool drops to the calling user at once and lifts exactly
@@ -603,30 +605,67 @@ def tested_recipe(text):
 
 
 def evidence(cfg):
-    """What the tool itself logged that may lower protection (Lodewijk, 12-08, V4 Q1): the
-    register can make data safer by itself, never less safe. {'recipe': {ds: {manifest}},
-    'min0': {ds}, 'keep_lifted': {ds}}. Cached per log size and time."""
-    p = os.path.join(cfg.state, "custody-log.jsonl")
-    try:
-        st = os.stat(p)
-        key = (p, st.st_size, st.st_mtime_ns)
-    except OSError:
-        key = (p, None, None)
-    if _EVIDENCE.get("key") == key:
-        return _EVIDENCE["value"]
-    ev = {"recipe": {}, "min0": set(), "keep_lifted": set()}
-    for e in read_log(cfg):
-        if e.get("event") == "recipe-test" and e.get("ok") is True and e.get("manifest"):
-            ev["recipe"].setdefault(e.get("dataset"), set()).add(e["manifest"])
-        elif e.get("event") == "tier" and e.get("min0") is True and e.get("sudo") is True:
-            ev["min0"].add(e.get("dataset_id"))
-        elif e.get("event") == "keep-lifted":
-            ev["keep_lifted"].add(e.get("dataset"))
-    _EVIDENCE.update(key=key, value=ev)
+    """Evidence that may lower protection, read only from lines root wrote in
+    notes/custody/root/accepted.jsonl (D49-3; V3b L1, L2): {'recipe': {ds: {manifest}},
+    'min0': {ds}, 'keep_lifted': {(ds, path, date)}, 'tier': {ds: class}}. The register and the
+    custody log alone never lower protection."""
+    ev = {"recipe": {}, "min0": set(), "keep_lifted": set(), "tier": {}}
+    for e in root_records(cfg, "accepted"):
+        a, ds, arg = e.get("action"), e.get("dataset"), e.get("arg") or ""
+        if a == "tested":
+            ev["recipe"].setdefault(ds, set()).add(arg)
+        elif a == "min0":
+            ev["min0"].add(ds)
+        elif a == "keep-lift" and "|" in arg:
+            path, day = arg.split("|", 1)
+            ev["keep_lifted"].add((ds, os.path.normpath(path), day))
+        elif a == "tier":
+            ev["tier"][ds] = arg
     return ev
 
 
 _EVIDENCE = {}
+
+
+def snapshot_nr(cfg, ds_ids):
+    """Was any of DS_IDS ever irreplaceable, personal or paper-output in a root tier snapshot,
+    with no later root 'tier' acceptance lowering it? The gate takes the higher of this and the
+    register (Lodewijk 2026-12-08: "Add the snapshot (b)")."""
+    snap, low = {}, {}
+    for e in root_records(cfg, "tiers"):
+        if e.get("level") == "nr":
+            snap[e.get("dataset")] = max(snap.get(e.get("dataset"), 0), float(e.get("epoch") or 0))
+    for e in root_records(cfg, "accepted"):
+        if e.get("action") == "tier":
+            low[e.get("dataset")] = max(low.get(e.get("dataset"), 0), float(e.get("epoch") or 0))
+    return any(ds in snap and low.get(ds, -1) <= snap[ds] for ds in ds_ids)
+
+
+def snapshot_tiers(cfg):
+    """Root-write the tier snapshot: every dataset the register now shows as irreplaceable,
+    personal or paper-output and the snapshot does not already hold at that level. Only a sudo
+    run can (write_root_record refuses otherwise); it can only raise a level."""
+    by = {}
+    for r in live(load_register(cfg)):
+        by.setdefault(r["dataset_id"], []).append(r)
+    n = 0
+    for ds, rs in sorted(by.items()):
+        if {r["class"] for r in rs} & NEEDS_TWO and not snapshot_nr(cfg, {ds}):
+            write_root_record(cfg, "tiers", {"dataset": ds, "level": "nr"})
+            n += 1
+    return n
+
+
+def flagged_as_kept(cfg, ds_rows):
+    """A Mac or drive copy flagged as irreplaceable (M1b) or sealed, while no root-recorded tier
+    change accepts the class the register now shows (D49-3)."""
+    flags = stat.UF_IMMUTABLE | cfg.seal_flag
+    lowered = evidence(cfg)["tier"]
+    for r in ds_rows:
+        if r["location"] in LOCAL and os.path.isabs(r["path"]) and has_flag(r["path"], flags):
+            if lowered.get(r["dataset_id"]) != r["class"]:
+                return True
+    return False
 
 
 def recipe_tested(cfg, ds_rows):
@@ -642,27 +681,38 @@ def recipe_tested(cfg, ds_rows):
 
 
 def tier(ds_rows, cfg=None):
-    """'nr' (irreplaceable: 2 copies, 1 sealed), '1c' (rebuildable) or 'unknown' (as nr).
-    Rebuildable needs a logged recipe-test; without cfg there is no evidence: never '1c'."""
+    """'nr' (irreplaceable: 2 copies, 1 sealed), '1c' (rebuildable) or 'unknown' (D50: one copy
+    off the Mac). Rebuildable needs a root-recorded recipe test; without cfg there is no
+    evidence: never '1c'. A copy that carries the irreplaceable flag (uchg) or a seal keeps the
+    dataset 'nr' until a root-recorded tier change names its present class: a hand-lowered class
+    in the register lowers nothing (D49-3)."""
     classes = {r["class"] for r in ds_rows}
     if classes & NEEDS_TWO:
         return "nr"
+    if cfg is not None and flagged_as_kept(cfg, ds_rows):
+        return "nr"
+    if cfg is not None and snapshot_nr(cfg, {r["dataset_id"] for r in ds_rows}):
+        return "nr"                       # the root tier snapshot (Lodewijk 12-08, "(b)")
     return "1c" if recipe_tested(cfg, ds_rows) else "unknown"
 
 
 def min0(ds_rows, cfg=None):
-    """The min-copies:0 mark counts only with a 'tier' log entry of Lodewijk's sudo run (V4-A5)."""
+    """The min-copies:0 mark counts only with a root-recorded acceptance (V4-A5, D49-3)."""
     if cfg is None or not any(MIN0.search(r["note"]) for r in ds_rows):
         return False
     return bool({r["dataset_id"] for r in ds_rows} & evidence(cfg)["min0"])
 
 
 def minimum_for(ds_rows, cfg=None):
-    """Counting copies a dataset must keep: 2 for irreplaceable (and unknown), else 1; 0 only for
-    a cache whose every row is class cache and carries the min-copies:0 mark (D31; V1-B6)."""
+    """Counting copies a dataset must keep: 2 for irreplaceable, personal and paper-output data;
+    1 for unknown tier (off the Mac, D50) and rebuildable data; 0 only for a cache whose every row
+    is class cache and carries the min-copies:0 mark (D31; V1-B6)."""
     rows = live(ds_rows) or ds_rows
-    if tier(rows, cfg) in ("nr", "unknown"):
+    t = tier(rows, cfg)
+    if t == "nr":
         return 2
+    if t == "unknown":
+        return 1
     return 0 if min0(rows, cfg) and all(r["class"] == "cache" for r in rows) else 1
 
 
@@ -679,8 +729,8 @@ def byte_check_command(command, remote=False):
         return False
     tool = os.path.basename(argv[0])
     verb = argv[1] if len(argv) > 1 else ""
-    if remote:
-        return (tool, verb) == ("custody.py", "verify")
+    if remote:      # D49-2, V3b L3: only a recheck over ssh, and ingest also asks for its root record
+        return (tool, verb) == ("hague_pull.py", "recheck")
     if tool in BYTE_TOOLS or (tool, verb) in TOOL_VERBS:
         return True
     return tool == "rsync" and "--checksum" in argv
@@ -705,12 +755,17 @@ def counts(row):
 
 def keep_marks(r, today=None, cfg=None):
     """Why the row's note keeps it (E1728, D42), or None. Same rule as data_locations_check, plus:
-    a KEEP-LIFTED text counts only with a 'keep-lifted' entry the tool logged (V4-A5)."""
+    a KEEP-LIFTED text counts only with a root-recorded lift bound to row, path and date."""
     note = unicodedata.normalize("NFKC", r["note"])
     if KEEP_MARK.search(note):
         return "KEEP mark in the row's note"
-    if KEEP_LIFT.search(note) and (cfg is None or r["dataset_id"] not in evidence(cfg)["keep_lifted"]):
-        return "KEEP-LIFTED text without a 'custody.py keep-lift' entry in the custody log (D42)"
+    if KEEP_LIFT.search(note):
+        lifted = evidence(cfg)["keep_lifted"] if cfg is not None else set()
+        for m in KEEP_LIFT.finditer(note):
+            if (r["dataset_id"], os.path.normpath(r["path"]), m.group(1)) not in lifted:
+                return ("KEEP-LIFTED %s on %s has no root-recorded lift for this row, path and "
+                        "date: 'sudo custody.py accept' a keep-lift line (D42, D49-3)"
+                        % (m.group(1) or "(no date)", r["path"]))
     for m in KEEP_LIFT.finditer(note):
         if not m.group(1):
             return "KEEP-LIFTED without 'YYYY-MM-DD by <lifter> (set by <setter>)'"
@@ -831,7 +886,7 @@ def verify(cfg, path):
     previous = sorted({manifest_hash(r) for r in at if manifest_hash(r)})
     changed = bool(previous) and sha not in previous
     flagged = False
-    if at and tier(ds_rows, cfg) in ("nr", "unknown") and not changed:
+    if at and tier(ds_rows, cfg) == "nr" and not changed:            # D21, D50(b)
         set_flags(path, stat.UF_IMMUTABLE, True)
         flagged = True
     vol_uuid = cfg.drive_uuid if loc == "drive" else ""
@@ -903,7 +958,14 @@ def apply_receipt(cfg, rows, rc):
         remote = rc.get("location") not in LOCAL
         if not byte_check_command(rc.get("command", ""), remote=remote):
             return "refused", ("command is not a byte check (P017): %r" % rc.get("command")) + (
-                "; a remote receipt counts only from custody.py verify (V1-B2)" if remote else "")
+                "; a remote receipt counts only from hague_pull.py recheck (D49-2)" if remote else "")
+        if remote and not any(
+                e.get("location") == rc.get("location")
+                and os.path.normpath(e.get("path") or "") == os.path.normpath(rc["path"])
+                and e.get("manifest") == rc.get("manifest_sha256")
+                and abs(float(e.get("epoch") or 0) - float(rc.get("epoch") or 0)) < 600
+                for e in root_records(cfg, "rechecks")):
+            return "refused", "no root-written recheck backs this remote receipt (V3b L3, D49-3)"
         sha = rc.get("manifest_sha256", "")
         if not re.match(r"^[0-9a-f]{64}$", sha):
             return "refused", "no sha256 manifest hash"
@@ -934,11 +996,13 @@ def apply_receipt(cfg, rows, rc):
         if rc.get("changed") and tier(ds_rows, cfg) in ("nr", "unknown"):
             return "refused", "irreplaceable copy changed since its row; the director decides"
         for r in match:
-            r["bytes"] = str(rc["bytes"])
+            if rc.get("bytes") is not None:
+                r["bytes"] = str(rc["bytes"])
             r["sha256_manifest"] = sha
             r["verified_at"] = time.strftime("%Y-%m-%d", time.localtime(float(rc.get("epoch") or 0))) \
                 if rc.get("epoch") else rc["time"][:10]
-            r["verified_how"] = "custody.py verify: sha256 manifest, %s files (%s)" % (
+            r["verified_how"] = ("hague_pull.py recheck: sha256 over ssh" if remote else
+                                 "custody.py verify: sha256 manifest") + ", %s files (%s)" % (
                 rc["files"], rc.get("session") or "no session")
             r["updated_at"] = rc["time"][:16]
             r["updated_by"] = "custody.py ingest"
@@ -1149,7 +1213,7 @@ def remote_rechecked(cfg, r):
     want = manifest_hash(r)
     p = os.path.join(cfg.root_state, "rechecks.jsonl")
     if not want or not root_written(cfg, p):
-        return None
+        return None              # D49-3: written only by a sudo recheck
     found = None
     with open(p) as f:
         for line in f:
@@ -1184,6 +1248,48 @@ def stored_manifest_matches(cfg, want):
     """The recheck stored the full hash list; it must still hash to the row's manifest."""
     entries = load_manifest(cfg, want)
     return entries is not None and manifest_sha(entries) == want
+
+
+def copies_check(cfg, ds, ds_rows, good, t):
+    """(sealed-copy block or None, below-minimum message or None) for one dataset after a delete.
+    D50 (2026-12-08): seals and two locations only for irreplaceable, personal and paper-output
+    data ('nr'); unknown tier needs one counting copy off the Mac, Mac copies do not count for
+    it; rebuildable ('1c') needs one anywhere, or none with the minimum-0 mark."""
+    sealed_msg = None
+    if t == "nr" and not [r for r in good if r["location"] == "drive" and seal_proven(r["path"], cfg)[0]]:
+        sealed_msg = ("%s is irreplaceable and no sealed copy remains (unsealed original or its "
+                      "only sealed copy): refused in every case" % ds)
+    minimum = minimum_for(ds_rows, cfg)
+    enough = [r for r in good if r["location"] != "mac"] if t == "unknown" else good
+    if len(enough) >= minimum:
+        return sealed_msg, None
+    if t == "unknown" and good:
+        why = "no counting copy off the Mac after (only: %s)" % ", ".join(sorted({place(r) for r in good}))
+    else:
+        why = "%d counting cop%s after, minimum %d (%s)" % (
+            len(good), "y" if len(good) == 1 else "ies", minimum, "last copy" if not good else "below minimum")
+    return sealed_msg, "%s: %s" % (ds, why)
+
+
+def root_records(cfg, name):
+    """Lines of notes/custody/root/NAME.jsonl, only when root wrote the file (D49-3)."""
+    p = os.path.join(cfg.root_state, name + ".jsonl")
+    if not root_written(cfg, p):
+        return []
+    out = []
+    with open(p) as f:
+        for line in f:
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out
+
+
+def accepted(cfg, ds, action):
+    """Did Lodewijk accept ACTION for dataset DS in a per-dataset sudo list (D49-5, D50)?"""
+    return any(e.get("dataset") == ds and e.get("action") == action
+               for e in root_records(cfg, "accepted"))
 
 
 def remote_only(cfg, ds, loc, good, notes):
@@ -1364,11 +1470,9 @@ def gate_registered(cfg, rows, plan, path, loc, targets, lift, sudo, retiring_pa
         plan["remaining"] += [{"dataset_id": ds, "location": r["location"], "path": r["path"],
                                "manifest": manifest_hash(r) or ""} for r in good]
         t = tier(live(ds_rows), cfg)
-        if t in ("nr", "unknown"):
-            sealed = [r for r in good if r["location"] == "drive" and seal_proven(r["path"], cfg)[0]]
-            if not sealed:
-                blocks.append("%s is irreplaceable and no sealed copy remains (unsealed original "
-                              "or its only sealed copy): refused in every case" % ds)
+        sealed_msg, short_msg = copies_check(cfg, ds, ds_rows, good, t)
+        if sealed_msg:
+            blocks.append(sealed_msg)
         minimum = minimum_for(ds_rows, cfg)
         msg = remote_only(cfg, ds, loc, good, notes)
         if msg:
@@ -1376,14 +1480,17 @@ def gate_registered(cfg, rows, plan, path, loc, targets, lift, sudo, retiring_pa
                 notes.append("LIFTED by sudo: " + msg)
             else:
                 blocks.append(msg + "; only Lodewijk's sudo run lifts it")
-        if len(good) < minimum:
-            msg = "%s: %d counting cop%s after, minimum %d (%s)" % (
-                ds, len(good), "y" if len(good) == 1 else "ies", minimum,
-                "last copy" if not good else "below minimum")
-            if "minimum" in lift:
-                notes.append("LIFTED by sudo: " + msg)
+        if short_msg and t == "unknown":
+            if accepted(cfg, ds, "delete-last"):
+                notes.append("LIFTED by Lodewijk's accepted per-dataset list: " + short_msg)
             else:
-                blocks.append(msg + "; only Lodewijk's sudo run lifts it")
+                blocks.append(short_msg + "; only a per-dataset list Lodewijk accepts under sudo "
+                              "lifts it (D50, T10)")
+        elif short_msg:
+            if "minimum" in lift:
+                notes.append("LIFTED by sudo: " + short_msg)
+            else:
+                blocks.append(short_msg + "; only Lodewijk's sudo run lifts it")
         for r in ds_rows:
             if re.search(r"delete-exception:", r["note"], re.I):
                 notes.append("%s carries a delete-exception note; it lifts nothing" % ds)
@@ -1500,13 +1607,13 @@ def lease_extend(cfg, job, days):
 
 def older_than_lease(job):
     """A path in the job older than its lease file, or None (S8_10, V4-A1b). The lease's time is
-    the later of its 'created' field and the lease file's change time, which no user can set
-    back: a lease written into an old folder never makes the folder temporary."""
+    the lease file's change time, which no user can set back; the JSON's 'created' field is never
+    read for it (V4 re-check R2): a lease written into an old folder never makes it temporary."""
     lp = os.path.join(job, LEASE_FILE)
     lease = read_lease(job)
     if lease is None:
         return job
-    created = max(lease["created"], os.lstat(lp).st_ctime) - SLACK
+    created = os.lstat(lp).st_ctime - SLACK      # never the JSON's 'created' (V4 re-check R2)
     for d, dirs, files in os.walk(job, followlinks=False):
         for n in [""] + dirs + files:
             q = os.path.join(d, n) if n else d
@@ -1623,6 +1730,8 @@ def cancel(cfg, digest):
 
 def apply(cfg, digest, sudo=False):
     """Carry out a plan: re-run the gate, refuse if any fact changed, then trash and remove."""
+    if sudo:
+        snapshot_tiers(cfg)              # every sudo run renews the root tier snapshot
     if not cfg.apply_enabled:
         raise Refused("apply is switched off (Annex C, swap switch 1): retire is dry-run only")
     full, plan = load_plan(cfg, digest)
@@ -1659,6 +1768,10 @@ def apply(cfg, digest, sudo=False):
         if t["dataset_id"]:
             write_receipt(cfg, {"kind": "removed", "location": t["location"], "path": t["path"],
                                 "dataset_id": t["dataset_id"], "plan": full, "trash": entry})
+    if sudo and entry and plan_liftable(plan):
+        # D49-4: the one sudo run also authorises this entry's purge in 7 days, root-recorded
+        write_root_record(cfg, "lifts", {"entry": entry, "manifest": manifest_sha(held_manifest(entry)),
+                                         "plan": full})
     log(cfg, "apply", digest=full, target=plan["target"], trash=entry, sudo=sudo)
     return entry
 
@@ -1866,7 +1979,7 @@ def restore(cfg, entry):
             ds_ids = sorted({t["dataset_id"] for t in meta["targets"] if t["dataset_id"]})
             rows = read_tsv(cfg.register)
             ds_rows = [r for r in rows if r["dataset_id"] in ds_ids]
-            if ds_ids and tier(ds_rows, cfg) in ("nr", "unknown"):   # M1b, V1-B4
+            if ds_ids and tier(ds_rows, cfg) == "nr":                # M1b, V1-B4, D50(b)
                 set_flags(origin, stat.UF_IMMUTABLE, True)
                 flagged = True
             if ds_ids:
@@ -1920,7 +2033,7 @@ def purge(cfg, sudo=False, lift_entries=()):
                     report["skipped"].append((entry, "not confirmed"))
                     continue
                 why = None
-            elif why and named:
+            elif why and (named or lift_recorded(cfg, entry, held)):
                 why = purge_gate(cfg, rows, meta, True, held, entry)   # lifts minimum and F3 only
             if why:
                 if why == UNPLACED:
@@ -1972,6 +2085,13 @@ def unplaced_prompt(cfg, rows, entry, held, size):
             "Type its folder name to purge it: " % (
                 entry, UNPLACED, len(held), size, manifest_sha(held),
                 "\n".join(hits[:20]) if hits else "  none"))
+
+
+def lift_recorded(cfg, entry, held):
+    """Did Lodewijk's sudo apply of this entry record a lift for exactly these bytes (D49-4)?"""
+    sha = manifest_sha(held)
+    return any(os.path.normpath(e.get("entry") or "") == os.path.normpath(entry)
+               and e.get("manifest") == sha for e in root_records(cfg, "lifts"))
 
 
 def held_manifest(entry):
@@ -2037,15 +2157,16 @@ def purge_gate(cfg, rows, meta, sudo, held=None, entry=None):
         if blocks:
             return "; ".join(blocks)
         t = tier(live(ds_rows) or ds_rows, cfg)
-        minimum = minimum_for(ds_rows, cfg)
-        if t in ("nr", "unknown") and not any(
-                r["location"] == "drive" and seal_proven(r["path"], cfg)[0] for r in good):
+        sealed_msg, short_msg = copies_check(cfg, ds, ds_rows, good, t)
+        if sealed_msg:
             return "%s: no sealed copy remains" % ds
         msg = remote_only(cfg, ds, meta.get("location") or "mac", good, notes)
         if msg and not sudo:
             return msg
-        if len(good) < minimum and not sudo:
-            return "%s: %d counting copies, minimum %d" % (ds, len(good), minimum)
+        if short_msg and t == "unknown" and not accepted(cfg, ds, "delete-last"):
+            return short_msg + "; only a per-dataset list Lodewijk accepts under sudo (D50)"
+        if short_msg and t != "unknown" and not sudo:
+            return short_msg
     return None
 
 
@@ -2307,68 +2428,6 @@ def sorted_glob_worktrees(parent):
 
 # ---------------------------------------------------------------- tier (M3)
 
-IMPORT_TESTED = False   # held: its evidence would land in the agent-writable log (V3b section 3)
-
-
-def tested_list(cfg):
-    """The one-time import list (12-08, AAA-00 (e)): every dataset whose rows say 'tested' in
-    free text, not irreplaceable, with no recipe-test logged yet; one 'DATASET<TAB>MANIFEST' line
-    per current manifest. Lodewijk accepts it once with 'sudo custody.py import-tested FILE'."""
-    by = {}
-    for r in live(load_register(cfg)):
-        by.setdefault(r["dataset_id"], []).append(r)
-    lines = []
-    for ds, rs in sorted(by.items()):
-        if {r["class"] for r in rs} & NEEDS_TWO or recipe_tested(cfg, rs):
-            continue
-        if not any(tested_recipe(r["rebuild"]) for r in rs):
-            continue
-        for m in sorted({manifest_hash(r) for r in rs if manifest_hash(r)}):
-            lines.append("%s\t%s\n" % (ds, m))
-    return "".join(lines)
-
-
-def import_tested(cfg, listfile, sudo):
-    """Accept a tested_list file in one sudo run: Lodewijk sees its sha256 and types its first
-    12 characters; each line becomes a recipe-test entry marked as imported (V4-A5, Q1:
-    lowering protection needs sudo). Every line must still match the register, or nothing is
-    imported. Real recipe-tests replace these over time."""
-    if not IMPORT_TESTED:
-        raise Refused("import-tested is held until Lodewijk answers V3b question 3 (R3: "
-                      "root-recorded evidence); nothing imported")
-    if not sudo:
-        raise Refused("import-tested is Lodewijk's sudo run (lowering protection, 12-08)")
-    with open(listfile, "rb") as f:
-        raw = f.read()
-    sha = sha256_bytes(raw)
-    by = {}
-    for r in live(load_register(cfg)):
-        by.setdefault(r["dataset_id"], []).append(r)
-    entries = []
-    for n, line in enumerate(raw.decode().splitlines(), 1):
-        try:
-            ds, man = line.split("\t")
-        except ValueError:
-            raise Refused("line %d is not DATASET<TAB>MANIFEST" % n)
-        rs = by.get(ds, [])
-        if not rs or {r["class"] for r in rs} & NEEDS_TWO:
-            raise Refused("line %d: %s has no live rows or is irreplaceable" % (n, ds))
-        if not any(tested_recipe(r["rebuild"]) for r in rs):
-            raise Refused("line %d: %s does not say 'tested' in its rebuild column" % (n, ds))
-        if man not in {manifest_hash(r) for r in rs}:
-            raise Refused("line %d: %s has no row with manifest %s" % (n, ds, man[:16]))
-        entries.append((ds, man))
-    if not entries:
-        raise Refused("the list is empty")
-    typed = cfg.tty("%s\n%d datasets, list sha256 %s\nType the first 12 characters of the hash "
-                    "to accept them as tested: " % (listfile, len({e[0] for e in entries}), sha))
-    if (typed or "").strip() != sha[:12]:
-        raise Refused("not confirmed; nothing imported")
-    for ds, man in entries:
-        log(cfg, "recipe-test", dataset=ds, manifest=man, ok=True, imported=sha, sudo=True)
-    return len(entries), sha
-
-
 def keep_release(cfg, path):
     """Remove exactly one KEEP lease file (V3b R7): a regular file named KEEP, not a symlink, in
     a real folder outside the trash. Logged. Who may run it is the director's (rule only)."""
@@ -2394,12 +2453,116 @@ def keep_release(cfg, path):
     return text
 
 
-def keep_lift(cfg, dataset):
-    """Log that the setter lifts a KEEP mark (D42). Who runs it is rule only: the setter."""
-    rows = [r for r in live(load_register(cfg)) if r["dataset_id"] == dataset]
-    if not rows:
-        raise Refused("no live register rows for %s" % dataset)
-    log(cfg, "keep-lifted", dataset=dataset)
+def write_root_record(cfg, name, obj):
+    """Append OBJ to notes/custody/root/NAME.jsonl as root (D49-3). Only a sudo run can: its
+    real user is root and it lifts its effective user back to root for this one write."""
+    if os.getuid() != cfg.root_uid:
+        raise Refused("only Lodewijk's sudo run writes root records")
+    euid = os.geteuid()
+    try:
+        if euid != cfg.root_uid:
+            os.seteuid(cfg.root_uid)
+        if not os.path.isdir(cfg.root_state):
+            os.makedirs(cfg.root_state, mode=0o755)
+        p = os.path.join(cfg.root_state, name + ".jsonl")
+        append_line(p, dict(obj, time=stamp(cfg), epoch=cfg.now()))
+        os.chmod(p, 0o644)
+    finally:
+        if os.geteuid() != euid:
+            os.seteuid(euid)
+
+
+ACCEPT_ACTIONS = ("tested", "min0", "keep-lift", "tier", "delete-last")
+
+
+def accept_candidates(cfg):
+    """Lines for 'sudo custody.py accept': every not yet accepted 'tested' fact, from the
+    register's free text (D49: the one-time import) and from recipe-tests the tool logged as ok.
+    Lodewijk reads the list before he accepts it; the sudo run re-checks each line."""
+    by = {}
+    for r in live(load_register(cfg)):
+        by.setdefault(r["dataset_id"], []).append(r)
+    have = evidence(cfg)["recipe"]
+    lines = set()
+    for ds, rs in by.items():
+        if {r["class"] for r in rs} & NEEDS_TWO:
+            continue
+        mans = {manifest_hash(r) for r in rs if manifest_hash(r)} - have.get(ds, set())
+        if any(tested_recipe(r["rebuild"]) for r in rs):
+            lines |= {("tested", ds, m) for m in mans}
+    for e in read_log(cfg):
+        if e.get("event") == "recipe-test" and e.get("ok") is True and e.get("dataset") in by:
+            if e.get("manifest") in {manifest_hash(r) for r in by[e["dataset"]]} - have.get(e["dataset"], set()):
+                lines.add(("tested", e["dataset"], e["manifest"]))
+    return "".join("%s\t%s\t%s\n" % x for x in sorted(lines))
+
+
+def check_accept_line(cfg, by, action, ds, arg):
+    """Why a list line does not match the register now, or None (D49-5: per dataset, never a
+    blanket; re-checked at sudo time)."""
+    rs = by.get(ds)
+    if not rs:
+        return "%s has no live register rows (one dataset id per line, no patterns)" % ds
+    classes = {r["class"] for r in rs}
+    if "pii" in classes:
+        return "personal data is not handled by lists (D43)"
+    if action == "tested":
+        if classes & NEEDS_TWO:
+            return "%s is irreplaceable or paper-output: no recipe makes it rebuildable" % ds
+        if arg not in {manifest_hash(r) for r in rs}:
+            return "no row of %s has manifest %s" % (ds, arg[:16])
+    elif action == "min0":
+        if classes != {"cache"} or not any(MIN0.search(r["note"]) for r in rs):
+            return "the minimum-0 mark is for a cache whose rows carry min-copies:0 (D31)"
+    elif action == "keep-lift":
+        path, _, day = arg.partition("|")
+        if not [r for r in rs if os.path.normpath(r["path"]) == os.path.normpath(path)
+                and day and ("KEEP-LIFTED " + day) in r["note"]]:
+            return "no row of %s at %s carries 'KEEP-LIFTED %s'" % (ds, path, day)
+    elif action == "tier":
+        if arg not in CLASSES or arg == "pii" or classes != {arg}:
+            return "the register does not show class %s on every row of %s" % (arg, ds)
+    elif action == "delete-last":
+        if tier(rs, cfg) != "unknown":
+            return "delete-last is for unknown-tier data only (D50, T10)"
+    else:
+        return "unknown action %s (one of %s)" % (action, ", ".join(ACCEPT_ACTIONS))
+    return None
+
+
+def accept_list(cfg, listfile, sudo):
+    """Lodewijk's one sudo run over a per-dataset list (D49-3, D49-5, D50): lines
+    ACTION<TAB>DATASET<TAB>ARG, each re-checked against the register now; he sees the list's
+    sha256 and types its first 12 characters; then every line becomes a root-written record."""
+    if not sudo:
+        raise Refused("accept is Lodewijk's sudo run (D49-3)")
+    snapshot_tiers(cfg)
+    with open(listfile, "rb") as f:
+        raw = f.read()
+    sha = sha256_bytes(raw)
+    by = {}
+    for r in live(load_register(cfg)):
+        by.setdefault(r["dataset_id"], []).append(r)
+    entries = []
+    for n, line in enumerate(raw.decode().splitlines(), 1):
+        parts = line.split("\t")
+        if len(parts) != 3:
+            raise Refused("line %d is not ACTION<TAB>DATASET<TAB>ARG" % n)
+        why = check_accept_line(cfg, by, *parts)
+        if why:
+            raise Refused("line %d: %s; nothing accepted" % (n, why))
+        entries.append(parts)
+    if not entries:
+        raise Refused("the list is empty")
+    typed = cfg.tty("%s\n%d lines, %d datasets, list sha256 %s\nType the first 12 characters of the "
+                    "hash to accept them: " % (listfile, len(entries), len({e[1] for e in entries}), sha))
+    if (typed or "").strip() != sha[:12]:
+        raise Refused("not confirmed; nothing accepted")
+    for action, ds, arg in entries:
+        write_root_record(cfg, "accepted", {"action": action, "dataset": ds, "arg": arg, "list": sha})
+    log(cfg, "accept", list=sha, lines=len(entries))
+    return len(entries), sha
+
 
 def tier_change(cfg, dataset, new, min0_mark=False, inputs=(), sudo=False):
     rows = load_register(cfg)
@@ -2445,6 +2608,10 @@ def tier_change(cfg, dataset, new, min0_mark=False, inputs=(), sudo=False):
         raise
     write_receipt(cfg, dict(entry, kind="tier"))
     log(cfg, "tier", **entry)
+    if sudo and (lowering or min0_mark):                     # D49-3: the sudo run is the evidence
+        write_root_record(cfg, "accepted", {"action": "tier", "dataset": dataset, "arg": new})
+        if min0_mark:
+            write_root_record(cfg, "accepted", {"action": "min0", "dataset": dataset, "arg": ""})
     return entry
 
 
@@ -2503,7 +2670,8 @@ def selftest(home, sudo=False, uid=None):
                    location="mac", path=data, sha256_manifest=sha, rebuild="tested 2026-01-01",
                    **{"class": "derived"})
         write_atomic(cfg.register, dump_tsv([row]))
-        log(cfg, "recipe-test", dataset="t/ds", manifest=sha, ok=True)    # tested recipe (V4-A5)
+        cfg.root_uid = os.getuid()          # 0 under sudo; the test user otherwise
+        write_root_record(cfg, "accepted", {"action": "tested", "dataset": "t/ds", "arg": sha})
 
         def plan_blocks_below_minimum():
             p = plan_retire(cfg, data)
@@ -2580,9 +2748,16 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     try:
         uid, gid, home, sudo = caller()
-        if sudo and cmd not in ("apply", "purge", "tier", "selftest", "import-tested"):
+        if sudo and cmd not in ("apply", "purge", "tier", "selftest", "accept", "snapshot"):
             raise Refused("%s runs as yourself, not under sudo" % cmd)
         cfg = Cfg(home)
+        if cmd == "snapshot" and not args:
+            if not sudo:
+                raise Refused("snapshot is a sudo run: 'sudo custody.py snapshot' (D52)")
+            print("tier snapshot: %d dataset(s) added" % snapshot_tiers(cfg))
+            return 0
+        if sudo:
+            snapshot_tiers(cfg)          # every sudo run renews the root tier snapshot (12-08 (b))
         if cmd == "verify" and len(args) == 1:
             r = verify(cfg, args[0])
             print("VERIFIED %s  %d files  %d bytes  manifest %s%s" % (
@@ -2647,26 +2822,22 @@ def main(argv):
             new = lease_extend(cfg, args[0], args[1])
             print("lease of %s runs until %s" % (args[0], time.strftime("%Y-%m-%d %H:%M", time.localtime(new))))
             return 0
-        if cmd == "import-tested" and len(args) == 2 and args[0] == "--list":
+        if cmd == "accept" and len(args) == 2 and args[0] == "--list-tested":
             if os.path.lexists(args[1]):
                 raise Refused("%s exists; nothing is overwritten" % args[1])
-            text = tested_list(cfg)
+            text = accept_candidates(cfg)
             with open(args[1], "x") as f:
                 f.write(text)
-            print("wrote %d lines, sha256 %s; accept with: sudo custody.py import-tested %s"
+            print("wrote %d lines, sha256 %s; read it, then: sudo custody.py accept %s"
                   % (text.count("\n"), sha256_bytes(text.encode()), args[1]))
             return 0
-        if cmd == "import-tested" and len(args) == 1:
-            n, sha = import_tested(cfg, args[0], sudo)
-            print("IMPORTED %d tested rows from list %s" % (n, sha))
+        if cmd == "accept" and len(args) == 1:
+            n, sha = accept_list(cfg, args[0], sudo)
+            print("ACCEPTED %d lines from list %s (root-recorded)" % (n, sha))
             return 0
         if cmd == "keep-release" and len(args) == 1:
             keep_release(cfg, args[0])
             print("KEEP lease removed: %s" % args[0])
-            return 0
-        if cmd == "keep-lift" and len(args) == 1:
-            keep_lift(cfg, args[0])
-            print("KEEP lift logged for %s" % args[0])
             return 0
         if cmd == "recipe-test" and len(args) == 2:
             print("RECIPE MATCHES manifest %s" % recipe_test(cfg, args[0], args[1]))

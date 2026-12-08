@@ -126,7 +126,9 @@ class Base(unittest.TestCase):
                     writers=lambda p: [], drive_floor=0, mac_floor=0, apply_enabled=True,
                     repo_parents=[os.path.join(self.home, "dev")], session="test-session",
                     tty=lambda prompt: self.typed, trash=os.path.join(self.ddir, ".custody-trash"),
-                    denied=[os.path.join(self.home, "Data_pii")])
+                    denied=[os.path.join(self.home, "Data_pii")],
+                    root_uid=os.getuid())   # the test user stands in for root; tests that
+                                            # need "a user, not root" set root_uid = 0
         base.update(kw)
         return self.M.Cfg(self.home, **base)
 
@@ -152,12 +154,18 @@ class Base(unittest.TestCase):
         self.rows.append(r)
         self.save_rows()
         if evidence and cls not in M.NEEDS_TWO and M.tested_recipe(r["rebuild"]) and manifest_of_row(r):
-            M.log(self.cfg, "recipe-test", dataset=ds, manifest=manifest_of_row(r), ok=True)
+            self.root_accept("tested", ds, manifest_of_row(r))
         return r
 
     def sudo_min0(self, ds):
-        """Lodewijk's sudo tier run setting the min-copies:0 mark, as the tool logs it."""
-        self.M.log(self.cfg, "tier", dataset_id=ds, min0=True, sudo=True)
+        """Lodewijk's sudo run accepting the min-copies:0 mark, as root records it."""
+        self.root_accept("min0", ds)
+
+    def root_accept(self, action, ds, arg=""):
+        """A line Lodewijk accepted under sudo, written as root would (D49-3); the test user
+        stands in for root."""
+        self.cfg.root_uid = os.getuid()
+        self.M.write_root_record(self.cfg, "accepted", {"action": action, "dataset": ds, "arg": arg})
 
     def save_rows(self):
         self.M.write_atomic(self.cfg.register, self.M.dump_tsv(self.rows))
@@ -619,7 +627,7 @@ class TestStep8(Base):
         # D26; naive: tier is a free-text edit
         m = self.mac("t16")
         self.row("proj/t16", "mac", m, "irreplaceable")
-        self.M.log(self.cfg, "recipe-test", dataset="proj/t16", manifest=self.rows[-1]["sha256_manifest"], ok=True)
+        self.root_accept("tested", "proj/t16", self.rows[-1]["sha256_manifest"])
         with self.assertRaises(self.M.Refused):
             self.M.tier_change(self.cfg, "proj/t16", "derived")
         e = self.M.tier_change(self.cfg, "proj/t16", "derived", sudo=True)
@@ -632,7 +640,7 @@ class TestStep8(Base):
         d = self.drv("t16b")
         self.seal(d)
         self.row("proj/t16b", "drive", d, "irreplaceable")
-        self.M.log(self.cfg, "recipe-test", dataset="proj/t16b", manifest=self.rows[-1]["sha256_manifest"], ok=True)
+        self.root_accept("tested", "proj/t16b", self.rows[-1]["sha256_manifest"])
         self.M.tier_change(self.cfg, "proj/t16b", "derived")
 
     def test_S8_17_reaper_lists_first_and_removes_nothing_listed_under_48h(self):
@@ -839,17 +847,30 @@ class TestFixRound(Base):
         self.assertIn("future", refused[0][1])
 
     def test_B2b_a_remote_receipt_counts_only_from_custody_verify(self):
-        # V1-B2; naive: a hand-written "sha256sum" receipt freshens a hague row
+        # V1-B2, V3b L3, D49-2; naive: a hand-written "sha256sum" or "custody.py verify" receipt
+        # dropped into the inbox freshens a hague row
         self.row("proj/b2b", "hague", "/srv/b2b", verified_at="2026-01-01")
         self.shadow()
         os.makedirs(self.cfg.inbox)
+        now = time.time()
         rc = {"kind": "verify", "path": "/srv/b2b", "location": "hague", "bytes": 1, "files": 1,
               "manifest_sha256": "c" * 64, "command": "sha256sum -c SUMS", "exit_code": 0,
-              "dataset_ids": ["proj/b2b"], "time": TODAY + " 10:00:00", "epoch": time.time()}
-        Path(self.cfg.inbox, "hand.json").write_text(json.dumps(rc))
+              "dataset_ids": ["proj/b2b"], "time": TODAY + " 10:00:00", "epoch": now}
+        for i, cmd in enumerate(("sha256sum -c SUMS", "custody.py verify /srv/b2b",
+                                 "hague_pull.py recheck proj/b2b /srv/b2b")):
+            Path(self.cfg.inbox, "hand%d.json" % i).write_text(json.dumps(dict(rc, command=cmd)))
+        self.cfg.root_uid = 0                                           # root, as in the field
         applied, refused, waiting = self.M.ingest(self.cfg)
-        self.assertEqual(len(refused), 1)
+        self.assertEqual((len(applied), len(refused)), (0, 3))
         self.assertEqual(self.shadow_rows()[0]["verified_at"], "2026-01-01")
+        self.root_accept("tested", "x", "")                             # root stand-in on
+        self.M.write_root_record(self.cfg, "rechecks", {"location": "hague", "path": "/srv/b2b",
+                                                        "manifest": "c" * 64})
+        Path(self.cfg.inbox, "recheck.json").write_text(json.dumps(
+            dict(rc, command="hague_pull.py recheck proj/b2b /srv/b2b", epoch=time.time())))
+        applied, refused, waiting = self.M.ingest(self.cfg)
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(self.shadow_rows()[0]["verified_at"], TODAY)
 
     def test_B2c_a_remote_receipt_alone_never_frees_the_last_local_copy(self):
         # V1-B2, the smallest safe guard; naive: a fresh hague receipt counts like a re-hash
@@ -910,6 +931,7 @@ class TestFixRound(Base):
         self.row("proj/b5", "drive", d)
         digest, plan = self.M.retire(self.cfg, d)
         self.assertOK(plan)
+        self.root_accept("tier", "proj/b5", "derived")        # its flag must not raise the tier
         self.seal(d)                                         # its uchg (M1b)
         os.chflags(os.path.dirname(d), stat.UF_IMMUTABLE)    # a parent that cannot change
         with self.assertRaises(self.M.Refused):
@@ -962,7 +984,7 @@ class TestFixRound(Base):
         want = self.rows[0]["sha256_manifest"]
         self.row("proj/f3", "hague", "/srv/f3", sha256_manifest=want)
         self.cfg.root_uid = os.getuid()               # stands in for root (V4-A3)
-        os.makedirs(self.cfg.root_state, mode=0o755)
+        os.makedirs(self.cfg.root_state, mode=0o755, exist_ok=True)
         log = os.path.join(self.cfg.root_state, "rechecks.jsonl")
 
         def recheck(manifest, epoch):
@@ -1049,7 +1071,7 @@ class TestFixRound2(Base):
         later = time.strftime("%Y-%m-%d", time.localtime(time.time() + 8 * DAY))
         self.row("proj/a4", "hague", "/srv/a4", sha256_manifest=want, verified_at=later)
         self.cfg.root_uid = os.getuid()
-        os.makedirs(self.cfg.root_state, mode=0o755)
+        os.makedirs(self.cfg.root_state, mode=0o755, exist_ok=True)
         self.M.append_line(os.path.join(self.cfg.root_state, "rechecks.jsonl"),
                            {"location": "hague", "path": "/srv/a4", "manifest": want,
                             "epoch": time.time(), "time": "t"})
@@ -1168,9 +1190,12 @@ class TestFixRound2(Base):
         c = self.mac("a5")
         self.row("proj/a5", "mac", c, "cache", evidence=False,
                  note="min-copies:0 set by XDR-00 2026-12-07")
-        self.assertBlocks(self.plan(c), "irreplaceable")              # read at its strictest
-        self.M.log(self.cfg, "recipe-test", dataset="proj/a5",
+        self.assertBlocks(self.plan(c), "per-dataset list")           # read at its strictest (D50)
+        self.M.log(self.cfg, "recipe-test", dataset="proj/a5",           # a log line lowers nothing
                    manifest=self.rows[0]["sha256_manifest"], ok=True)
+        self.M.log(self.cfg, "tier", dataset_id="proj/a5", min0=True, sudo=True)
+        self.assertBlocks(self.plan(c), "per-dataset list")
+        self.root_accept("tested", "proj/a5", self.rows[0]["sha256_manifest"])
         self.assertBlocks(self.plan(c), "last copy")                  # min0 needs the sudo run
         self.sudo_min0("proj/a5")
         self.assertOK(self.plan(c))
@@ -1181,7 +1206,9 @@ class TestFixRound2(Base):
         self.row("proj/a5k", "mac", m, note="KEEP-LIFTED 2026-12-01 by Lodewijk")
         self.row("proj/a5k", "drive", self.drv("a5k"))
         self.assertBlocks(self.plan(m), "keep-lift")
-        self.M.keep_lift(self.cfg, "proj/a5k")
+        self.root_accept("keep-lift", "proj/a5k", m + "|2026-11-30")      # another date: no
+        self.assertBlocks(self.plan(m), "keep-lift")
+        self.root_accept("keep-lift", "proj/a5k", m + "|2026-12-01")
         self.assertOK(self.plan(m))
 
     def test_A3_an_agent_written_recheck_line_lifts_nothing(self):
@@ -1191,8 +1218,9 @@ class TestFixRound2(Base):
         want = self.rows[0]["sha256_manifest"]
         self.row("proj/a3", "hague", "/srv/a3", sha256_manifest=want)
         line = {"location": "hague", "path": "/srv/a3", "manifest": want, "epoch": time.time(), "time": "t"}
+        self.cfg.root_uid = 0                                           # root, as in the field
         self.M.append_line(os.path.join(self.cfg.state, "rechecks.jsonl"), line)
-        os.makedirs(self.cfg.root_state, mode=0o755)
+        os.makedirs(self.cfg.root_state, mode=0o755, exist_ok=True)
         self.M.append_line(os.path.join(self.cfg.root_state, "rechecks.jsonl"), line)   # user-owned
         self.assertBlocks(self.plan(m), "remote receipt never makes the last local copy retirable")
         self.cfg.root_uid = os.getuid()                                 # control: as if root wrote it
@@ -1292,38 +1320,41 @@ class TestFixRound2(Base):
         with self.assertRaises(self.M.Refused):                       # V3b: nothing extended
             self.M.lease_extend(self.cfg, old, 2)
 
-    def test_import_tested_accepts_todays_tested_rows_in_one_sudo_run(self):
-        # 12-08, AAA-00 (e); naive (before): free-text 'tested' rows stay unknown until each
-        # dataset's recipe is run, or a hand-typed list is believed without sudo or a check
-        with self.assertRaises(self.M.Refused) as cm:                # held (V3b question 3)
-            self.M.import_tested(self.cfg, os.devnull, sudo=True)
-        self.assertIn("held", str(cm.exception))
-        self.addCleanup(setattr, self.M, "IMPORT_TESTED", self.M.IMPORT_TESTED)
-        self.M.IMPORT_TESTED = True
+    def test_accept_list_takes_per_dataset_lines_in_one_sudo_run(self):
+        # D49-3, D49-5 (12-08); naive (c6c764e): 'tested' and min0 came from the agent-writable
+        # log, and unknown data's last copy had no per-dataset way out at all
         m = self.mac("imp")
         self.row("proj/imp", "mac", m, evidence=False)
-        self.row("proj/imp", "drive", self.drv("imp"), evidence=False)
-        self.assertBlocks(self.plan(m), "irreplaceable")
+        self.row("proj/imp", "mac", self.mac("imp-second"), evidence=False)
+        self.assertBlocks(self.plan(m), "no counting copy off the Mac")
         lst = os.path.join(self.tmp, "tested.tsv")
-        Path(lst).write_text(self.M.tested_list(self.cfg))
+        Path(lst).write_text(self.M.accept_candidates(self.cfg))
+        self.assertIn("tested\tproj/imp\t", Path(lst).read_text())
         sha = hashlib.sha256(Path(lst).read_bytes()).hexdigest()
+        self.cfg.root_uid = os.getuid()
         self.typed = sha[:12]                                           # only sudo is missing
         with self.assertRaises(self.M.Refused):
-            self.M.import_tested(self.cfg, lst, sudo=False)
-        self.assertFalse(any(e.get("imported") for e in self.M.read_log(self.cfg)))
+            self.M.accept_list(self.cfg, lst, sudo=False)
+        self.assertEqual(self.M.root_records(self.cfg, "accepted"), [])
         self.typed = "0" * 12
         with self.assertRaises(self.M.Refused):
-            self.M.import_tested(self.cfg, lst, sudo=True)
-        bad = os.path.join(self.tmp, "tampered.tsv")
-        Path(bad).write_text("proj/imp\t" + "e" * 64 + "\n")
-        self.typed = hashlib.sha256(Path(bad).read_bytes()).hexdigest()[:12]
-        with self.assertRaises(self.M.Refused):
-            self.M.import_tested(self.cfg, bad, sudo=True)
-        self.assertFalse(any(e.get("imported") for e in self.M.read_log(self.cfg)))   # nothing
+            self.M.accept_list(self.cfg, lst, sudo=True)
+        real = self.rows[0]["sha256_manifest"]
+        for bad_line in ("tested\tproj/imp\t" + "e" * 64, "tested\tproj/*\t" + real,
+                         "delete-last\tproj/imp\t"):
+            bad = os.path.join(self.tmp, "bad.tsv")
+            Path(bad).write_text(bad_line + "\n")
+            self.typed = hashlib.sha256(Path(bad).read_bytes()).hexdigest()[:12]
+            if bad_line.startswith("delete-last"):
+                self.M.accept_list(self.cfg, bad, sudo=True)            # unknown tier: allowed
+                continue
+            with self.assertRaises(self.M.Refused):
+                self.M.accept_list(self.cfg, bad, sudo=True)
+        self.assertEqual([e["action"] for e in self.M.root_records(self.cfg, "accepted")], ["delete-last"])
         self.typed = sha[:12]
-        self.M.import_tested(self.cfg, lst, sudo=True)
+        self.M.accept_list(self.cfg, lst, sudo=True)
         self.assertOK(self.plan(m))
-        self.assertEqual(self.M.tested_list(self.cfg), "")              # nothing left to import
+        self.assertEqual(self.M.accept_candidates(self.cfg), "")        # nothing left to accept
 
     # ---- V3b, released by AAA-00 (12-08)
 
@@ -1382,6 +1413,137 @@ class TestFixRound2(Base):
         self.cfg.purge_cap = 200 * self.M.GIB
         self.assertEqual(self.M.purge(self.cfg)["purged"], [entry])
 
+    # ---- round 3: D50 (2026-12-08), D49
+
+    def accept(self, ds, action):
+        """A per-dataset line Lodewijk accepted under sudo, as root records it (D49-5)."""
+        self.cfg.root_uid = os.getuid()
+        os.makedirs(self.cfg.root_state, mode=0o755, exist_ok=True)
+        self.M.append_line(os.path.join(self.cfg.root_state, "accepted.jsonl"),
+                           {"dataset": ds, "action": action})
+
+    def test_D50_unknown_tier_needs_one_copy_off_the_mac_and_no_seal(self):
+        # D50; naive (c6c764e): unknown counted as irreplaceable: two locations and a seal
+        m = self.mac("d50")
+        self.row("proj/d50", "mac", m, evidence=False)
+        d = self.drv("d50")
+        self.row("proj/d50", "drive", d, evidence=False)
+        self.assertOK(self.plan(m))                                     # one copy off the Mac
+        m2 = self.mac("d50b", {"b.txt": b"b\n"})                      # own bytes: purge checks
+        self.row("proj/d50b", "mac", m2, evidence=False)                # every dataset that holds them
+        self.row("proj/d50b", "mac", self.mac("d50b-twin", {"b.txt": b"b\n"}), evidence=False)
+        self.assertBlocks(self.plan(m2), "no counting copy off the Mac")   # Mac copies don't count
+        last = self.mac("d50c", {"c.txt": b"c\n"})
+        self.row("proj/d50c", "mac", last, evidence=False)
+        self.assertBlocks(self.plan(last, lift=("minimum",), sudo=True), "per-dataset list")
+        other = self.mac("d50d", {"d.txt": b"d\n"})                    # another unknown last copy
+        self.row("proj/d50d", "mac", other, evidence=False)
+        self.accept("proj/d50c", "delete-last")
+        self.assertOK(self.plan(last))
+        self.assertBlocks(self.plan(other), "per-dataset list")          # the list names d50c only
+        tf = self.mac("d50t", {"t.txt": b"t\n"})                       # step 8: Toolforge only
+        self.row("proj/d50t", "mac", tf, evidence=False)
+        self.row("proj/d50t", "toolforge", "/data/project/x/d50t", evidence=False,
+                 sha256_manifest=self.rows[-1]["sha256_manifest"])
+        self.assertBlocks(self.plan(tf), "per-dataset list")
+        do = self.drv("d50o", {"o.txt": b"o\n"})                        # last copy off the Mac
+        self.row("proj/d50o", "drive", do, evidence=False)
+        self.row("proj/d50o", "mac", self.mac("d50o", {"o.txt": b"o\n"}), evidence=False)
+        self.assertBlocks(self.plan(do), "no counting copy off the Mac")
+        digest, plan = self.M.retire(self.cfg, m)                      # purge: no seal asked
+        entry = self.M.apply(self.cfg, digest)
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [entry])
+
+    def test_D50_seals_and_two_locations_only_for_irreplaceable_and_paper_output(self):
+        # D50(b); control that the strict rule still holds where it belongs
+        m = self.mac("po")
+        self.row("proj/po", "mac", m, "paper-output")
+        self.row("proj/po", "drive", self.drv("po"), "paper-output")
+        self.assertBlocks(self.plan(m), "no sealed copy remains")
+        self.assertBlocks(self.plan(m), "minimum 2")
+
+    def test_D49_a_hand_lowered_class_on_flagged_copies_lowers_nothing(self):
+        # D49-3 under D50: once unknown is lighter than irreplaceable, typing 'derived' over
+        # 'irreplaceable' would halve the protection; the copies' own flags keep it 'nr'
+        m = self.mac("hl")
+        self.row("proj/hl", "mac", m, "derived", evidence=False)
+        d = self.drv("hl")
+        self.row("proj/hl", "drive", d, "derived", evidence=False)
+        self.seal(m)                                                    # verified as irreplaceable
+        self.seal(d)
+        self.assertBlocks(self.plan(m), "minimum 2")
+        self.root_accept("tier", "proj/hl", "derived")                  # Lodewijk's sudo tier run
+        self.assertOK(self.plan(m))
+
+    def test_D49_one_sudo_apply_also_authorises_the_purge(self):
+        # D49-4 (V3b R4); naive (c6c764e): a below-minimum delete needs a second sudo sitting,
+        # 'sudo custody.py purge ENTRY', 7 days after the sudo apply
+        m = self.mac("one")
+        self.row("proj/one", "mac", m)                                  # its only copy
+        digest, plan = self.M.retire(self.cfg, m)
+        self.assertBlocks(plan, "only Lodewijk's sudo run lifts it")
+        self.cfg.root_uid = os.getuid()                                 # the sudo run, as root
+        self.typed = "proj/one"
+        entry = self.M.apply(self.cfg, digest, sudo=True)
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        with open(os.path.join(entry, "payload", "a.txt"), "ab") as f:  # other bytes: no lift
+            f.write(b"!")
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [])
+        with open(os.path.join(entry, "payload", "a.txt"), "wb") as f:
+            f.write(b"alpha\n")
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [entry])     # no second sudo
+
+    def test_tier_snapshot_keeps_a_retyped_row_at_its_highest_tier(self):
+        # D52 (POLICY-v5 M3 item 9, step 8); Lodewijk 12-08, "Add the snapshot (b)"; naive (before): a row retyped from
+        # irreplaceable to derived on never-verified, unflagged data read as unknown (D50 floor)
+        m = self.mac("snap")
+        self.row("proj/snap", "mac", m, "irreplaceable")
+        self.row("proj/snap", "drive", self.drv("snap"), "irreplaceable")
+        self.assertEqual(self.M.snapshot_tiers(self.cfg), 1)           # a sudo run (root stand-in)
+        self.assertEqual(self.M.snapshot_tiers(self.cfg), 0)           # only raises, once
+        for r in self.rows:
+            r["class"] = "derived"                                      # typed into the register
+        self.save_rows()
+        self.assertBlocks(self.plan(m), "minimum 2")                    # still irreplaceable
+        self.root_accept("tier", "proj/snap", "derived")                # only a sudo tier line
+        self.assertOK(self.plan(m))
+        for r in self.rows:                                             # D52: raised in the register:
+            r["class"] = "paper-output"                                 # the higher tier at once
+        self.save_rows()
+        self.assertBlocks(self.plan(m), "minimum 2")
+
+    def test_tier_snapshot_is_never_written_outside_a_sudo_run(self):
+        # naive: any run (or session) could write or reset the snapshot
+        m = self.mac("snap2")
+        self.row("proj/snap2", "mac", m, "irreplaceable")
+        self.cfg.root_uid = 0                                           # a user, not root
+        with self.assertRaises(self.M.Refused):
+            self.M.snapshot_tiers(self.cfg)
+        self.M.retire(self.cfg, m)
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.root_state, "tiers.jsonl")))
+
+    def test_R2_a_lease_saying_created_0_makes_no_old_folder_temporary(self):
+        # V4 re-check R2 (12-08); naive (c19b6a1): age judged on the lease JSON's 'created'
+        root = self.scratch_root()
+        job = make(os.path.join(root, "old-data"))                     # three days old
+        Path(job, self.M.LEASE_FILE).write_text(json.dumps({"owner": "x", "created": 0, "expires": 1}))
+        self.assertBlocks(self.plan(job), "older than the lease")
+        rep = self.reap_twice(1, 4)
+        self.assertTrue(os.path.exists(os.path.join(job, "a.txt")))
+        self.assertTrue(any("older than the lease" in why for _, why in rep["refused"]), rep)
+
+    def test_snapshot_command_is_a_sudo_run_only(self):
+        # D52 install seed; naive (before): no command wrote the snapshot on its own
+        import contextlib, io
+        err = io.StringIO()
+        self.addCleanup(setattr, self.M, "caller", self.M.caller)      # the test home, never the real one
+        self.M.caller = lambda: (os.getuid(), os.getgid(), self.home, False)
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            rc = self.M.main(["snapshot"])
+        self.assertEqual(rc, 2)
+        self.assertIn("sudo custody.py snapshot", err.getvalue())
+
     def recipe(self, name, body):
         p = os.path.join(self.tmp, "recipes", name)
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -1406,6 +1568,10 @@ class TestFixRound2(Base):
         applied, refused, waiting = self.M.ingest(self.cfg)
         self.assertEqual((len(applied), refused), (1, []))
         rows = self.M.read_tsv(self.cfg.ingest_target)
+        self.assertEqual(self.M.tier(rows, self.cfg), "unknown")        # a user run is not evidence
+        man = self.rows[0]["sha256_manifest"]
+        self.assertIn("tested\tproj/rt\t" + man, self.M.accept_candidates(self.cfg))
+        self.root_accept("tested", "proj/rt", man)
         self.assertEqual(self.M.tier(rows, self.cfg), "1c")
 
 
@@ -1481,10 +1647,10 @@ MUTANTS = [
     ("TestStep8.test_S8_04_a_target_appended_to_after_registration_blocks",
      '            elif t["manifest"] != want:', "            elif False:"),
     ("TestStep8.test_S8_06_a_last_copy_with_a_delete_exception_note_still_blocks",
-     '"last copy" if not good else "below minimum")\n            if "minimum" in lift:',
-     '"last copy" if not good else "below minimum")\n            if "minimum" in lift or any("delete-exception:" in r["note"] for r in ds_rows):'),
+     '        elif short_msg:\n            if "minimum" in lift:',
+     '        elif short_msg:\n            if "minimum" in lift or any("delete-exception:" in r["note"] for r in ds_rows):'),
     ("TestStep8.test_S8_07_below_minimum_without_sudo_is_refused",
-     "        if len(good) < minimum:", "        if len(good) < 1 and minimum:"),
+     "    if len(enough) >= minimum:", "    if len(enough) >= 1 or not minimum:"),
     ("TestStep8.test_S8_08_under_sudo_a_sealed_path_is_refused",
      'raise Refused("under sudo a sealed path is refused: %s" % r["path"])', "pass"),
     ("TestStep8.test_S8_09_an_unregistered_path_with_no_keeper_and_no_lease_is_refused",
@@ -1536,7 +1702,8 @@ MUTANTS = [
     ("TestStep8.test_S8_apply_refuses_when_a_listed_fact_changed",
      "        if facts_digest(now_plan) != facts_digest(old_facts):", "        if False:"),
     ("TestStep8.test_S8_irreplaceable_happy_path_needs_a_sealed_remaining_copy",
-     "            if not sealed:\n                blocks.append", "            if False:\n                blocks.append"),
+     "    if t == \"nr\" and not [r for r in good if r[\"location\"] == \"drive\" and seal_proven(r[\"path\"], cfg)[0]]:",
+     "    if False:"),
     ("TestStep8.test_S8_apply_is_switched_off_in_the_installed_tool",
      "APPLY_ENABLED = False ", "APPLY_ENABLED = True "),
     ("TestStep8.test_S8_only_the_canonical_register_is_read",
@@ -1551,7 +1718,7 @@ MUTANTS = [
     ("TestFixRound.test_B2a_a_receipt_from_the_future_is_refused",
      '    if float(rc.get("epoch", 0)) > cfg.now() + FUTURE_SLACK:', "    if False:"),
     ("TestFixRound.test_B2b_a_remote_receipt_counts_only_from_custody_verify",
-     '        return (tool, verb) == ("custody.py", "verify")', "        pass"),
+     '        return (tool, verb) == ("hague_pull.py", "recheck")', "        pass"),
     ("TestFixRound.test_B2c_a_remote_receipt_alone_never_frees_the_last_local_copy",
      '    return ("%s: every remaining copy is remote', '    return None and ("%s: every remaining copy is remote'),
     ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",   # the old gate
@@ -1578,7 +1745,7 @@ MUTANTS = [
      "                old = older_than_lease(job)\n                if old:\n                    report",
      "                old = None\n                if old:\n                    report"),
     ("TestFixRound2.test_A1b_the_reaper_never_reaps_a_folder_with_a_lease_planted_later",
-     '    created = max(lease["created"], os.lstat(lp).st_ctime) - SLACK',
+     "    created = os.lstat(lp).st_ctime - SLACK      # never the JSON's 'created' (V4 re-check R2)",
      '    created = lease["created"] - SLACK'),
     ("TestFixRound2.test_A4_purge_keeps_the_F3_rule",
      '        msg = remote_only(cfg, ds, meta.get("location") or "mac", good, notes)',
@@ -1614,8 +1781,8 @@ MUTANTS = [
     ("TestFixRound2.test_A5_register_free_text_never_lowers_protection",
      '    return bool({r["dataset_id"] for r in ds_rows} & evidence(cfg)["min0"])', "    return True"),
     ("TestFixRound2.test_A5_a_typed_keep_lifted_lifts_nothing",
-     '    if KEEP_LIFT.search(note) and (cfg is None or r["dataset_id"] not in evidence(cfg)["keep_lifted"]):',
-     "    if False:"),
+     '            if (r["dataset_id"], os.path.normpath(r["path"]), m.group(1)) not in lifted:',
+     '            if not lifted:'),
     ("TestFixRound2.test_A3_an_agent_written_recheck_line_lifts_nothing",
      '    if not want or not root_written(cfg, p):', "    if not want or not os.path.exists(p):"),
     ("TestFixRound2.test_A2_purge_re_derives_what_a_forged_entry_json_hides",
@@ -1624,8 +1791,8 @@ MUTANTS = [
       ('    if meta.get("class") == "duplicate" or not ds_ids:',
        '    if not ds_ids:\n        return None\n    if meta.get("class") == "duplicate":')]),
     ("TestFixRound2.test_A2_sudo_lifts_the_minimum_only_for_named_entries",
-     "            elif why and named:",
-     '            elif why and (named or (sudo and meta.get("lifted"))):'),
+     "            elif why and (named or lift_recorded(cfg, entry, held)):",
+     '            elif why and (named or lift_recorded(cfg, entry, held) or (sudo and meta.get("lifted"))):'),
     ("TestFixRound2.test_A2_sudo_lifts_the_minimum_only_for_named_entries",
      '            meta = dict(meta, bytes=size, plan=meta.get("plan"))', '            meta = dict(meta, plan=meta.get("plan"))'),
     ("TestFixRound2.test_R22_a_folder_planted_in_the_trash_is_never_purged",
@@ -1656,19 +1823,62 @@ MUTANTS = [
     ("TestFixRound2.test_lease_extend_keeps_an_extended_job_temporary",
      '                lease["expires"] = max(lease["expires"], float(json.load(f)["expires"]))',
      "                pass"),
-    ("TestFixRound2.test_import_tested_accepts_todays_tested_rows_in_one_sudo_run",
-     '    if (typed or "").strip() != sha[:12]:\n        raise Refused("not confirmed; nothing imported")',
-     '    if False:\n        raise Refused("not confirmed; nothing imported")'),
-    ("TestFixRound2.test_import_tested_accepts_todays_tested_rows_in_one_sudo_run",
-     "        if man not in {manifest_hash(r) for r in rs}:", "        if False:"),
-    ("TestFixRound2.test_import_tested_accepts_todays_tested_rows_in_one_sudo_run",
-     '    if not sudo:\n        raise Refused("import-tested is', '    if False:\n        raise Refused("import-tested is'),
+    ("TestFixRound2.test_D50_unknown_tier_needs_one_copy_off_the_mac_and_no_seal",
+     "    if t == \"nr\" and not [r for r in good if r[\"location\"] == \"drive\" and seal_proven(r[\"path\"], cfg)[0]]:",
+     "    if t in (\"nr\", \"unknown\") and not [r for r in good if r[\"location\"] == \"drive\" and seal_proven(r[\"path\"], cfg)[0]]:"),
+    ("TestFixRound2.test_D50_unknown_tier_needs_one_copy_off_the_mac_and_no_seal",
+     '    enough = [r for r in good if r["location"] != "mac"] if t == "unknown" else good',
+     "    enough = good"),
+    ("TestFixRound2.test_D50_unknown_tier_needs_one_copy_off_the_mac_and_no_seal",
+     '            if accepted(cfg, ds, "delete-last"):', "            if True:"),
+    ("TestFixRound2.test_D50_unknown_tier_needs_one_copy_off_the_mac_and_no_seal",
+     "    if t == \"unknown\":\n        return 1", "    if t == \"unknown\":\n        return 2"),
+    ("TestFixRound2.test_D50_seals_and_two_locations_only_for_irreplaceable_and_paper_output",
+     "    if t == \"nr\":\n        return 2", "    if t == \"nr\":\n        return 1"),
+    ("TestFixRound2.test_accept_list_takes_per_dataset_lines_in_one_sudo_run",
+     '    if (typed or "").strip() != sha[:12]:\n        raise Refused("not confirmed; nothing accepted")',
+     '    if False:\n        raise Refused("not confirmed; nothing accepted")'),
+    ("TestFixRound2.test_accept_list_takes_per_dataset_lines_in_one_sudo_run",
+     "        if arg not in {manifest_hash(r) for r in rs}:", "        if False:"),
+    ("TestFixRound2.test_accept_list_takes_per_dataset_lines_in_one_sudo_run",
+     '    if not sudo:\n        raise Refused("accept is', '    if False:\n        raise Refused("accept is'),
+    ("TestFixRound2.test_accept_list_takes_per_dataset_lines_in_one_sudo_run",
+     '    rs = by.get(ds)\n    if not rs:', '    rs = by.get(ds) or by.get("proj/imp")\n    if not rs:'),
+    ("TestFixRound2.test_A5_register_free_text_never_lowers_protection",
+     '    ev = {"recipe": {}, "min0": set(), "keep_lifted": set(), "tier": {}}\n    for e in root_records(cfg, "accepted"):', '    ev = {"recipe": {}, "min0": set(), "keep_lifted": set(), "tier": {}}\n    for e in root_records(cfg, "accepted") + [\n            dict(x, action="tested", dataset=x.get("dataset"), arg=x.get("manifest")) for x in read_log(cfg)\n            if x.get("event") == "recipe-test"]:'),
+    ("TestFixRound2.test_D49_a_hand_lowered_class_on_flagged_copies_lowers_nothing",
+     "    if cfg is not None and flagged_as_kept(cfg, ds_rows):\n        return \"nr\"",
+     "    if False:\n        return \"nr\""),
+    ("TestFixRound2.test_D49_a_hand_lowered_class_on_flagged_copies_lowers_nothing",
+     '            if lowered.get(r["dataset_id"]) != r["class"]:', "            if True:"),
+    ("TestFixRound2.test_D49_one_sudo_apply_also_authorises_the_purge",
+     "            elif why and (named or lift_recorded(cfg, entry, held)):", "            elif why and named:"),
+    ("TestFixRound2.test_D49_one_sudo_apply_also_authorises_the_purge",
+     "               and e.get(\"manifest\") == sha for e in root_records(cfg, \"lifts\"))",
+     "               for e in root_records(cfg, \"lifts\"))"),
+    ("TestFixRound.test_B2b_a_remote_receipt_counts_only_from_custody_verify",
+     '        if remote and not any(', '        if False and not any('),
+    ("TestFixRound2.test_tier_snapshot_keeps_a_retyped_row_at_its_highest_tier",
+     '    if cfg is not None and snapshot_nr(cfg, {r["dataset_id"] for r in ds_rows}):',
+     "    if False:"),
+    ("TestFixRound2.test_tier_snapshot_keeps_a_retyped_row_at_its_highest_tier",
+     "    return any(ds in snap and low.get(ds, -1) <= snap[ds] for ds in ds_ids)",
+     "    return any(ds in snap for ds in ds_ids)"),
+    ("TestFixRound2.test_tier_snapshot_is_never_written_outside_a_sudo_run",
+     '    if os.getuid() != cfg.root_uid:\n        raise Refused("only Lodewijk',
+     '    if False:\n        raise Refused("only Lodewijk'),
+    ("TestFixRound2.test_R2_a_lease_saying_created_0_makes_no_old_folder_temporary",
+     "    created = os.lstat(lp).st_ctime - SLACK      # never the JSON's 'created' (V4 re-check R2)",
+     '    created = lease["created"] - SLACK'),
+    ("TestFixRound2.test_snapshot_command_is_a_sudo_run_only",
+     "            if not sudo:\n                raise Refused(\"snapshot is a sudo run",
+     "            if False:\n                raise Refused(\"snapshot is a sudo run"),
     ("TestFixRound.test_A10_a_removed_row_carries_the_full_plan_digest",
      '"removed by custody.py apply %s" % rc["plan"]', '"removed by custody.py apply %s" % rc["plan"][:12]'),
     ("TestFixRound.test_A19_a_young_copy_stays_young_when_the_copies_log_is_gone",
      "    if born is not None and cfg.now() - born < FRESH_SECONDS:", "    if False:"),
     ("TestFixRound.test_B4_restore_re_registers_and_re_flags",
-     '            if ds_ids and tier(ds_rows, cfg) in ("nr", "unknown"):   # M1b, V1-B4',
+     '            if ds_ids and tier(ds_rows, cfg) == "nr":                # M1b, V1-B4, D50(b)',
      "            if False:"),
     ("TestFixRound.test_B4_restore_re_registers_and_re_flags",
      '            if ds_ids:\n                write_receipt(cfg, {"kind": "restored"',
