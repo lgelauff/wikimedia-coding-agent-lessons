@@ -106,6 +106,18 @@ def make(path, files=None, backdate=True):
     return path
 
 
+# The never-cache list as worktree_retire's settings/never-cache.json gives it (AST-02, 05d3c79);
+# the installed copy is /usr/local/bin/never-cache.json, root-owned (V4 N5-3).
+NEVER_FIXTURE = {
+    "folders": ["data", "output*", "out", "results", "figures", "notebooks", "runs", "reports",
+                "exports", ".claude", "snapshots"],
+    "types": [".parquet", ".csv", ".tsv", ".jsonl", ".json.gz", ".gz", ".zst", ".sqlite", ".db",
+              ".npz", ".pkl", ".feather", ".xlsx", ".pdf", ".png"],
+    "max_file_bytes": 50000000,
+    "types_unless_recorded": [".json", ".txt", ".md", ".html", ".xml", ".log", ".joblib", ".onnx",
+                              ".bin", ".wav", ".mp3", ".mp4", ".jpg", ".svg", ".tex"]}
+
+
 class Base(unittest.TestCase):
     M = custody
 
@@ -132,7 +144,14 @@ class Base(unittest.TestCase):
                     root_state=os.path.join(self.home, "rootstate"))   # the test user stands in for root; tests that
                                             # need "a user, not root" set root_uid = 0
         base.update(kw)
-        return self.M.Cfg(self.home, **base)
+        cfg = self.M.Cfg(self.home, **base)
+        cfg.never_cache = os.path.join(self.home, "never-cache.json")   # the test user stands in
+        cfg.never_owner = os.getuid()                                    # for root (N5-3)
+        if not os.path.exists(cfg.never_cache):
+            os.makedirs(self.home, exist_ok=True)
+            Path(cfg.never_cache).write_text(json.dumps(NEVER_FIXTURE))
+            os.chmod(cfg.never_cache, 0o644)
+        return cfg
 
     def tearDown(self):
         unflag(self.tmp)
@@ -1748,7 +1767,7 @@ class TestRound5(Base):
         with self.assertRaises(self.M.Refused):
             self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
 
-    def test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day(self):
+    def test_offload_moves_staging_to_the_drive_and_waits_7_days_there(self):
         # D55; naive: Mac trash had nowhere to go, and a copy's new ctime restarted the 7 days
         pii = make(os.path.join(self.home, "agent", "pii-trash", "x"))  # not staging: untouched
         self.drive_away()
@@ -1778,7 +1797,9 @@ class TestRound5(Base):
         real = self.cfg.ctime                                           # the copy is 6 days younger
         self.cfg.ctime = lambda q: real(q) + (6 * DAY if self.M.under(q, self.cfg.trash) else 0)
         self.cfg.now = lambda: time.time() + 7.5 * DAY
-        self.assertEqual(self.M.purge(self.cfg)["purged"], [dest])      # day 7 of its trash day
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [])          # the copy's 7 days count (N5-2)
+        self.cfg.now = lambda: time.time() + 13.5 * DAY
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [dest])
 
     def test_offload_never_overwrites_and_leaves_one_listed_entry_when_stopped(self):
         # D55; naive: no offload
@@ -1932,6 +1953,108 @@ class TestRound5(Base):
         self.assertEqual(rc, 0)
         r = json.loads(out.getvalue().splitlines()[1])
         self.assertEqual((r["where"], r["files"]), ("mac", 4))
+
+
+class TestRound6(Base):
+    """V4 re-check part 5 (N5-1 to N5-4). Naive: custody.py 284ddeb."""
+    wt, venv, drive_away, drive_back = TestRound5.wt, TestRound5.venv, TestRound5.drive_away, TestRound5.drive_back
+
+    HDR = b"\xcb\x0d\r\n" + b"\0" * 12                 # CPython 3.12 magic, flags 0, time, size
+
+    def pyc(self, name, body):
+        pc = make(os.path.join(self.wt(name), "src", "__pycache__"), {"mod.cpython-312.pyc": body})
+        Path(self.wt(name), "src", "mod.py").write_text("x = 1\n")      # the source: the worktree accepts it
+        return self.M.trash_cache(self.cfg, pc, self.wt(name))["entry"]
+
+    def test_N5_1_a_trashed_pyc_needs_a_real_header_and_data_behind_one_is_flagged(self):
+        # naive (284ddeb): bytes 2-3 alone made a pyc, and magic bytes were read at offset 0 only
+        real = self.pyc("ok", self.HDR + b"\xe3" + b"\0" * 40)
+        forged = self.pyc("nomagic", b"\0\0\r\n" + b"\0" * 12 + b"\xe3" + b"\0" * 40)
+        flags2 = self.pyc("flags", b"\xcb\x0d\r\n" + b"\2\0\0\0" + b"\0" * 8 + b"\xe3" + b"\0" * 40)
+        nocode = self.pyc("nocode", self.HDR + b"x = 1, 2, 3\n" * 4)
+        behind = self.pyc("behind", self.HDR + b"\xe3" + b"PAR1" + b"\0" * 64 + b"PAR1")
+        v = self.venv(self.wt("v"), extra={
+            "pkg/a.h5": b"\x89HDF\r\n\x1a\n" + b"\0" * 32, "pkg/b.npy": b"\x93NUMPY\x01\x00" + b"\0" * 32,
+            "pkg/c.feather": b"ARROW1\0\0" + b"\0" * 32, "pkg/d.pkl": b"\x80\x04\x95" + b"\0" * 32,
+            "pkg/e.xz": b"\xfd7zXZ\x00" + b"\0" * 32, "pkg/f.bz2": b"BZh91AY&SY" + b"\0" * 32,
+            "pkg/g.7z": b"7z\xbc\xaf\x27\x1c" + b"\0" * 32})
+        r = self.M.trash_cache(self.cfg, v, self.wt("v"))
+        self.assertEqual(sorted((a.split("/")[-1], b.split()[0]) for a, b in r["flags"]),
+                         [("a.h5", "HDF5"), ("b.npy", "npy"), ("c.feather", "feather"), ("d.pkl", "pickle"),
+                          ("e.xz", "xz"), ("f.bz2", "bz2"), ("g.7z", "7z")])
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [real])
+        skipped = dict(rep["skipped"])
+        for e in (forged, flags2, nocode):
+            self.assertIn("no package record accounts for", skipped[e])
+        self.assertIn("parquet magic bytes", skipped[behind])
+        self.assertIn("HDF5", skipped[r["entry"]])
+
+    def test_N5_2_an_offloaded_entry_is_never_younger_than_its_drive_ctimes(self):
+        # naive (284ddeb): an offload record and the day folder's name replaced the drive ctimes
+        staged = self.M.trash_cache(self.cfg, self.venv(self.wt()), self.wt())["entry"]
+        self.M.trash_offload(self.cfg)
+        on_drive = os.path.join(self.cfg.trash, *staged.split(os.sep)[-2:])
+        old = os.path.join(self.cfg.trash, "2000-01-01", os.path.basename(on_drive))
+        os.makedirs(os.path.dirname(old))
+        os.rename(on_drive, old)                                        # an agent renames the entry,
+        ej = os.path.join(old, "entry.json")                            # backdates entry.json
+        Path(ej).write_text(json.dumps(dict(json.loads(Path(ej).read_text()), trashed_at=0.0)))
+        self.M.log(self.cfg, "offload-entry", entry=old, staged=staged, mac_time=0.0, day="2000-01-01",
+                   manifest=self.M.manifest_sha(self.M.held_manifest(old)))
+        self.cfg.now = lambda: time.time() + 1 * DAY
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [])
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [old])
+
+    def test_N5_3_the_never_cache_list_holds_in_trash_cache_and_in_purge(self):
+        # naive (284ddeb): only worktree_retire read never-cache.json
+        v = self.venv(self.wt("res"), extra={"pkg/results/run.py": b"x = 1\n"})
+        with self.assertRaisesRegex(self.M.Refused, "never-cache folder results"):
+            self.M.trash_cache(self.cfg, v, self.wt("res"))
+        self.assertTrue(os.path.isdir(v))
+        good = self.cfg.never_cache
+        self.cfg.never_cache = os.path.join(self.home, "missing.json")
+        v2 = self.venv(self.wt("miss"))
+        with self.assertRaisesRegex(self.M.Refused, "never-cache list .* not readable"):
+            self.M.trash_cache(self.cfg, v2, self.wt("miss"))
+        self.assertTrue(os.path.isdir(v2))
+        self.cfg.never_cache = good
+        e1 = self.M.trash_cache(self.cfg, self.venv(self.wt()), self.wt())["entry"]
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        self.cfg.never_cache = os.path.join(self.home, "missing.json")  # purge: no list, no purge
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [])
+        self.assertIn("not readable", dict(rep["skipped"])[e1])
+        stricter = os.path.join(self.home, "never2.json")              # the list grew since
+        Path(stricter).write_text(json.dumps(dict(NEVER_FIXTURE, folders=NEVER_FIXTURE["folders"] + ["pkg"])))
+        self.cfg.never_cache = stricter
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [])
+        self.assertIn("never-cache folder pkg", dict(rep["skipped"])[e1])
+        self.cfg.never_cache = good
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [e1])
+
+    def test_N5_4_restore_makes_only_python_links_into_the_venv_or_a_system_python(self):
+        # naive (284ddeb): any target entry.json named was linked, and other names skipped silently
+        v = self.venv(self.wt())
+        entry = self.M.trash_cache(self.cfg, v, self.wt())["entry"]
+        ej = os.path.join(entry, "entry.json")
+        meta = json.loads(Path(ej).read_text())
+        uv = os.path.join(self.home, ".local", "share", "uv", "python", "cpython-3.12", "bin", "python3.12")
+        for bad in ({"lib64": os.path.join(self.home, "agent", "data")},
+                    {"bin/python": "../../../../../../agent/data"},
+                    {"bin/data": "lib"}):
+            Path(ej).write_text(json.dumps(dict(meta, links=dict(meta["links"], **bad))))
+            with self.assertRaisesRegex(self.M.Refused, "link restore does not make"):
+                self.M.restore(self.cfg, entry)
+            self.assertFalse(os.path.lexists(v))
+            self.assertTrue(os.path.isdir(entry))
+        Path(ej).write_text(json.dumps(dict(meta, links=dict(meta["links"], **{"bin/python3.12": uv}))))
+        self.M.restore(self.cfg, entry)
+        self.assertEqual(os.readlink(os.path.join(v, "bin", "python3.12")), uv)
+        self.assertEqual(os.readlink(os.path.join(v, "lib64")), "lib")
 
 
 # ============================================================== invocation
@@ -2286,13 +2409,45 @@ MUTANTS += [
     ("TestRound5.test_trash_cache_always_goes_to_staging_and_restores_from_either_place",
      "    if hit:\n        raise Refused(\"register row %s %s:%s covers this path",
      "    if False:\n        raise Refused(\"register row %s %s:%s covers this path"),
-    ("TestRound5.test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day",
-     "                        times = [float(off.get(\"mac_time\") or 0), day_start(entry)]",
-     "                        pass"),
-    ("TestRound5.test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day",
+    ("TestRound6.test_N5_2_an_offloaded_entry_is_never_younger_than_its_drive_ctimes",
+     "                times += [float(off.get(\"mac_time\") or 0), day_start(entry)]",
+     "                times = [float(off.get(\"mac_time\") or 0), day_start(entry)]"),
+    ("TestRound5.test_offload_moves_staging_to_the_drive_and_waits_7_days_there",
+     "                times += [float(off.get(\"mac_time\") or 0), day_start(entry)]",
+     "                times = [float(off.get(\"mac_time\") or 0), day_start(entry)]"),
+    ("TestRound6.test_N5_1_a_trashed_pyc_needs_a_real_header_and_data_behind_one_is_flagged",
+     "    return (len(head) == 17 and any(lo <= magic <= hi for lo, hi in PYC_MAGIC)",
+     "    return (len(head) == 17 and True"),
+    ("TestRound6.test_N5_1_a_trashed_pyc_needs_a_real_header_and_data_behind_one_is_flagged",
+     "            and int.from_bytes(head[4:8], \"little\") in PYC_FLAGS and head[16] in PYC_CODE)",
+     "            and head[16] in PYC_CODE)"),
+    ("TestRound6.test_N5_1_a_trashed_pyc_needs_a_real_header_and_data_behind_one_is_flagged",
+     "            and int.from_bytes(head[4:8], \"little\") in PYC_FLAGS and head[16] in PYC_CODE)",
+     "            and int.from_bytes(head[4:8], \"little\") in PYC_FLAGS)"),
+    ("TestRound6.test_N5_1_a_trashed_pyc_needs_a_real_header_and_data_behind_one_is_flagged",
+     "            heads += [head[PYC_HEADER:], head[PYC_HEADER + 1:]]",
+     "            pass"),
+    ("TestRound6.test_N5_1_a_trashed_pyc_needs_a_real_header_and_data_behind_one_is_flagged",
+     "              (b\"\\x89HDF\\r\\n\\x1a\\n\", \"HDF5\"), ", "              "),
+    ("TestRound6.test_N5_3_the_never_cache_list_holds_in_trash_cache_and_in_purge",
+     "    kept = never_hits(cfg, wt, reasons)            # the installed never-cache list (V4 N5-3)\n    if kept:",
+     "    kept = never_hits(cfg, wt, reasons)            # the installed never-cache list (V4 N5-3)\n    if False:"),
+    ("TestRound6.test_N5_3_the_never_cache_list_holds_in_trash_cache_and_in_purge",
+     "    if kept:\n        return \"never-cache list: %s\"",
+     "    if False:\n        return \"never-cache list: %s\""),
+    ("TestRound6.test_N5_3_the_never_cache_list_holds_in_trash_cache_and_in_purge",
+     "    except Refused as e:\n        return str(e)\n    if kept:",
+     "    except Refused as e:\n        kept = []\n    if kept:"),
+    ("TestRound6.test_N5_4_restore_makes_only_python_links_into_the_venv_or_a_system_python",
+     "                and (strictly_under(aim, origin) or any(under(aim, s) for s in system_pythons(cfg)))):",
+     "                and True):"),
+    ("TestRound6.test_N5_4_restore_makes_only_python_links_into_the_venv_or_a_system_python",
+     "                and VENV_PYTHON.match(os.path.relpath(q, origin))",
+     "                and True"),
+    ("TestRound5.test_offload_moves_staging_to_the_drive_and_waits_7_days_there",
      "                if cfg.free(cfg.drive) - size < cfg.drive_floor:",
      "                if False:"),
-    ("TestRound5.test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day",
+    ("TestRound5.test_offload_moves_staging_to_the_drive_and_waits_7_days_there",
      "                shutil.copyfile(q, os.path.join(dest, rel))",
      "                shutil.copy2(q, os.path.join(dest, rel))"),
     ("TestRound5.test_offload_never_overwrites_and_leaves_one_listed_entry_when_stopped",
@@ -2325,7 +2480,7 @@ MUTANTS += [
      '                if kind == "zip" and (rel.endswith(".whl") or "numpy" in parts[:-1]):',
      '                if False:'),
     ("TestRound5.test_a_cache_shape_wrapping_data_stays_unplaced",
-     "                shape = table_shape(head)", "                shape = None"),
+     "                shape = table_shape(h)", "                shape = None"),
     ("TestRound5.test_a_cache_entry_matching_a_removed_register_row_stays_unplaced",
      "    for depth in (1, 2):", "    for depth in (2,):"),
     ("TestRound5.test_trash_cache_cli_prints_one_json_line",
@@ -2338,8 +2493,8 @@ MUTANTS += [
      '            return pyc_ok(os.path.join(self.wt, rel), need_source=not self.payload) and "pyc"',
      '            return pyc_ok(os.path.join(self.wt, rel)) and "pyc"'),
     ("TestRound5.test_tightened_rule_in_the_trash_pycache_and_tampered_bytes",
-     '    return len(head) == 4 and head[2:4] == b"\\r\\n" and (not need_source or os.path.isfile(src))',
-     '    return len(head) == 4 and (not need_source or os.path.isfile(src))'),
+     '    if len(head) < 4 or head[2:4] != b"\\r\\n":',
+     '    if len(head) < 4:'),
     ("TestRound5.test_tightened_rule_in_the_trash_pycache_and_tampered_bytes",
      '            return rel in rec and not os.path.islink(full) and record_hash_of(full) == rec[rel] and "record"',
      '            return rel in rec and not os.path.islink(full) and "record"'),
@@ -2347,7 +2502,7 @@ MUTANTS += [
      '        if caches.accounted(os.path.relpath(os.path.join(path, rel), wt)) != "own":',
      '        if False:'),
     ("TestRound5.test_trash_cache_always_goes_to_staging_and_restores_from_either_place",
-     "                    os.symlink(target, q)          # only venv's own python links (D54)",
+     "                    os.symlink(target, q)          # only venv's own python links (D54, N5-4)",
      "                    pass"),
 ]
 
@@ -2403,7 +2558,7 @@ class MutantControls(unittest.TestCase):
             "TestRound5.test_offload_job_runs_hourly_and_when_a_volume_mounts",
         }
         missing = []
-        for cls in (TestStep5, TestStep8, TestFixRound, TestFixRound2, TestRound5):
+        for cls in (TestStep5, TestStep8, TestFixRound, TestFixRound2, TestRound5, TestRound6):
             for name in dir(cls):
                 tid = "%s.%s" % (cls.__name__, name)
                 if name.startswith("test_") and tid not in covered and tid not in exempt:

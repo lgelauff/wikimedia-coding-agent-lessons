@@ -54,6 +54,7 @@ sha256 first, to compare with the reviewed commit.
 import csv
 import errno
 import fcntl
+import fnmatch
 import base64
 import glob
 import hashlib
@@ -177,6 +178,8 @@ class Cfg:
         # D55: trash made while the drive is away waits here and is offloaded by its own job
         self.trash_staging = os.path.join(home, "agent", "trash-staging")
         self.ctime = lambda p: os.lstat(p).st_ctime
+        self.never_cache = NEVER_CACHE      # D53 list, the installed root-owned copy (V4 N5-3)
+        self.never_owner = 0
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError("unknown Cfg field %s" % k)
@@ -1997,16 +2000,31 @@ def git_out(top, *args):
     return r.stdout.decode("utf-8", "surrogateescape")
 
 
+# CPython's pyc magic numbers, 3.9 to 3.14, each release's whole range (alphas to final): a
+# pyc in the trash has no source beside it, so its header must be a real one (V4 N5-1).
+PYC_MAGIC = ((3400, 3425), (3430, 3439), (3450, 3495), (3500, 3531), (3550, 3571), (3600, 3649))
+PYC_FLAGS = (0, 1, 3)          # PEP 552: timestamp; hash, unchecked; hash, checked
+PYC_CODE = (0x63, 0xe3)        # marshal's code-object type byte, without and with FLAG_REF
+
+
 def pyc_ok(path, need_source=True):
     """A .pyc with CPython's header (two magic bytes, then \\r\\n) and its .py source beside the
-    __pycache__ folder (D54: a renamed data file is not a pyc)."""
+    __pycache__ folder (D54: a renamed data file is not a pyc). Without the source (a pyc in
+    the trash), the header must be a real one: a known CPython magic, a PEP 552 flags word and a
+    marshalled code object after the 16 header bytes (V4 N5-1)."""
     try:
         with open(path, "rb") as f:
-            head = f.read(4)
+            head = f.read(17)
     except OSError:
         return False
     src = os.path.join(os.path.dirname(os.path.dirname(path)), os.path.basename(path).split(".")[0] + ".py")
-    return len(head) == 4 and head[2:4] == b"\r\n" and (not need_source or os.path.isfile(src))
+    if len(head) < 4 or head[2:4] != b"\r\n":
+        return False
+    if need_source:
+        return os.path.isfile(src)
+    magic = int.from_bytes(head[0:2], "little")
+    return (len(head) == 17 and any(lo <= magic <= hi for lo, hi in PYC_MAGIC)
+            and int.from_bytes(head[4:8], "little") in PYC_FLAGS and head[16] in PYC_CODE)
 
 
 def record_hash_of(path):
@@ -2137,7 +2155,12 @@ class Caches:
 
 
 DATA_MAGIC = ((b"PAR1", "parquet"), (b"\x1f\x8b", "gzip"), (b"\x28\xb5\x2f\xfd", "zstd"),
-              (b"SQLite format 3\x00", "SQLite"), (b"PK\x03\x04", "zip"))
+              (b"SQLite format 3\x00", "SQLite"), (b"PK\x03\x04", "zip"),
+              (b"\x89HDF\r\n\x1a\n", "HDF5"), (b"\x93NUMPY", "npy"), (b"ARROW1", "feather"),
+              (b"\x80\x02", "pickle"), (b"\x80\x03", "pickle"), (b"\x80\x04", "pickle"),
+              (b"\x80\x05", "pickle"), (b"\xfd7zXZ\x00", "xz"), (b"BZh", "bz2"),
+              (b"7z\xbc\xaf\x27\x1c", "7z"))          # V4 N5-1: HDF5 to 7z
+PYC_HEADER = 16                # data_flags also reads a .pyc's bytes after its header (V4 N5-1)
 TABLE_BYTES = 1 << 20          # D54: CSV, TSV or JSONL shape over 1 MB looks like data
 RECORD_SLACK = 3600            # a package record written within an hour of its folder is the tool's
 
@@ -2180,21 +2203,97 @@ def data_flags(root, rels):
             head = f.read(1 << 16)
         record = (parts[-1] == "RECORD" and len(parts) >= 2 and parts[-2].endswith(".dist-info")) or \
                  (parts[-1] == ".package-lock.json" and len(parts) >= 2 and parts[-2] == "node_modules")
-        for magic, kind in DATA_MAGIC:
-            if head.startswith(magic):
-                if kind == "zip" and (rel.endswith(".whl") or "numpy" in parts[:-1]):
-                    continue
-                out.append((rel, "%s magic bytes" % kind))
+        heads = [head]
+        if rel.endswith(".pyc"):                   # past the header, and past the code-type byte
+            heads += [head[PYC_HEADER:], head[PYC_HEADER + 1:]]
+        why = None
+        for h in heads:
+            for magic, kind in DATA_MAGIC:
+                if h.startswith(magic):
+                    if kind == "zip" and (rel.endswith(".whl") or "numpy" in parts[:-1]):
+                        continue
+                    why = "%s magic bytes" % kind
+                    break
+            if why:
                 break
-        else:
-            if size > TABLE_BYTES and not record:
-                shape = table_shape(head)
+        if why:
+            out.append((rel, why))
+        elif size > TABLE_BYTES and not record:
+            for h in heads:
+                shape = table_shape(h)
                 if shape:
                     out.append((rel, "%s shape, %d bytes" % (shape, size)))
+                    break
         if record:
             folder = os.path.dirname(full)
             if os.lstat(full).st_mtime > born(folder) + RECORD_SLACK:
                 out.append((rel, "package record modified after its folder was created"))
+    return out
+
+
+NEVER_CACHE = "/usr/local/bin/never-cache.json"
+MB = 1000 * 1000
+
+
+def load_never(path, owner=0):
+    """The never-cache list (D53), from the installed copy: a regular file owned by `owner` (root)
+    and closed to group and others. Anything else refuses, so the retire keeps the worktree.
+    Copy of worktree_retire's (AST-02, 05d3c79); custody.py applies it in trash-cache and in
+    purge's cache gate too (V4 N5-3)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Refused("installed never-cache list %s not readable (%s); storage_root_install installs it" % (path, e))
+    with os.fdopen(fd) as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+            raise Refused("never-cache list %s is not a root-owned file closed to others (uid %d, mode %o); "
+                          "reinstall it" % (path, st.st_uid, st.st_mode & 0o777))
+        try:
+            never = json.load(f)
+        except ValueError as e:
+            raise Refused("never-cache list %s is not valid JSON: %s" % (path, e))
+    return {"folders": list(never["folders"]), "types": tuple(t.lower() for t in never["types"]),
+            "data_types": tuple(t.lower() for t in never.get("types_unless_recorded", [])),
+            "max_file_bytes": int(never["max_file_bytes"])}
+
+
+def never_reason(wt, rel, never, regs, package_content=False):
+    """Why rel is never a dependency cache, or None. Folder names and register rows always count.
+    File types and the size cap do not count for package content, a file a hash-matching RECORD or
+    an npm metadata name accounts for (AAA-00's decision under D54, 2026-12-08: nothing is deleted
+    outright, caches go to the 7-day trash, and the data-content flag catches data under a forged
+    record)."""
+    parts = rel.split("/")
+    for d in parts[:-1]:
+        for pat in never["folders"]:
+            if fnmatch.fnmatchcase(d.lower(), pat.lower()):
+                return "never-cache folder %s" % d
+    full = os.path.join(wt, rel)
+    for r in regs:
+        if under(full, r):
+            return "a live register row covers it: %s" % r
+    if package_content:
+        return None
+    if rel.lower().endswith(never["types"]):
+        return "never-cache file type"
+    try:
+        if os.lstat(full).st_size > never["max_file_bytes"]:
+            return "a file over %d MB" % (never["max_file_bytes"] // MB)
+    except OSError:
+        pass
+    return None
+
+
+def never_hits(cfg, top, reasons):
+    """[(rel, why)] for files of TOP (rels relative to it, with how Caches accounts for each) that
+    the installed never-cache list keeps (V4 N5-3). Refused when the list cannot be read."""
+    never = load_never(cfg.never_cache, cfg.never_owner)
+    out = []
+    for rel, acc in sorted(reasons.items()):
+        why = never_reason(top, rel, never, [], package_content=acc in ("record", "npm-meta"))
+        if why:
+            out.append((rel, why))
     return out
 
 
@@ -2279,6 +2378,10 @@ def trash_cache(cfg, path, worktree, by=None):
     if bad:
         raise Refused("%d file(s) no package record accounts for (%s); not a cache, kept (D53)"
                       % (len(bad), ", ".join(bad[:5])))
+    kept = never_hits(cfg, wt, reasons)            # the installed never-cache list (V4 N5-3)
+    if kept:
+        raise Refused("%d file(s) on the never-cache list (%s); kept (D53)"
+                      % (len(kept), ", ".join("%s: %s" % k for k in kept[:5])))
     if any_flag(path, cfg.seal_flag | REAPER_FLAGS):
         raise Refused("%s carries a protection flag; kept" % path)
     rows = load_register(cfg)
@@ -2389,6 +2492,28 @@ def trash_entries(cfg, drive=True, staging=True):
     return out
 
 
+def system_pythons(cfg):
+    return ("/usr/bin", "/Library/Frameworks/Python.framework", "/opt/homebrew",
+            os.path.join(cfg.home, ".local", "share", "uv", "python"))
+
+
+def venv_links(cfg, origin, links):
+    """The links restore may make in the venv at ORIGIN, from entry.json (agent-writable): each
+    name venv's own python link (VENV_PYTHON), each target inside the venv or in a system python,
+    read without following anything. Any other link refuses the restore before it starts (V4 N5-4)."""
+    out = {}
+    for rel, target in sorted(links.items()):
+        q = os.path.normpath(os.path.join(origin, rel))
+        aim = os.path.normpath(os.path.join(os.path.dirname(q), target))
+        if not (isinstance(target, str) and target and strictly_under(q, origin)
+                and VENV_PYTHON.match(os.path.relpath(q, origin))
+                and (strictly_under(aim, origin) or any(under(aim, s) for s in system_pythons(cfg)))):
+            raise Refused("entry.json names a link restore does not make: %s -> %r; only venv's own "
+                          "python links into the venv or a system python (V4 N5-4)" % (rel, target))
+        out[os.path.relpath(q, origin)] = target
+    return out
+
+
 def restore(cfg, entry):
     entry = os.path.normpath(entry)
     if strictly_under(entry, cfg.trash):
@@ -2403,6 +2528,7 @@ def restore(cfg, entry):
         pre = os.path.basename(origin) + "/"
     if os.path.lexists(origin):
         raise Refused("the origin exists again; restore never overwrites: %s" % origin)
+    links = venv_links(cfg, origin, meta.get("links") or {}) if pre else {}
     held, _ = manifest_of(payload)
     if meta["is_file"]:
         held = {os.path.basename(origin): held[os.path.basename(payload)]}
@@ -2421,13 +2547,12 @@ def restore(cfg, entry):
         if meta["is_file"]:
             got = {os.path.basename(origin): got[os.path.basename(origin)]}
         ok = got == meta["entries"]
-        if ok and pre:
-            for rel, target in sorted((meta.get("links") or {}).items()):
-                q = os.path.normpath(os.path.join(origin, rel))
-                if strictly_under(q, origin) and not os.path.lexists(q) and \
-                        VENV_PYTHON.match(os.path.relpath(q, os.path.join(origin))):
+        if ok:
+            for rel, target in sorted(links.items()):
+                q = os.path.join(origin, rel)
+                if not os.path.lexists(q):
                     safe_makedirs(os.path.dirname(q))
-                    os.symlink(target, q)          # only venv's own python links (D54)
+                    os.symlink(target, q)          # only venv's own python links (D54, N5-4)
         flagged = False
         if ok:
             shutil.rmtree(entry)
@@ -2476,13 +2601,9 @@ def purge(cfg, sudo=False, lift_entries=()):
             applied = applied_at(cfg, entry)     # the custody log can only delay (R9)
             times = [cfg.ctime(q) for q in (entry, os.path.join(entry, "entry.json"), payload)
                      if os.path.lexists(q)]
-            off = offloaded(cfg, entry)          # D55: the Mac clock, not the copy's, if bytes agree
-            if off and under(entry, cfg.trash):
-                try:
-                    if manifest_sha(held_manifest(entry)) == off.get("manifest"):
-                        times = [float(off.get("mac_time") or 0), day_start(entry)]
-                except Refused:
-                    pass
+            off = offloaded(cfg, entry)          # D55: the Mac time can only add to the drive's
+            if off and under(entry, cfg.trash):  # ctimes, never replace them (V4 N5-2, V1-B8)
+                times += [float(off.get("mac_time") or 0), day_start(entry)]
             age = cfg.now() - max([applied or 0, float(meta.get("applied") or 0),
                                    float(meta.get("trashed_at") or 0)] + times)
             if age < TRASH_DAYS * DAY:       # every time can only delay a purge (V1-B8, R22)
@@ -2585,10 +2706,17 @@ def cache_gate(cfg, rows, entry, held, meta):
     if not os.path.isdir(payload) or os.path.islink(payload) or not held:
         return "not a cache entry (no payload folder)"
     caches = Caches(payload, payload=True)         # no git in the trash; every hash still checked
-    bad = [rel for rel in sorted(held) if not caches.accounted(rel)]
+    acc = {rel: caches.accounted(rel) for rel in sorted(held)}
+    bad = [rel for rel, how in acc.items() if not how]
     if bad:
         return "not a plain cache: %d file(s) no package record accounts for (%s)" % (
             len(bad), ", ".join(bad[:5]))
+    try:
+        kept = never_hits(cfg, payload, acc)       # the installed never-cache list (V4 N5-3)
+    except Refused as e:
+        return str(e)
+    if kept:
+        return "never-cache list: %s" % "; ".join("%s (%s)" % k for k in kept[:5])
     flags = data_flags(payload, held)
     if flags:
         return "data-content flag: %s" % "; ".join("%s (%s)" % f for f in flags[:5])
