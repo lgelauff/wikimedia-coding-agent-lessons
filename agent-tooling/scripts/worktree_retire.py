@@ -67,6 +67,23 @@ def run_pre_archive_check(wt):
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
+CUSTODY = "/usr/local/bin/custody.py"
+
+
+def run_trash_cache(path, wt, by):
+    """`custody.py trash-cache PATH --worktree W --by NAME` (AST-01, D54): (exit code, its JSON
+    line or None, stderr). It moves the cache to the 7-day trash staging; it deletes nothing."""
+    r = subprocess.run(["/usr/bin/python3", "-I", CUSTODY, "trash-cache", path, "--worktree", wt, "--by", by],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    info = None
+    if r.returncode == 0:
+        try:
+            info = json.loads(r.stdout.splitlines()[1])
+        except (IndexError, ValueError):
+            return 1, None, "trash-cache printed no entry line: %s" % r.stdout[-300:]
+    return r.returncode, info, r.stderr.strip()
+
+
 def git_remove(main, wt):
     r = subprocess.run(["git"] + list(GIT_HARDENING[1:]) + ["-C", main, "worktree", "remove", wt],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -79,6 +96,7 @@ class Cfg:
         self.notes_root = os.path.join(home, "agent", "notes")
         self.check = run_pre_archive_check
         self.remover = git_remove
+        self.trasher = run_trash_cache
         self.now = time.time
         self.cwd = os.getcwd
         self.register = os.path.join(home, "agent", "notes", "data-locations", "DATA-LOCATIONS.tsv")
@@ -211,7 +229,7 @@ def never_reason(wt, rel, never, regs, package_content=False):
     return None
 
 
-def pyc_ok(path):
+def pyc_ok(path, need_source=True):
     """A .pyc with CPython's header (two magic bytes, then \\r\\n) and its .py source beside the
     __pycache__ folder (D54: a renamed data file is not a pyc)."""
     try:
@@ -220,7 +238,7 @@ def pyc_ok(path):
     except OSError:
         return False
     src = os.path.join(os.path.dirname(os.path.dirname(path)), os.path.basename(path).split(".")[0] + ".py")
-    return len(head) == 4 and head[2:4] == b"\r\n" and os.path.isfile(src)
+    return len(head) == 4 and head[2:4] == b"\r\n" and (not need_source or os.path.isfile(src))
 
 
 def record_hash_of(path):
@@ -317,7 +335,7 @@ class Caches:
         parts = rel.split("/")
         full = os.path.join(self.wt, rel)
         if len(parts) >= 2 and parts[-2] == "__pycache__":
-            return pyc_ok(os.path.join(self.wt, rel)) and "pyc"
+            return pyc_ok(os.path.join(self.wt, rel), need_source=not self.payload) and "pyc"
         if parts[0] in (".venv", "venv") and len(parts) >= 2:
             rec = self.records(parts[0])
             if not rec:
@@ -347,15 +365,50 @@ class Caches:
         return self.npm_package_ok(nm, entry) and ("npm-meta" if NPM_META.match(name) else "npm-code")
 
 
+def ignored_files(wt):
+    out = git_out(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    return [rel for rel in out.split("\0") if rel and not rel.startswith(".claude/")]
+
+
+def cache_roots(wt):
+    """The cache folders that hold the worktree's accounted ignored files: a top-level venv, the
+    first node_modules on a path, or a __pycache__; a root inside another root is left out."""
+    caches, roots = Caches(wt), set()
+    for rel in ignored_files(wt):
+        if not caches.accounted(rel):
+            continue
+        parts = rel.split("/")
+        if parts[0] in (".venv", "venv"):
+            roots.add(parts[0])
+        elif "node_modules" in parts[:-1]:
+            roots.add("/".join(parts[:parts.index("node_modules") + 1]))
+        elif len(parts) >= 2 and parts[-2] == "__pycache__":
+            roots.add("/".join(parts[:-1]))
+    return sorted(r for r in roots if not any(r != o and under(r, o) for o in roots))
+
+
+def trash_caches(cfg, wt, by, repo):
+    """D54 part 2: each cache folder goes to the 7-day trash through custody.py trash-cache; retire
+    deletes none itself. A refusal stops the retire; caches already trashed stay in the trash, where
+    `custody.py restore ENTRY` gives them back."""
+    done = []
+    for root in cache_roots(wt):
+        code, info, err = cfg.trasher(os.path.join(wt, root), wt, by)
+        if code != 0:
+            raise Refused("trash-cache refused %s (exit %d): %s; the worktree is kept%s" % (
+                root, code, err[-300:], "; already in the trash: %s" % [d["entry"] for d in done] if done else ""))
+        log(cfg, repo, event="cache-trashed", worktree=wt, cache=root, entry=info.get("entry"),
+            where=info.get("where"), bytes=info.get("bytes"), flags=info.get("flags"), by=by)
+        done.append(info)
+    return done
+
+
 def leftovers(cfg, wt):
     """{path: reason} for every ignored file outside .claude/ that keeps the worktree: a file on the
     never-cache list, or one no package record accounts for (V4-W1, R4; Lodewijk, 2026-12-08)."""
-    out = git_out(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
     never, regs, caches = load_never(cfg.never_cache, cfg.never_owner), register_paths(cfg), Caches(wt)
     left = {}
-    for rel in out.split("\0"):
-        if not rel or rel.startswith(".claude/"):
-            continue
+    for rel in ignored_files(wt):
         acc = caches.accounted(rel)
         why = never_reason(wt, rel, never, regs, package_content=acc in ("record", "npm-meta"))
         if why is None and not acc:
@@ -536,6 +589,11 @@ def retire(cfg, wt, by):
         if code != 0:
             raise Refused("pre_archive_check.py --whole-tree did not PASS (exit %d): %s" % (code, text[-500:]))
         dest = os.path.join(cfg.notes_root, repo, "worktree-notes", os.path.basename(wt))
+        trashed = trash_caches(cfg, wt, by, repo)
+        rest = ignored_files(wt)
+        if rest:
+            raise Refused("ignored files remain after the caches went to the trash, so git would delete "
+                          "them: %s" % ", ".join(rest[:5]))
         copy_notes(wt, notes, dest)
         code, text = cfg.remover(main, wt)
         if code != 0 or os.path.lexists(wt):

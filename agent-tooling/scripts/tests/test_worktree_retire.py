@@ -82,6 +82,8 @@ class Base(unittest.TestCase):
         base = dict(check=check, cwd=lambda: self.tmp)
         if hasattr(self.R.Cfg(self.home), "never_cache"):      # D53; absent in older versions
             base.update(never_cache=self.installed_never(), never_owner=os.getuid())
+        if "trasher" in vars(self.R.Cfg(self.home)):            # D54 part 2: never the real custody.py
+            base.update(trasher=self.fake_trasher()[1])
         base.update(kw)
         return self.R.Cfg(self.home, **base)
 
@@ -312,6 +314,91 @@ class TestStep7b(Base):
         self.assertEqual(calls, [])                      # no git, no subprocess
         self.assertFalse(self.R.Caches(self.wt).accounted("web/node_modules/left-pad/README.md"))
 
+    # D54 part 2: retire never deletes a cache itself; each goes to custody.py trash-cache.
+    def honest_caches(self):
+        self.exclude(".venv/", "node_modules/", "__pycache__/")
+        self.venv()
+        self.npm()
+        write(os.path.join(self.wt, "src", "m.py"), b"x")
+        git(self.wt, "add", "src/m.py")
+        git(self.wt, "commit", "-q", "-m", "src")
+        write(os.path.join(self.wt, "src", "__pycache__", "m.cpython-39.pyc"), PYC_MAGIC + b"\0" * 12)
+
+    def fake_trasher(self, code=0):
+        calls, trash = [], os.path.join(self.tmp, "trash")
+
+        def trasher(path, wt, by):
+            calls.append(os.path.relpath(path, wt))
+            if code:
+                return code, None, "custody: refused for the test"
+            dest = os.path.join(trash, "%d-%s" % (len(calls), os.path.basename(path)))
+            os.makedirs(trash, exist_ok=True)
+            shutil.move(path, dest)
+            return 0, {"entry": dest, "where": "mac", "files": 1, "bytes": 1, "flags": [["x", "parquet magic bytes"]]}, ""
+        return calls, trasher
+
+    def has_trash_step(self):
+        if "trasher" not in vars(self.R.Cfg(self.home)):
+            self.fail("worktree_retire has no trash step: caches are deleted with the worktree")
+
+    def test_D54b_retire_hands_each_cache_to_trash_cache_and_deletes_none_itself(self):
+        self.has_trash_step()
+        self.honest_caches()
+        calls, trasher = self.fake_trasher()
+        seen = []
+
+        def remover(main, wt):
+            seen.append(sorted(p for p in (".venv", "node_modules", "src/__pycache__")
+                               if os.path.lexists(os.path.join(wt, p))))
+            return self.R.git_remove(main, wt)
+        self.retire(trasher=trasher, remover=remover)
+        self.assertEqual(sorted(calls), [".venv", "node_modules", "src/__pycache__"])
+        self.assertEqual(seen, [[]])                       # nothing of a cache is left for git to delete
+        self.assertFalse(os.path.exists(self.wt))
+
+    def test_D54b_a_refused_trash_cache_keeps_the_worktree(self):
+        self.has_trash_step()
+        self.honest_caches()
+        calls, trasher = self.fake_trasher(code=2)
+        removed = []
+        self.assertRefused("trash-cache", trasher=trasher, remover=lambda m, w: removed.append(w) or (0, ""))
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.isdir(os.path.join(self.wt, ".venv")))
+
+    def test_D54b_each_trashed_cache_is_logged_with_its_entry_and_flags(self):
+        self.has_trash_step()
+        self.honest_caches()
+        calls, trasher = self.fake_trasher()
+        self.retire(trasher=trasher)
+        log = os.path.join(self.home, "agent", "notes", "repo", "worktree-notes", "retire-log.jsonl")
+        events = [json.loads(x) for x in Path(log).read_text().splitlines()]
+        trashed = [e for e in events if e.get("event") == "cache-trashed"]
+        self.assertEqual(len(trashed), 3)
+        self.assertTrue(all(e["entry"] and e["flags"] for e in trashed))
+
+    def test_D54c_a_forged_record_over_a_planted_parquet_is_trashed_not_kept(self):
+        # AAA-00 (D54): the record cannot be told from a real one, so the cache goes to the trash and
+        # the daily report flags its content (test_storage_daily D54c).
+        self.has_trash_step()
+        self.exclude(".venv/")
+        self.venv(extra=["pkg/interviews.parquet"])
+        self.assertEqual(self.left(), {})
+        calls, trasher = self.fake_trasher()
+        self.retire(trasher=trasher)
+        self.assertEqual(calls, [".venv"])
+
+    def test_D54b_payload_mode_checks_only_the_pyc_header(self):
+        # In the trash a __pycache__ has no .py source beside it (AST-01's purge runs payload mode).
+        write(os.path.join(self.wt, "pl", "__pycache__", "m.cpython-39.pyc"), PYC_MAGIC + b"\0" * 12)
+        write(os.path.join(self.wt, "pl", "__pycache__", "x.cpython-39.pyc"), b"PAR1 data")
+        try:
+            c = self.R.Caches(self.wt, payload=True)
+        except TypeError:
+            self.fail("Caches has no payload mode")
+        self.assertTrue(c.accounted("pl/__pycache__/m.cpython-39.pyc"))
+        self.assertFalse(c.accounted("pl/__pycache__/x.cpython-39.pyc"))
+        self.assertFalse(self.R.Caches(self.wt).accounted("pl/__pycache__/m.cpython-39.pyc"))
+
     def test_D54_the_register_is_found_from_the_account_not_from_HOME(self):
         self.assertTrue(hasattr(self.R, "account_home"), "the home still comes from $HOME")
         old = os.environ.get("HOME")
@@ -519,8 +606,8 @@ MUTANTS = [
     ("TestStep7b.test_S7b_3_FAIL_keeps_the_worktree",
      "        if code != 0:\n            raise Refused(\"pre_archive_check", "        if False:\n            raise Refused(\"pre_archive_check"),
     ("TestStep7b.test_S7b_3b_the_real_pre_archive_check_fails_an_uncommitted_file",
-     "    return r.returncode, (r.stdout + r.stderr).strip()\n\n\ndef git_remove",
-     "    return 0, ''\n\n\ndef git_remove"),
+     "    return r.returncode, (r.stdout + r.stderr).strip()\n\n\nCUSTODY = ",
+     "    return 0, ''\n\n\nCUSTODY = "),
     ("TestStep7b.test_S7b_4_a_KEEP_lease_blocks",
      "        if k:\n            raise Refused(\"KEEP lease", "        if False:\n            raise Refused(\"KEEP lease"),
     ("TestStep7b.test_S7b_4b_a_git_worktree_lock_blocks",
@@ -579,7 +666,8 @@ MUTANTS = [
     ("TestStep7b.test_D54_npm_needs_a_tracked_package_json_and_a_matching_lock",
      "                ok = (self.payload or self.tracked(project)) and all(", "                ok = True or all("),
     ("TestStep7b.test_D54_pycache_needs_a_real_pyc_beside_its_source",
-     "            return pyc_ok(os.path.join(self.wt, rel))", "            return parts[-1].endswith(\".pyc\")"),
+     "            return pyc_ok(os.path.join(self.wt, rel), need_source=not self.payload) and \"pyc\"",
+     "            return parts[-1].endswith(\".pyc\") and \"pyc\""),
     ("TestStep7b.test_D54_the_register_is_found_from_the_account_not_from_HOME",
      "    return pwd.getpwuid(os.getuid()).pw_dir", "    return os.path.expanduser(\"~\")"),
     ("TestStep7b.test_D54_payload_mode_skips_only_the_git_check",
@@ -588,6 +676,18 @@ MUTANTS = [
     ("TestStep7b.test_D54_payload_mode_skips_only_the_git_check",
      'own.get("name") == entry, own.get("version") == info.get("version"),',
      'own.get("name") == entry, (self.payload or own.get("version") == info.get("version")),'),
+    ("TestStep7b.test_D54b_retire_hands_each_cache_to_trash_cache_and_deletes_none_itself",
+     "        trashed = trash_caches(cfg, wt, by, repo)\n", "        trashed = []\n"),
+    ("TestStep7b.test_D54b_a_refused_trash_cache_keeps_the_worktree",
+     "        if code != 0:\n            raise Refused(\"trash-cache refused", "        if False:\n            raise Refused(\"trash-cache refused"),
+    ("TestStep7b.test_D54b_each_trashed_cache_is_logged_with_its_entry_and_flags",
+     "        log(cfg, repo, event=\"cache-trashed\"", "        dict(cfg=cfg, repo=repo, event=\"cache-trashed\""),
+    ("TestStep7b.test_D54b_payload_mode_checks_only_the_pyc_header",
+     "            return pyc_ok(os.path.join(self.wt, rel), need_source=not self.payload) and \"pyc\"",
+     "            return pyc_ok(os.path.join(self.wt, rel)) and \"pyc\""),
+    ("TestStep7b.test_D54c_a_forged_record_over_a_planted_parquet_is_trashed_not_kept",
+     "        code, info, err = cfg.trasher(os.path.join(wt, root), wt, by)",
+     "        code, info, err = 2, None, 'mutant'"),
     ("TestStep7b.test_V4N_the_never_cache_list_is_one_tracked_file",
      'REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "never-cache.json")',
      'REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "other.json")'),

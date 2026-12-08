@@ -88,6 +88,8 @@ CLEARS = [
     (r"receipts wait for ingest", "receipts wait for ingest", "custody.py ingest"),
 ]
 HERE = os.path.dirname(os.path.abspath(__file__))
+SETTINGS = os.path.join(os.path.dirname(HERE), "settings", "storage-daily.json")
+CUSTODY = "/usr/local/bin/custody.py"
 
 
 class Cfg:
@@ -114,6 +116,11 @@ class Cfg:
         self.drive = "/Volumes/Research"
         self.now = time.time
         self.free = lambda p: shutil.disk_usage(p).free
+        self.staging = os.path.join(home, "agent", "trash-staging")
+        self.drive_trash = os.path.join(self.drive, ".custody-trash")
+        self.flagger = installed_data_flags          # D54: custody.py's data-content check
+        self.accounted = payload_accounted           # D54: worktree_retire's package-record rule
+        self.limits = None                           # D55: None reads SETTINGS
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError("unknown Cfg field %s" % k)
@@ -475,7 +482,136 @@ def balance_report(cfg):
                 % (b["seal"], hb(b["seal_bytes"])), ""]
     except Exception as e:
         out += ["## backlog", "", "section failed: %r" % e, ""]
+    try:
+        caches, off = trash_report(cfg)
+        out += ["## caches in the trash", ""] + caches + ["", "## trash offload", ""] + off + [""]
+    except Exception as e:
+        out += ["## caches in the trash", "", "section failed: %r" % e, "", "## trash offload", "",
+                "section failed: %r" % e, ""]
     return out
+
+
+# ---------------------------------------------------------------- D54 part 3 and D55: the trash
+
+def installed_data_flags(root, rels):
+    """data_flags from the installed custody.py, loaded only when root owns it and nobody else can
+    write it (the repo copy is agent-writable and is never trusted for a check)."""
+    import importlib.util
+    st = os.stat(CUSTODY)
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        raise RuntimeError("%s is not root-owned and locked; no flag check" % CUSTODY)
+    spec = importlib.util.spec_from_file_location("custody_installed", CUSTODY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.data_flags(root, rels)
+
+
+def payload_accounted(root):
+    sys.path.insert(0, HERE)
+    try:
+        import worktree_retire
+    finally:
+        sys.path.remove(HERE)
+    return worktree_retire.Caches(root, payload=True).accounted
+
+
+def read_limits(cfg):
+    if cfg.limits is not None:
+        return cfg.limits
+    with open(SETTINGS) as f:
+        return json.load(f)
+
+
+def trash_list(top):
+    """(entry, meta) under TOP/<day>/<name>; a name starting with '.' is a half-made copy."""
+    out = []
+    if not os.path.isdir(top):
+        return out
+    for day in sorted(os.listdir(top)):
+        dd = os.path.join(top, day)
+        if day.startswith(".") or not os.path.isdir(dd) or os.path.islink(dd):
+            continue
+        for n in sorted(os.listdir(dd)):
+            e = os.path.join(dd, n)
+            if n.startswith(".") or os.path.islink(e) or not os.path.isdir(e):
+                continue
+            try:
+                with open(os.path.join(e, "entry.json")) as f:
+                    meta = json.load(f)
+            except (OSError, ValueError):
+                meta = None
+            out.append((e, meta if isinstance(meta, dict) else None))
+    return out
+
+
+def payload_files(payload):
+    """Files and symlinks under PAYLOAD, relative to it; links are listed, never followed."""
+    rels = []
+    for d, dirs, files in os.walk(payload):
+        rels += [os.path.relpath(os.path.join(d, n), payload) for n in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]]
+    return sorted(rels)
+
+
+def tree_bytes(path):
+    return sum(os.lstat(os.path.join(d, n)).st_size for d, _, files in os.walk(path) for n in files)
+
+
+def cache_flags(cfg, entry):
+    """[(rel, why)]: data-looking content, and files no package record accounts for."""
+    payload = os.path.join(entry, "payload")
+    rels = payload_files(payload)
+    try:
+        flags = list(cfg.flagger(payload, rels))
+    except Exception as e:
+        flags = [("*", "content check failed: %s" % e)]
+    try:
+        ok = cfg.accounted(payload)
+        flags += [(r, "not accounted for by a package record") for r in rels if not ok(r)]
+    except Exception as e:
+        flags += [("*", "package-record check failed: %s" % e)]
+    return flags
+
+
+def trash_report(cfg):
+    """(caches lines, offload lines). D54 part 3: every worktree cache in the trash, with owner,
+    origin, size, the content flags re-derived from its payload (entry.json is not trusted for
+    them) and the one restore command. D55: Mac trash still waiting, and the offload job's pulse."""
+    now, lim = cfg.now(), read_limits(cfg)
+    caches = []
+    staged = trash_list(cfg.staging)
+    drive = trash_list(cfg.drive_trash)
+    for where, items in (("mac", staged), ("drive", drive)):
+        for entry, meta in items:
+            if not meta or meta.get("kind") != "worktree-cache":
+                continue
+            flags = cache_flags(cfg, entry)
+            caches.append("- %s %s (%s, %s), owner %s: %s" % (
+                "FLAG" if flags else "ok", meta.get("origin", "?"), where, hb(tree_bytes(entry)),
+                meta.get("owner", "?"), "%d file(s) flagged" % len(flags) if flags else "nothing flagged"))
+            caches += ["    - %s: %s" % (r, why) for r, why in flags[:20]]
+            if len(flags) > 20:
+                caches.append("    - ... and %d more" % (len(flags) - 20))
+            caches.append("    restore: %s restore %s" % (CUSTODY, shlex.quote(entry)))
+    if not caches:
+        caches = ["no worktree caches in the trash"]
+    if not os.path.isdir(cfg.drive_trash):
+        caches.append("(drive trash not mounted: only the Mac staging was read)")
+
+    waiting = sum(tree_bytes(e) for e, _ in staged)
+    oldest = min((os.lstat(e).st_mtime for e, _ in staged), default=None)
+    off = ["- Mac trash staging: %d entr%s waiting, %s" % (len(staged), "y" if len(staged) == 1 else "ies", hb(waiting))]
+    if waiting > lim["offload_wait_bytes"] or (oldest is not None and now - oldest > lim["offload_wait_days"] * DAY):
+        off.append("- FLAG: Mac trash waits over %s or older than %d days (oldest %.1f days)"
+                   % (hb(lim["offload_wait_bytes"]), lim["offload_wait_days"],
+                      (now - oldest) / DAY if oldest is not None else 0))
+    last = max((e["epoch"] for e in read_jsonl(cfg.custody_log)
+                if e.get("event") == "trash-offload" and isinstance(e.get("epoch"), (int, float))), default=None)
+    if last is None or now - last > lim["offload_silence_hours"] * 3600:
+        off.append("- FLAG: the trash offload has not run in %d h (last: %s)" % (
+            lim["offload_silence_hours"], "never" if last is None else time.strftime("%Y-%m-%d %H:%M", time.localtime(last))))
+    else:
+        off.append("- trash offload last ran %.1f h ago" % ((now - last) / 3600))
+    return caches, off
 
 
 def slot_busy(cfg):

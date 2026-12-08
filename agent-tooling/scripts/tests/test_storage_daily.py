@@ -290,12 +290,83 @@ class TestBalance(Base):
         self.assertNotIn("wt-gone", text)
         self.assertNotIn("wt-removed", text)
 
+    # D54 part 3 and D55: the trash, its flags, and the offload job.
+    def staged_entry(self, name="1-.venv", files=None, owner="WDR-00", origin="/w/.venv", age_days=0):
+        entry = os.path.join(self.cfg.staging, "2026-12-20", name)
+        payload = os.path.join(entry, "payload", os.path.basename(origin))
+        for rel, data in (files or {"lib/ok.py": b"x"}).items():
+            p = os.path.join(payload, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            Path(p).write_bytes(data)
+        Path(entry, "entry.json").write_text(json.dumps({"kind": "worktree-cache", "origin": origin,
+                                                         "owner": owner, "worktree": "/w"}))
+        t = NOW - age_days * DAY
+        os.utime(entry, (t, t))
+        return entry
+
+    def trash_cfg(self, **kw):
+        if not hasattr(self.M, "trash_report"):
+            self.fail("storage_daily has no trash report")
+        flagger = lambda root, rels: [(r, "parquet magic bytes") for r in rels
+                                      if Path(root, r).read_bytes()[:4] == b"PAR1"]
+        accounted = lambda root: (lambda rel: not rel.endswith(".unrecorded"))
+        base = dict(today=lambda: TODAY, now=lambda: NOW, flagger=flagger, accounted=accounted,
+                    drive_trash=os.path.join(self.tmp, "no-drive"),
+                    limits={"offload_wait_bytes": 10, "offload_wait_days": 2, "offload_silence_hours": 24})
+        base.update(kw)
+        return self.M.Cfg(self.tmp, **base)
+
+    def test_D54c_a_trashed_cache_with_data_content_is_flagged_with_owner_and_restore(self):
+        self.cfg = self.trash_cfg()
+        e = self.staged_entry(files={"lib/pkg/interviews.parquet": b"PAR1....", "lib/pkg/ok.py": b"x"})
+        text = "\n".join(self.M.trash_report(self.cfg)[0])
+        self.assertIn("/w/.venv", text)
+        self.assertIn("WDR-00", text)
+        self.assertIn("FLAG", text)
+        self.assertIn("parquet", text)
+        self.assertIn("custody.py restore %s" % e, text)
+
+    def test_D54c_a_payload_file_no_record_accounts_for_is_flagged(self):
+        self.cfg = self.trash_cfg()
+        self.staged_entry(files={"lib/notes.unrecorded": b"x"})
+        text = "\n".join(self.M.trash_report(self.cfg)[0])
+        self.assertIn("FLAG", text)
+        self.assertIn("not accounted for", text)
+
+    def test_D55_mac_trash_waiting_over_the_limits_is_flagged(self):
+        self.cfg = self.trash_cfg()
+        self.staged_entry(files={"lib/a.py": b"12345678901"})              # 11 bytes > 10
+        self.assertIn("FLAG", "\n".join(self.M.trash_report(self.cfg)[1]))
+        self.cfg = self.trash_cfg(limits={"offload_wait_bytes": 10 ** 9, "offload_wait_days": 2,
+                                          "offload_silence_hours": 24})
+        self.assertNotIn("FLAG: ", "\n".join(l for l in self.M.trash_report(self.cfg)[1] if "waiting" in l))
+        self.staged_entry(name="2-old", age_days=3)
+        self.assertIn("older than 2 days", "\n".join(self.M.trash_report(self.cfg)[1]))
+
+    def test_D55_an_offload_that_has_not_run_in_24h_is_flagged(self):
+        self.cfg = self.trash_cfg()
+        os.makedirs(os.path.dirname(self.cfg.custody_log), exist_ok=True)
+        Path(self.cfg.custody_log).write_text(json.dumps({"event": "trash-offload", "epoch": NOW - 30 * 3600}) + "\n")
+        self.assertIn("has not run in 24 h", "\n".join(self.M.trash_report(self.cfg)[1]))
+        Path(self.cfg.custody_log).write_text(json.dumps({"event": "trash-offload", "epoch": NOW - 3600}) + "\n")
+        self.assertNotIn("has not run", "\n".join(self.M.trash_report(self.cfg)[1]))
+
+    def test_D55_the_limits_are_settings(self):
+        p = HERE.parent.parent / "settings" / "storage-daily.json"
+        self.assertTrue(p.exists(), "no settings file for the report's limits")
+        s = json.loads(p.read_text())
+        self.assertEqual((s["offload_wait_bytes"], s["offload_wait_days"], s["offload_silence_hours"]),
+                         (2 * 10 ** 9, 2, 24))
+        self.assertEqual(os.path.realpath(getattr(self.M, "SETTINGS", "")), os.path.realpath(p),
+                         "the report does not read its limits from the settings file")
+        self.assertEqual(self.M.read_limits(self.M.Cfg(self.tmp)), s)
+
     def test_the_report_has_the_four_sections(self):
         Path(self.cfg.register).write_text("\t".join(COLS) + "\n")
         code, lines = self.M.run(self.cfg)
         text = "\n".join(lines)
         for h in ("## blocked more than 7 days", "## space balance", "## unknown tier", "## backlog",
-                  "## worktrees kept by worktree_retire"):
+                  "## worktrees kept by worktree_retire", "## caches in the trash", "## trash offload"):
             self.assertIn(h, text)
 
 
@@ -357,6 +428,18 @@ MUTANTS += [
 MUTANTS += [
     ("TestBalance.test_D53_6_everything_kept_shows_up_in_the_daily_report",
      "            kept.pop(e.get(\"worktree\"), None)", "            pass"),
+    ("TestBalance.test_D54c_a_trashed_cache_with_data_content_is_flagged_with_owner_and_restore",
+     "        flags = list(cfg.flagger(payload, rels))", "        flags = []"),
+    ("TestBalance.test_D54c_a_payload_file_no_record_accounts_for_is_flagged",
+     '        flags += [(r, "not accounted for by a package record") for r in rels if not ok(r)]', "        pass"),
+    ("TestBalance.test_D55_mac_trash_waiting_over_the_limits_is_flagged",
+     '    if waiting > lim["offload_wait_bytes"] or (oldest is not None and now - oldest > lim["offload_wait_days"] * DAY):',
+     "    if False:"),
+    ("TestBalance.test_D55_an_offload_that_has_not_run_in_24h_is_flagged",
+     '    if last is None or now - last > lim["offload_silence_hours"] * 3600:', "    if False:"),
+    ("TestBalance.test_D55_the_limits_are_settings",
+     'SETTINGS = os.path.join(os.path.dirname(HERE), "settings", "storage-daily.json")',
+     'SETTINGS = os.path.join(os.path.dirname(HERE), "settings", "missing.json")'),
     ("TestBalance.test_V4R5_old_snapshots_are_removed_only_by_date_name_and_never_through_a_symlink",
      "        if SNAPSHOT_NAME.match(n) and n[:-5] < cutoff:", "        if n.endswith(\".json\") and n[:-5] < cutoff:"),
     ("TestBalance.test_V4R6_commands_quote_values_from_the_log",

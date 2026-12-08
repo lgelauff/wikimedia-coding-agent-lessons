@@ -299,6 +299,24 @@ class TestUserPart(Base):
     def at(self, dest):
         return self.root / dest.lstrip("/")
 
+    def test_D55_every_launchagent_plist_gets_its_own_start_command_and_none_is_run(self):
+        offload = "/Users/x/Library/LaunchAgents/org.agent.trash-offload.plist"
+        self.staged("offload", b"<plist o/>", offload, mode="644")
+        said = []
+        self.U.print = lambda *a, **k: said.append(" ".join(str(x) for x in a))
+        ran = []
+        real = self.U.subprocess.run
+        self.U.subprocess.run = lambda argv, *a, **k: ran.append(argv) or real(argv, *a, **k)
+        try:
+            self.U.install(self.cfg(), self.manifest()[1][:16])
+        finally:
+            self.U.subprocess.run = real
+        text = "\n".join(said)
+        for p in (self.plist, offload):
+            self.assertIn("launchctl bootstrap gui/%d %s" % (os.getuid(), p), text)
+        self.assertNotIn("launchctl bootstrap gui/%d %s" % (os.getuid(), self.conf), text)
+        self.assertFalse([a for a in ran if "launchctl" in " ".join(map(str, a))])
+
     def test_V5_user_installs_and_backs_up_what_it_replaces(self):
         backup = self.U.install(self.cfg(), self.manifest()[1][:16])
         self.assertEqual(self.at(self.plist).read_bytes(), b"<plist v2/>")
@@ -399,6 +417,9 @@ ROOT_MUTANTS = [
      "    if os.path.lexists(state_p):\n        raise", "    if False:\n        raise"),
 ]
 USER_MUTANTS = [
+    ("TestUserPart.test_D55_every_launchagent_plist_gets_its_own_start_command_and_none_is_run",
+     '        if os.path.basename(os.path.dirname(d)) == "LaunchAgents" and d.endswith(".plist"):',
+     '        if d.endswith("storage-daily.plist"):'),
     ("TestUserPart.test_V5_user_installs_and_backs_up_what_it_replaces",
      "                shutil.copy2(d, b)\n", "                open(b, 'w').close()\n"),
     ("TestUserPart.test_V5_user_a_staged_file_that_differs_from_the_frozen_manifest_is_refused",

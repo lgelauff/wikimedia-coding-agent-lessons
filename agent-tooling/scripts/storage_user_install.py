@@ -18,8 +18,8 @@ prints the full hash before it does anything. Then:
   4. on any failed self-test it restores the backup by itself, removes the files it created,
      says so, and exits 1: the set goes back to review. Nothing is fixed in place.
   5. on success it prints the sha256 of everything now in place.
-It loads no launchd job: the scheduled job's plist is installed, and the one command that
-starts it is printed for Lodewijk to type.
+It loads no launchd job: the scheduled jobs' plists (the daily report, the trash offload) are
+installed, and one start command per plist is printed for Lodewijk to type.
 """
 import csv
 import hashlib
@@ -178,7 +178,23 @@ def install_rows(cfg, rows):
                       "the set goes back to review" % (", ".join(failed), len(replaced), backup, len(created)))
     for r in rows:
         print("in place %s  sha256 %s" % (cfg.dest(r["destination"]), r["sha256"]))
+    starts = start_lines(rows)
+    if starts:
+        print("OK. To start the scheduled jobs, type (one line each; nothing here runs them):")
+        for line in starts:
+            print("  " + line)
     return backup
+
+
+def start_lines(rows):
+    """D55: one `launchctl bootstrap` line per LaunchAgents plist in the manifest (the daily
+    report and the trash offload), for Lodewijk to type. The installer itself loads no job."""
+    out = []
+    for r in rows:
+        d = r["destination"]
+        if os.path.basename(os.path.dirname(d)) == "LaunchAgents" and d.endswith(".plist"):
+            out.append("launchctl bootstrap gui/%d %s" % (os.getuid(), d))
+    return out
 
 
 def undo(created, replaced):
@@ -201,8 +217,6 @@ def main(argv):
     except (Refused, OSError, KeyError, ValueError) as e:
         print("storage_user_install: %s" % e, file=sys.stderr)
         return 1
-    print("OK. To start the daily job, type:\n  launchctl bootstrap gui/%d %s/Library/LaunchAgents/"
-          "org.agent.storage-daily.plist" % (os.getuid(), home))
     return 0
 
 
