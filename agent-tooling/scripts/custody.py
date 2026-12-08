@@ -16,6 +16,12 @@ Usage:
   custody.py cancel DIGEST          drop a plan
   custody.py trash                  list trash entries with age and bytes
   custody.py restore ENTRY          put a trash entry back, checked against the plan's hashes
+                                    (from the drive or from the Mac trash staging, D55)
+  custody.py trash-cache PATH --worktree W [--by NAME]
+                                    move a dependency cache of worktree W to the 7-day trash
+                                    (D54), always the Mac trash staging; prints one JSON line
+  custody.py trash-offload          move Mac trash staging entries to the drive (D55; its own
+                                    single-instance job, keeps each entry's trash day)
   custody.py purge [ENTRY ...]      remove trash entries older than 7 days; re-runs the gate.
                                     Under sudo, named entries may go below the minimum
   custody.py keep-release PATH      remove one KEEP lease file (the director's; logged)
@@ -48,6 +54,7 @@ sha256 first, to compare with the reviewed commit.
 import csv
 import errno
 import fcntl
+import glob
 import hashlib
 import io
 import json
@@ -166,6 +173,9 @@ class Cfg:
         self.session = os.environ.get("CUSTODY_SESSION", "")
         self.tty = read_tty
         self.trash = None
+        # D55: trash made while the drive is away waits here and is offloaded by its own job
+        self.trash_staging = os.path.join(home, "agent", "trash-staging")
+        self.ctime = lambda p: os.lstat(p).st_ctime
         for k, v in kw.items():
             if not hasattr(self, k):
                 raise TypeError("unknown Cfg field %s" % k)
@@ -1204,7 +1214,7 @@ def first_hashed(cfg, path, manifest):
 
 
 def in_trash(cfg, path):
-    return bool(cfg.trash) and (under(path, cfg.trash) or
+    return bool(cfg.trash) and (under(path, cfg.trash) or under(path, cfg.trash_staging) or
                                 ".custody-trash" in os.path.normpath(path).split(os.sep))
 
 
@@ -1966,35 +1976,296 @@ def clear_and_remove(path, ident=None):
         os.close(pfd)
 
 
+# ---------------------------------------------------------------- dependency caches (D53, D54)
+
+class Caches:
+    """Package records of a worktree's dependency caches (AST-02's D53 rule, e48f2d6, moved here
+    so worktree_retire and purge apply one rule). A file is a cache file only when its tool
+    accounts for it: a Python venv's dist-info RECORD (or bin/, or pyvenv.cfg), node_modules'
+    .package-lock.json, or a .pyc in __pycache__. A marker alone proves nothing. ROOT is the
+    worktree, or a cache trash entry's payload folder, which keeps the cache's own name.
+    accounted() returns how a file is accounted for ("record", "own", "pyc", "npm") or False.
+    PLACEHOLDER: this is e48f2d6's rule; AST-02's tightened D54 part-1 class (RECORD hashes,
+    npm versions, pyc headers) replaces it once committed (G30)."""
+
+    def __init__(self, wt):
+        self.wt, self._records, self._locks = wt, {}, {}
+
+    def records(self, venv):
+        if venv not in self._records:
+            listed = set()
+            top = os.path.join(self.wt, venv)
+            for rec in glob.glob(os.path.join(top, "lib*", "python*", "site-packages", "*.dist-info", "RECORD")):
+                if os.path.islink(rec):
+                    continue
+                sp = os.path.dirname(os.path.dirname(rec))
+                try:
+                    with open(rec, newline="") as f:
+                        for row in csv.reader(f):
+                            if row:
+                                listed.add(os.path.relpath(os.path.normpath(os.path.join(sp, row[0])), self.wt))
+                except (OSError, UnicodeDecodeError, csv.Error):
+                    continue
+            self._records[venv] = listed
+        return self._records[venv]
+
+    def lock(self, nm):
+        if nm not in self._locks:
+            try:
+                with open(os.path.join(self.wt, nm, ".package-lock.json")) as f:
+                    self._locks[nm] = set(json.load(f).get("packages", {}))
+            except (OSError, ValueError, AttributeError):
+                self._locks[nm] = set()
+        return self._locks[nm]
+
+    def accounted(self, rel):
+        parts = rel.split("/")
+        if len(parts) >= 2 and parts[-2] == "__pycache__":
+            return "pyc" if parts[-1].endswith(".pyc") else False
+        if parts[0] in (".venv", "venv") and len(parts) >= 2:
+            if rel in self.records(parts[0]):
+                return "record"
+            if parts[1:] == ["pyvenv.cfg"] or parts[1] == "bin":
+                return "own" if self.records(parts[0]) else False   # no package record: no venv
+            return False
+        if "node_modules" in parts[:-1]:
+            i = parts.index("node_modules")
+            nm = "/".join(parts[:i + 1])
+            rest = parts[i + 1:]
+            if rest == [".package-lock.json"] or rest[0] == ".bin":
+                return "npm" if self.lock(nm) else False
+            entry = "/".join(rest[:2]) if rest[0].startswith("@") else rest[0]
+            ok = len(rest) > (2 if rest[0].startswith("@") else 1) and "node_modules/" + entry in self.lock(nm)
+            return "npm" if ok else False
+        return False
+
+
+DATA_MAGIC = ((b"PAR1", "parquet"), (b"\x1f\x8b", "gzip"), (b"\x28\xb5\x2f\xfd", "zstd"),
+              (b"SQLite format 3\x00", "SQLite"), (b"PK\x03\x04", "zip"))
+TABLE_BYTES = 1 << 20          # D54: CSV, TSV or JSONL shape over 1 MB looks like data
+RECORD_SLACK = 3600            # a package record written within an hour of its folder is the tool's
+
+
+def born(path):
+    st = os.lstat(path)
+    return min(getattr(st, "st_birthtime", st.st_mtime), st.st_mtime)
+
+
+def table_shape(head):
+    """Do the first whole lines of HEAD look like CSV, TSV or JSONL (at least 3 lines)?"""
+    lines = [l.strip() for l in head.decode("utf-8", "replace").split("\n")[:-1] if l.strip()]
+    if len(lines) < 3 or any("\ufffd" in l for l in lines):     # not text: no table
+        return None
+    if all(l[0] in "{[" and l[-1] in "}]" for l in lines):
+        return "JSONL"
+    for d, name in (("\t", "TSV"), (",", "CSV")):
+        n = {l.count(d) for l in lines}
+        if len(n) == 1 and min(n) >= 1:
+            return name
+    return None
+
+
+def data_flags(root, rels):
+    """D54's data-content flag: [(rel, why)] for every file under ROOT (rels relative to it)
+    that looks like data whatever the package records say: parquet, gzip, zstd or SQLite magic
+    bytes; zip outside a wheel or numpy; CSV, TSV or JSONL shape over 1 MB; or a RECORD or
+    .package-lock.json modified more than an hour after its own folder was created."""
+    out = []
+    for rel in sorted(rels):
+        full = os.path.join(root, rel)
+        parts = rel.split("/")
+        try:
+            fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError as e:
+            out.append((rel, "unreadable (%s)" % e.strerror))
+            continue
+        with os.fdopen(fd, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            head = f.read(1 << 16)
+        record = (parts[-1] == "RECORD" and len(parts) >= 2 and parts[-2].endswith(".dist-info")) or \
+                 (parts[-1] == ".package-lock.json" and len(parts) >= 2 and parts[-2] == "node_modules")
+        for magic, kind in DATA_MAGIC:
+            if head.startswith(magic):
+                if kind == "zip" and (rel.endswith(".whl") or "numpy" in parts[:-1]):
+                    continue
+                out.append((rel, "%s magic bytes" % kind))
+                break
+        else:
+            if size > TABLE_BYTES and not record:
+                shape = table_shape(head)
+                if shape:
+                    out.append((rel, "%s shape, %d bytes" % (shape, size)))
+        if record:
+            folder = os.path.dirname(full)
+            if os.lstat(full).st_mtime > born(folder) + RECORD_SLACK:
+                out.append((rel, "package record modified after its folder was created"))
+    return out
+
+
+def copy_tree_preserving(src, dest):
+    """Copy the folder SRC to the new folder DEST: plain files and folders only, no flags,
+    each mtime and birth time kept (APFS takes an earlier mtime as the birth time), so the
+    record-age flag reads the same on the copy as on the original."""
+    os.mkdir(dest)
+    for d, dirs, files in os.walk(src, followlinks=False):
+        for n in sorted(dirs):
+            q = os.path.join(d, n)
+            if os.path.islink(q):
+                raise Refused("%s contains a symlink: %s" % (src, q))
+            os.mkdir(os.path.join(dest, os.path.relpath(q, src)))
+    for rel, full in walk_files(src):
+        shutil.copyfile(full, os.path.join(dest, rel))
+    for d, dirs, files in os.walk(src, topdown=False, followlinks=False):
+        for n in files + dirs:
+            q = os.path.join(d, n)
+            _keep_times(q, os.path.join(dest, os.path.relpath(q, src)))
+    _keep_times(src, dest)
+
+
+def _keep_times(a, b):
+    st = os.lstat(a)
+    os.utime(b, (st.st_atime, born(a)), follow_symlinks=False)
+    os.utime(b, (st.st_atime, st.st_mtime), follow_symlinks=False)
+
+
+def trash_cache(cfg, path, worktree, by=None):
+    """D54: move a dependency cache of WORKTREE, every file of which its package records
+    account for, to the 7-day trash: always the Mac trash staging (AAA-00, 12-08); only
+    trash-offload writes the drive's trash. Data-looking content does not stop it; it is
+    flagged, and purge holds such an entry until Lodewijk names it. Never deletes outright: the
+    cache leaves the worktree only by a rename on the same volume, or once its copy reads back
+    hash-equal. entry.json serves restore and the report; purge trusts none of it."""
+    wt = check_real(worktree, "worktree")
+    path = check_real(path, "cache")
+    if not in_worktree(wt) or not strictly_under(path, wt):
+        raise Refused("%s is not inside the worktree %s; trash-cache is for worktree caches only" % (path, wt))
+    if not os.path.isdir(path):
+        raise Refused("%s is not a folder" % path)
+    if is_denied(path, cfg):
+        raise Refused("denied path: %s" % path)
+    files = walk_files(path)                       # refuses a symlink or special file
+    if not files:
+        raise Refused("%s holds no files; nothing to trash" % path)
+    caches = Caches(wt)
+    reasons = {os.path.relpath(full, wt): caches.accounted(os.path.relpath(full, wt)) for _, full in files}
+    bad = [rel for rel, why in sorted(reasons.items()) if not why]
+    if bad:
+        raise Refused("%d file(s) no package record accounts for (%s); not a cache, kept (D53)"
+                      % (len(bad), ", ".join(bad[:5])))
+    if any_flag(path, cfg.seal_flag | REAPER_FLAGS):
+        raise Refused("%s carries a protection flag; kept" % path)
+    rows = load_register(cfg)
+    hit = [r for r in live(rows) if os.path.isabs(r["path"])
+           and (under(r["path"], path) or under(path, r["path"]))]
+    if hit:
+        raise Refused("register row %s %s:%s covers this path; caches only (retire handles data)"
+                      % (hit[0]["dataset_id"], hit[0]["location"], hit[0]["path"]))
+    name = os.path.basename(path)
+    with Lock(cfg):
+        entries, total = manifest_of(path)
+        held = {name + "/" + k: v for k, v in entries.items()}
+        sha = manifest_sha(held)
+        where, base = "mac", cfg.trash_staging
+        digest = sha256_bytes(("%s\n%s\n%r" % (path, sha, cfg.now())).encode())[:12]
+        day = os.path.join(base, today_str(cfg))
+        safe_makedirs(day)
+        entry = os.path.join(day, "%s-%s" % (digest, name))
+        tmp = os.path.join(day, ".tmp-%s-%s" % (digest, name))
+        if os.path.lexists(entry) or os.path.lexists(tmp):
+            raise Refused("%s exists; nothing is overwritten" % entry)
+        ident = identity(path)
+        dest = os.path.join(tmp, "payload", name)
+        moved = False
+        os.makedirs(os.path.dirname(dest))
+        try:
+            if os.lstat(path).st_dev == os.lstat(day).st_dev:
+                os.rename(path, dest)              # same volume: the cache itself moves
+                moved = True
+            else:
+                copy_tree_preserving(path, dest)
+            got, _ = manifest_of(os.path.join(tmp, "payload"))
+            if got != held:
+                raise Refused("the trash copy reads back different bytes: %s"
+                              % "; ".join(diff_manifest(held, got)[:5]))
+            flags = data_flags(os.path.join(tmp, "payload"), sorted(held))
+            meta = {"kind": "worktree-cache", "origin": path, "worktree": wt,
+                    "repo": wt.split(os.sep + ".claude" + os.sep + "worktrees" + os.sep)[0],
+                    "by": by or cfg.session, "owner": owner_of(path), "trashed_at": cfg.now(),
+                    "time": stamp(cfg), "location": "mac", "class": "cache", "manifest": sha,
+                    "files": len(held), "bytes": total, "entries": held, "is_file": False,
+                    "targets": [], "flags": flags,
+                    "reasons": {name + "/" + os.path.relpath(r, os.path.relpath(path, wt)): w
+                                for r, w in reasons.items()},
+                    "born": {k: born(os.path.join(tmp, "payload", k)) for k in
+                             {os.path.dirname(r) for r in held if r.endswith("/RECORD")
+                              or r.endswith("node_modules/.package-lock.json")}}}
+            write_atomic(os.path.join(tmp, "entry.json"), json.dumps(meta, sort_keys=True, indent=1).encode())
+            os.rename(tmp, entry)
+        except BaseException:
+            if moved and os.path.lexists(dest) and not os.path.lexists(path):
+                os.rename(dest, path)
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        if not moved:
+            now, _ = manifest_of(path)
+            if now != entries:
+                log(cfg, "trash-cache", entry=entry, origin=path, ok=False)
+                raise Refused("%s changed while it was copied; the cache stays and so does the "
+                              "trash copy %s" % (path, entry))
+            clear_and_remove(path, ident)
+    log(cfg, "trash-cache", entry=entry, origin=path, worktree=wt, where=where, manifest=sha,
+        bytes=total, flags=len(flags), ok=True)
+    return {"entry": entry, "where": where, "files": len(held), "bytes": total,
+            "flags": [list(x) for x in flags]}
+
+
+def owner_of(path):
+    try:
+        return pwd.getpwuid(os.lstat(path).st_uid).pw_name
+    except (KeyError, OSError):
+        return ""
+
+
 # ---------------------------------------------------------------- trash, restore, purge
 
-def trash_entries(cfg):
-    out = []
-    if not os.path.isdir(cfg.trash):
-        return out
-    for day in sorted(os.listdir(cfg.trash)):
-        dd = os.path.join(cfg.trash, day)
-        if not os.path.isdir(dd):
+def trash_entries(cfg, drive=True, staging=True):
+    """(entry, meta) of the drive's trash and the Mac trash staging (D55). A name starting with
+    '.' is a half-made copy and no entry; a staging entry whose day and name are already on the
+    drive is listed once, as the drive's (an offload interrupted before its Mac removal)."""
+    out, seen = [], set()
+    for top in ([cfg.trash] if drive else []) + ([cfg.trash_staging] if staging else []):
+        if not os.path.isdir(top):
             continue
-        for n in sorted(os.listdir(dd)):
-            e = os.path.join(dd, n)
-            try:
-                with open(os.path.join(e, "entry.json")) as f:
-                    meta = json.load(f)
-            except (OSError, ValueError):
-                meta = None
-            out.append((e, meta))
+        for day in sorted(os.listdir(top)):
+            dd = os.path.join(top, day)
+            if day.startswith(".") or not os.path.isdir(dd):
+                continue
+            for n in sorted(os.listdir(dd)):
+                if n.startswith(".") or (day, n) in seen:
+                    continue
+                seen.add((day, n))
+                e = os.path.join(dd, n)
+                try:
+                    with open(os.path.join(e, "entry.json")) as f:
+                        meta = json.load(f)
+                except (OSError, ValueError):
+                    meta = None
+                out.append((e, meta))
     return out
 
 
 def restore(cfg, entry):
     entry = os.path.normpath(entry)
-    if not strictly_under(entry, cfg.trash):
+    if strictly_under(entry, cfg.trash):
+        check_volume(cfg.drive, cfg.drive_uuid, cfg)
+    elif not strictly_under(entry, cfg.trash_staging):
         raise Refused("not a trash entry: %s" % entry)
-    check_volume(cfg.drive, cfg.drive_uuid, cfg)
     with open(os.path.join(entry, "entry.json")) as f:
         meta = json.load(f)
     origin, payload = meta["origin"], os.path.join(entry, "payload")
+    pre = ""
+    if meta.get("kind") == "worktree-cache":   # payload/<the cache's own name>/ (D54)
+        pre = os.path.basename(origin) + "/"
     if os.path.lexists(origin):
         raise Refused("the origin exists again; restore never overwrites: %s" % origin)
     held, _ = manifest_of(payload)
@@ -2004,12 +2275,14 @@ def restore(cfg, entry):
         raise Refused("the trash entry's bytes differ from the plan's hashes: %s"
                       % "; ".join(diff_manifest(meta["entries"], held)[:5]))
     with Lock(cfg):
+        src = os.path.join(payload, pre[:-1]) if pre else payload
         if meta["location"] == "mac":
             safe_makedirs(os.path.dirname(origin))
-            copy_tree_hashing(payload, origin)
+            copy_tree_hashing(src, origin)
         else:
-            rename_flagged(payload, origin)
+            rename_flagged(src, origin)
         got, total = manifest_of(origin)
+        got = {pre + k: v for k, v in got.items()}
         if meta["is_file"]:
             got = {os.path.basename(origin): got[os.path.basename(origin)]}
         ok = got == meta["entries"]
@@ -2038,25 +2311,38 @@ def purge(cfg, sudo=False, lift_entries=()):
     """Remove entries older than 7 days after re-running the gate; stop at the weekly cap.
     entry.json and the custody log are agent-writable, so every fact is re-derived from the
     payload on disk and the register; they can only add checks or delay (V4-A2, R22). sudo lifts
-    the minimum only for entries named on the command line."""
-    check_volume(cfg.drive, cfg.drive_uuid, cfg)
+    the minimum only for entries named on the command line. Entries in the Mac trash staging
+    are purged there under the same gate (D55); with the drive away only those are looked at."""
+    try:
+        check_volume(cfg.drive, cfg.drive_uuid, cfg)
+        drive_ok = True
+    except Refused:
+        drive_ok = False
     report = {"purged": [], "skipped": [], "stopped": None}
-    df_before = cfg.free(cfg.drive)
+    df_before = cfg.free(cfg.drive) if drive_ok else None
     with Lock(cfg, "background.lock", wait=False), Lock(cfg):
         week = sum(e.get("bytes", 0) for e in read_log(cfg)
                    if e.get("event") == "purge-entry" and cfg.now() - e.get("epoch", 0) < 7 * DAY)
         rows = load_register(cfg)
         named_set = {os.path.normpath(x) for x in lift_entries}
-        for entry, meta in trash_entries(cfg):
+        for entry, meta in trash_entries(cfg, drive=drive_ok):
             named = sudo and os.path.normpath(entry) in named_set
             meta = meta or {}
             payload = os.path.join(entry, "payload")
             if not os.path.lexists(payload):
                 payload = entry              # pulled first (D45) or put here by hand (R9)
             applied = applied_at(cfg, entry)     # the custody log can only delay (R9)
-            age = cfg.now() - max([applied or 0, float(meta.get("applied") or 0)] + [
-                os.lstat(q).st_ctime for q in (entry, os.path.join(entry, "entry.json"), payload)
-                if os.path.lexists(q)])
+            times = [cfg.ctime(q) for q in (entry, os.path.join(entry, "entry.json"), payload)
+                     if os.path.lexists(q)]
+            off = offloaded(cfg, entry)          # D55: the Mac clock, not the copy's, if bytes agree
+            if off and under(entry, cfg.trash):
+                try:
+                    if manifest_sha(held_manifest(entry)) == off.get("manifest"):
+                        times = [float(off.get("mac_time") or 0), day_start(entry)]
+                except Refused:
+                    pass
+            age = cfg.now() - max([applied or 0, float(meta.get("applied") or 0),
+                                   float(meta.get("trashed_at") or 0)] + times)
             if age < TRASH_DAYS * DAY:       # every time can only delay a purge (V1-B8, R22)
                 continue
             try:
@@ -2066,6 +2352,11 @@ def purge(cfg, sudo=False, lift_entries=()):
                 report["skipped"].append((entry, str(e)))
                 continue
             why = purge_gate(cfg, rows, meta, False, held, entry)
+            not_cache = None
+            if why == UNPLACED:                  # D54: a plain dependency cache, read from its bytes
+                not_cache = cache_gate(cfg, rows, entry, held, meta)
+                if not_cache is None:
+                    why = None
             if why == UNPLACED and named:
                 # V3b section 3: shown from the payload itself, Lodewijk types the name
                 typed = cfg.tty(unplaced_prompt(cfg, rows, entry, held, size))
@@ -2077,7 +2368,7 @@ def purge(cfg, sudo=False, lift_entries=()):
                 why = purge_gate(cfg, rows, meta, True, held, entry)   # lifts minimum and F3 only
             if why:
                 if why == UNPLACED:
-                    why = "%s; only 'sudo custody.py purge %s' clears it" % (UNPLACED, entry)
+                    why = "%s; %s; only 'sudo custody.py purge %s' clears it" % (UNPLACED, not_cache, entry)
                 report["skipped"].append((entry, why))
                 log(cfg, "purge-skip", entry=entry, why=why)
                 continue
@@ -2091,7 +2382,7 @@ def purge(cfg, sudo=False, lift_entries=()):
             week += meta["bytes"]
             report["purged"].append(entry)
             log(cfg, "purge-entry", entry=entry, bytes=meta["bytes"], plan=meta["plan"], named=named)
-    report["df_before"], report["df_after"] = df_before, cfg.free(cfg.drive)
+    report["df_before"], report["df_after"] = df_before, cfg.free(cfg.drive) if drive_ok else None
     log(cfg, "purge", purged=len(report["purged"]), skipped=len(report["skipped"]),
         stopped=report["stopped"], df_before=df_before, df_after=report["df_after"])
     return report
@@ -2109,22 +2400,74 @@ def unplaced_prompt(cfg, rows, entry, held, size):
     """What Lodewijk sees before a named purge of an entry the tool cannot place: the payload's
     own size and manifest, and every register row (live or removed) whose manifest matches the
     whole or one top-level part, or whose path lies in the entry (V3b section 3)."""
-    parts = {manifest_sha(held): "the whole entry"}
-    tops = {}
-    for rel, h in held.items():
-        top, _, rest = rel.partition("/")
-        tops.setdefault(top, {})[rest or top] = h
-    for top, sub in tops.items():
-        parts.setdefault(manifest_sha(sub), top)
-    hits = ["  %s %s:%s (%s) matches %s" % (r["dataset_id"], r["location"], r["path"], r["status"],
-                                            parts[manifest_hash(r)])
-            for r in rows if manifest_hash(r) in parts]
-    hits += ["  %s %s:%s (%s) lies in the entry" % (r["dataset_id"], r["location"], r["path"], r["status"])
-             for r in rows if os.path.isabs(r["path"]) and under(r["path"], entry)]
+    hits = ["  " + h for h in register_hits(rows, entry, held)]
     return ("%s\n%s\n%d files, %d bytes, manifest %s\nregister rows:\n%s\n"
             "Type its folder name to purge it: " % (
                 entry, UNPLACED, len(held), size, manifest_sha(held),
                 "\n".join(hits[:20]) if hits else "  none"))
+
+
+def register_hits(rows, entry, held, origin=None):
+    """Register rows, live or removed, whose manifest matches the whole of HELD, one top-level
+    part, or one part a level below (a cache entry's payload keeps the cache's own name), or
+    whose path lies in the entry or at or under ORIGIN (V3b section 3, D54)."""
+    parts = {manifest_sha(held): "the whole entry"}
+    for depth in (1, 2):
+        tops = {}
+        for rel, h in held.items():
+            bits = rel.split("/")
+            if len(bits) > depth:
+                tops.setdefault("/".join(bits[:depth]), {})["/".join(bits[depth:])] = h
+            elif depth == 1:
+                tops.setdefault(rel, {})[rel] = h
+        for top, sub in sorted(tops.items()):
+            parts.setdefault(manifest_sha(sub), top)
+    hits = ["%s %s:%s (%s) matches %s" % (r["dataset_id"], r["location"], r["path"], r["status"],
+                                          parts[manifest_hash(r)])
+            for r in rows if manifest_hash(r) in parts]
+    hits += ["%s %s:%s (%s) lies in the entry" % (r["dataset_id"], r["location"], r["path"], r["status"])
+             for r in rows if os.path.isabs(r["path"]) and under(r["path"], entry)]
+    if origin and os.path.isabs(origin):
+        hits += ["%s %s:%s (%s) lies at or under the cache's origin" % (
+            r["dataset_id"], r["location"], r["path"], r["status"])
+            for r in rows if os.path.isabs(r["path"]) and under(r["path"], origin)]
+    return hits
+
+
+def cache_gate(cfg, rows, entry, held, meta):
+    """None when the entry is a plain dependency cache by its own bytes (D54, AAA-00 option (a)):
+    the payload is a folder; every file in it is accounted for by its package records (the
+    worktree_retire rule, Caches, applied to the payload); no file trips the data-content flag;
+    and no register row, live or removed, matches it. Else why not. entry.json only adds checks."""
+    payload = os.path.join(entry, "payload")
+    if not os.path.isdir(payload) or os.path.islink(payload) or not held:
+        return "not a cache entry (no payload folder)"
+    caches = Caches(payload)
+    bad = [rel for rel in sorted(held) if not caches.accounted(rel)]
+    if bad:
+        return "not a plain cache: %d file(s) no package record accounts for (%s)" % (
+            len(bad), ", ".join(bad[:5]))
+    flags = data_flags(payload, held)
+    if flags:
+        return "data-content flag: %s" % "; ".join("%s (%s)" % f for f in flags[:5])
+    hits = register_hits(rows, entry, held, meta.get("origin"))
+    if hits:
+        return "register rows: %s" % "; ".join(hits[:5])
+    return None
+
+
+def offloaded(cfg, entry):
+    """The last offload record of this drive entry in the custody log, or None (D55)."""
+    recs = [e for e in read_log(cfg) if e.get("event") == "offload-entry"
+            and os.path.normpath(e.get("entry") or "") == os.path.normpath(entry)]
+    return recs[-1] if recs else None
+
+
+def day_start(entry):
+    try:
+        return time.mktime(time.strptime(os.path.basename(os.path.dirname(entry)), "%Y-%m-%d"))
+    except ValueError:
+        return 0.0
 
 
 def lift_recorded(cfg, entry, held):
@@ -2210,6 +2553,102 @@ def purge_gate(cfg, rows, meta, sudo, held=None, entry=None):
         if short_msg and t != "unknown" and not sudo:
             return short_msg
     return None
+
+
+# ---------------------------------------------------------------- trash offload (D55)
+
+def trash_offload(cfg):
+    """Move Mac trash staging entries to the drive's trash, each under its own trash day. One
+    run at a time (its own lock; a second run exits quietly with None). The global custody lock
+    is held for each entry's check-and-remove, so an offload waits for a retire, purge or
+    restore. Copy under a '.'-name, read back and compare every hash, rename, then remove the
+    Mac entry. Never overwrites; copies no flags; touches nothing outside the staging folder."""
+    report = {"moved": [], "already": [], "refused": [], "waiting": None, "bytes": 0}
+    lk = Lock(cfg, "offload.lock", wait=False)
+    try:
+        lk.__enter__()
+    except Refused:
+        return None
+    try:
+        staged = trash_entries(cfg, drive=False)
+        if staged:
+            sizes = {}
+            for e, _ in staged:
+                try:
+                    sizes[e] = bytes_now(e)
+                except Refused as x:
+                    report["refused"].append((e, str(x)))
+            try:
+                check_volume(cfg.drive, cfg.drive_uuid, cfg)
+                check_real(cfg.drive, "drive")
+            except Refused as x:
+                report["waiting"] = "waiting for drive: %d entries, %d bytes (%s)" % (
+                    len(sizes), sum(sizes.values()), x)
+                sizes = {}
+            for e, size in sizes.items():
+                if cfg.free(cfg.drive) - size < cfg.drive_floor:
+                    left = [x for x in sizes if x not in dict(report["moved"]) and x not in report["already"]]
+                    report["waiting"] = "waiting for drive space: %d entries, %d bytes; the drive " \
+                                        "keeps %d bytes free" % (len(left), sum(sizes[x] for x in left),
+                                                                 cfg.drive_floor)
+                    break
+                with Lock(cfg):
+                    try:
+                        how = offload_one(cfg, e)
+                    except Refused as x:
+                        report["refused"].append((e, str(x)))
+                        continue
+                if how == "moved":
+                    report["moved"].append((e, size))
+                    report["bytes"] += size
+                else:
+                    report["already"].append(e)
+    finally:
+        lk.__exit__()
+    log(cfg, "trash-offload", moved=len(report["moved"]), already=len(report["already"]),
+        refused=len(report["refused"]), waiting=report["waiting"], bytes=report["bytes"])
+    return report
+
+
+def offload_one(cfg, entry):
+    """One staging entry to the drive; 'moved', or 'already' when an equal entry was there
+    (an earlier run stopped before removing the Mac copy). Raises Refused, changing nothing on
+    the Mac, when the drive copy cannot be proven equal."""
+    day, name = os.path.basename(os.path.dirname(entry)), os.path.basename(entry)
+    check_real(entry, "staging entry")
+    ident = identity(entry)
+    whole, _ = manifest_of(entry)                  # entry.json and payload, as on the Mac
+    held = held_manifest(entry)
+    mac_time = max([cfg.ctime(q) for q in (entry, os.path.join(entry, "entry.json"),
+                                           os.path.join(entry, "payload")) if os.path.lexists(q)])
+    ddir = os.path.join(cfg.trash, day)
+    safe_makedirs(ddir)
+    dest, tmp = os.path.join(ddir, name), os.path.join(ddir, ".offload-" + name)
+    if os.path.lexists(dest):
+        try:
+            theirs, _ = manifest_of(check_real(dest))
+        except Refused as x:
+            raise Refused("%s exists and cannot be read (%s); nothing overwritten" % (dest, x))
+        if theirs != whole:
+            raise Refused("a different entry %s is already on the drive; neither is touched" % dest)
+        if not offloaded(cfg, dest):
+            log(cfg, "offload-entry", entry=dest, staged=entry, manifest=manifest_sha(held),
+                mac_time=mac_time, day=day)
+        clear_and_remove(entry, ident)
+        return "already"
+    if os.path.lexists(tmp):
+        clear_and_remove(tmp)                      # this job's half copy from a stopped run
+    copy_tree_preserving(entry, tmp)
+    got, _ = manifest_of(tmp)
+    if got != whole:
+        clear_and_remove(tmp)
+        raise Refused("the drive copy reads back different bytes (%s); the Mac entry stays"
+                      % "; ".join(diff_manifest(whole, got)[:3]))
+    os.rename(tmp, dest)
+    log(cfg, "offload-entry", entry=dest, staged=entry, manifest=manifest_sha(held),
+        mac_time=mac_time, day=day)
+    clear_and_remove(entry, ident)
+    return "moved"
 
 
 # ---------------------------------------------------------------- scrub (M9, D27)
@@ -2870,6 +3309,21 @@ def main(argv):
             for e, meta in trash_entries(cfg):
                 print("%s  %s" % (e, "%d bytes, from %s" % (meta["bytes"], meta["origin"]) if meta else "unreadable"))
             return 0
+        if cmd == "trash-cache" and len(args) in (3, 5) and args[1] == "--worktree" and (
+                len(args) == 3 or args[3] == "--by"):
+            print(json.dumps(trash_cache(cfg, args[0], args[2], args[4] if len(args) == 5 else None),
+                             sort_keys=True))
+            return 0
+        if cmd == "trash-offload" and not args:
+            rep = trash_offload(cfg)
+            if rep is None:
+                return 0                 # another offload runs; it logs its own line
+            print("offload: moved %d (%d bytes), already there %d, refused %d%s" % (
+                len(rep["moved"]), rep["bytes"], len(rep["already"]), len(rep["refused"]),
+                "; " + rep["waiting"] if rep["waiting"] else ""))
+            for e, why in rep["refused"]:
+                print("  refused %s: %s" % (e, why))
+            return 0 if not rep["refused"] else 1
         if cmd == "restore" and len(args) == 1:
             print("RESTORED %s" % restore(cfg, args[0]))
             return 0

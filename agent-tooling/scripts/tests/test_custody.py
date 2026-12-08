@@ -1649,6 +1649,239 @@ class TestFixRound2(Base):
         self.assertEqual(self.M.tier(rows, self.cfg), "1c")
 
 
+# ============================================================== round 5: D54 caches, D55 offload
+
+class TestRound5(Base):
+    """D54 (a cache goes to the 7-day trash; purge recognises it by its bytes, AAA-00 option (a))
+    and D55 (Mac trash staging, trash-offload). Naive for all: ce7d771 has no trash-cache, no
+    staging, no offload, and purge holds every entry with no register row as UNPLACED."""
+
+    def wt(self, name="wt1"):
+        return os.path.join(self.home, "dev", "repo", ".claude", "worktrees", name)
+
+    def venv(self, wt, extra=None, backdate=True):
+        """A worktree .venv with one package whose RECORD lists every file, EXTRA included
+        (paths relative to site-packages: a record forged at creation)."""
+        sp = ".venv/lib/python3.12/site-packages/"
+        extra = extra or {}
+        files = {sp + "pkg/__init__.py": b"x = 1\n" + wt.encode(),
+                 sp + "pkg-1.0.dist-info/METADATA": b"Name: pkg\n"}
+        files.update({sp + k: v for k, v in extra.items()})
+        listed = [k[len(sp):] for k in files] + ["pkg-1.0.dist-info/RECORD"]
+        files[sp + "pkg-1.0.dist-info/RECORD"] = "".join("%s,,\n" % x for x in listed).encode()
+        files[".venv/pyvenv.cfg"] = b"home = /usr/bin\n"
+        files[".venv/bin/python"] = b"#!/bin/sh\n"
+        make(wt, files, backdate=backdate)
+        return os.path.join(wt, ".venv")
+
+    def drive_away(self):
+        self.cfg.drive_uuid = "00000000-0000-0000-0000-000000000000"
+
+    def drive_back(self):
+        self.cfg.drive_uuid = DRIVE_UUID
+
+    def test_trash_cache_always_goes_to_staging_and_restores_from_either_place(self):
+        # D54 (b), D55, AAA-00 12-08 (staging only); naive: no command; worktree_retire could
+        # only delete a cache outright
+        v = self.venv(self.wt())
+        want, _ = self.M.manifest_of(v)
+        r = self.M.trash_cache(self.cfg, v, self.wt(), by="XDR-00")   # drive mounted: still staging
+        self.assertEqual((r["where"], r["flags"]), ("mac", []))
+        self.assertTrue(self.M.strictly_under(r["entry"], self.cfg.trash_staging), r)
+        self.assertFalse(os.path.lexists(v))
+        got, _ = self.M.manifest_of(os.path.join(r["entry"], "payload", ".venv"))
+        self.assertEqual(got, want)
+        meta = json.loads(Path(r["entry"], "entry.json").read_text())
+        self.assertEqual((meta["kind"], meta["by"], meta["files"], meta["origin"]),
+                         ("worktree-cache", "XDR-00", 5, v))
+        self.assertEqual(meta["reasons"][".venv/pyvenv.cfg"], "own")
+        self.assertEqual(meta["reasons"][".venv/lib/python3.12/site-packages/pkg/__init__.py"], "record")
+        self.M.trash_offload(self.cfg)
+        on_drive = os.path.join(self.cfg.trash, *r["entry"].split(os.sep)[-2:])
+        self.M.restore(self.cfg, on_drive)                              # restore from the drive
+        self.assertEqual(self.M.manifest_of(v)[0], want)
+        self.drive_away()
+        v2 = self.venv(self.wt("wt2"))
+        want2, _ = self.M.manifest_of(v2)
+        r2 = self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
+        self.assertEqual(r2["where"], "mac")
+        self.assertTrue(self.M.strictly_under(r2["entry"], self.cfg.trash_staging), r2)
+        self.assertFalse(os.path.lexists(v2))
+        self.M.restore(self.cfg, r2["entry"])                           # restore from the Mac
+        self.assertEqual(self.M.manifest_of(v2)[0], want2)
+        Path(v2, "lib", "stray.txt").write_text("mine\n")              # no record lists it
+        with self.assertRaises(self.M.Refused):
+            self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
+        self.assertTrue(os.path.exists(os.path.join(v2, "lib", "stray.txt")))
+        os.unlink(os.path.join(v2, "lib", "stray.txt"))
+        with self.assertRaises(self.M.Refused):                         # outside the worktree
+            self.M.trash_cache(self.cfg, self.mac("notwt"), os.path.dirname(self.mac("notwt")))
+        self.row("proj/v2", "mac", v2)                                  # a registered folder
+        with self.assertRaises(self.M.Refused):
+            self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
+
+    def test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day(self):
+        # D55; naive: Mac trash had nowhere to go, and a copy's new ctime restarted the 7 days
+        pii = make(os.path.join(self.home, "agent", "pii-trash", "x"))  # not staging: untouched
+        self.drive_away()
+        r = self.M.trash_cache(self.cfg, self.venv(self.wt()), self.wt())
+        held = self.M.held_manifest(r["entry"])
+        flagged = os.path.join(r["entry"], "payload", ".venv", "pyvenv.cfg")
+        self.M.set_flags(flagged, stat.UF_IMMUTABLE, True)
+        rep = self.M.trash_offload(self.cfg)                            # drive away: waits
+        self.assertIn("waiting for drive: 1 entries", rep["waiting"])
+        self.assertTrue(os.path.isdir(r["entry"]))
+        self.drive_back()
+        self.cfg.drive_floor = 1 << 50
+        rep = self.M.trash_offload(self.cfg)                            # short of the floor: waits
+        self.assertIn("waiting for drive space", rep["waiting"])
+        self.assertTrue(os.path.isdir(r["entry"]))
+        self.cfg.drive_floor = 0
+        rep = self.M.trash_offload(self.cfg)
+        self.assertEqual([e for e, _ in rep["moved"]], [r["entry"]])
+        day, name = r["entry"].split(os.sep)[-2:]
+        dest = os.path.join(self.cfg.trash, day, name)
+        self.assertFalse(os.path.lexists(r["entry"]))
+        self.assertEqual(self.M.held_manifest(dest), held)
+        self.assertFalse(os.lstat(os.path.join(dest, "payload", ".venv", "pyvenv.cfg")).st_flags
+                         & stat.UF_IMMUTABLE)                           # no flag copied
+        self.assertTrue(os.path.isdir(pii))
+        self.assertEqual([e for e, _ in self.M.trash_entries(self.cfg)], [dest])
+        real = self.cfg.ctime                                           # the copy is 6 days younger
+        self.cfg.ctime = lambda q: real(q) + (6 * DAY if self.M.under(q, self.cfg.trash) else 0)
+        self.cfg.now = lambda: time.time() + 7.5 * DAY
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [dest])      # day 7 of its trash day
+
+    def test_offload_never_overwrites_and_leaves_one_listed_entry_when_stopped(self):
+        # D55; naive: no offload
+        self.drive_away()
+        r = self.M.trash_cache(self.cfg, self.venv(self.wt()), self.wt())
+        self.drive_back()
+        day, name = r["entry"].split(os.sep)[-2:]
+        dest = os.path.join(self.cfg.trash, day, name)
+        make(dest, {"other.txt": b"not the same\n"})
+        rep = self.M.trash_offload(self.cfg)
+        self.assertEqual(len(rep["refused"]), 1)
+        self.assertTrue(os.path.isdir(r["entry"]))
+        self.assertEqual(os.listdir(dest), ["other.txt"])
+        shutil.rmtree(dest)
+        real_copy = self.M.copy_tree_preserving                         # a bad read-back
+        def corrupt(src, d):
+            real_copy(src, d)
+            with open(os.path.join(d, "payload", ".venv", "pyvenv.cfg"), "ab") as f:
+                f.write(b"rot\n")
+        self.M.copy_tree_preserving = corrupt
+        try:
+            rep = self.M.trash_offload(self.cfg)
+        finally:
+            self.M.copy_tree_preserving = real_copy
+        self.assertEqual(len(rep["refused"]), 1)
+        self.assertTrue(os.path.isdir(r["entry"]))
+        self.assertEqual(os.listdir(os.path.join(self.cfg.trash, day)), [])
+        real_copy(r["entry"], dest)                 # a run stopped after rename, before removal
+        self.assertEqual([e for e, _ in self.M.trash_entries(self.cfg)], [dest])
+        rep = self.M.trash_offload(self.cfg)
+        self.assertEqual(rep["already"], [r["entry"]])
+        self.assertFalse(os.path.lexists(r["entry"]))
+        self.assertEqual([e for e, _ in self.M.trash_entries(self.cfg)], [dest])
+
+    def test_offload_runs_once_and_waits_for_the_global_lock(self):
+        # D55; naive: no offload
+        import threading
+        self.drive_away()
+        r = self.M.trash_cache(self.cfg, self.venv(self.wt()), self.wt())
+        self.drive_back()
+        with self.M.Lock(self.cfg, "offload.lock"):
+            self.assertIsNone(self.M.trash_offload(self.cfg))           # a second run exits
+        self.assertTrue(os.path.isdir(r["entry"]))
+        out = {}
+        with self.M.Lock(self.cfg):                                     # a retire or purge runs
+            t = threading.Thread(target=lambda: out.update(rep=self.M.trash_offload(self.cfg)))
+            t.start()
+            time.sleep(0.5)
+            self.assertTrue(os.path.isdir(r["entry"]))
+        t.join(30)
+        self.assertEqual(len(out["rep"]["moved"]), 1)
+
+    def test_purge_removes_a_real_cache_entry_after_7_days_wherever_it_sits(self):
+        # AAA-00 (a); naive (ce7d771): an entry no register row holds is UNPLACED for good
+        staged = self.M.trash_cache(self.cfg, self.venv(self.wt()), self.wt())["entry"]
+        self.M.trash_offload(self.cfg)
+        on_drive = os.path.join(self.cfg.trash, *staged.split(os.sep)[-2:])
+        nm = make(os.path.join(self.wt("wt3"), "node_modules"), {
+            ".package-lock.json": json.dumps({"packages": {"node_modules/left": {}}}).encode(),
+            "left/index.js": b"module.exports = 1\n"})
+        self.drive_away()
+        on_mac = self.M.trash_cache(self.cfg, nm, self.wt("wt3"))["entry"]
+        self.assertTrue(self.M.strictly_under(on_mac, self.cfg.trash_staging))
+        self.drive_back()
+        self.cfg.now = lambda: time.time() + 6 * DAY
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [])
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        self.assertEqual(sorted(self.M.purge(self.cfg)["purged"]), sorted([on_drive, on_mac]))
+
+    def test_a_cache_shape_wrapping_data_stays_unplaced(self):
+        # AAA-00 (a) veto, D54 tests; naive: the package record alone would make it a cache
+        big = b"".join(b"%d,title %d,%d\n" % (i, i, i * 7) for i in range(80000))
+        v = self.venv(self.wt(), extra={"pkg/rows.parquet": b"PAR1" + b"\0" * 64 + b"PAR1",
+                                        "pkg/table.csv": big,
+                                        "pkg/wheel.whl": b"PK\x03\x04" + b"\0" * 40,
+                                        "pkg/blob.zip": b"PK\x03\x04" + b"\1" * 40})
+        r = self.M.trash_cache(self.cfg, v, self.wt())                  # trashed, and flagged
+        why = dict((a.split("/")[-1], b) for a, b in r["flags"])
+        self.assertEqual(sorted(why), ["blob.zip", "rows.parquet", "table.csv"])
+        self.assertIn("CSV shape", why["table.csv"])
+        v2 = self.venv(self.wt("wt2"))
+        rec = os.path.join(v2, "lib/python3.12/site-packages/pkg-1.0.dist-info/RECORD")
+        os.utime(rec, None)                                             # rewritten after its folder
+        r2 = self.M.trash_cache(self.cfg, v2, self.wt("wt2"))
+        self.assertEqual([a.split("/")[-1] for a, _ in r2["flags"]], ["RECORD"])
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [])
+        skipped = dict(rep["skipped"])
+        self.assertIn(self.M.UNPLACED, skipped[r["entry"]])
+        self.assertIn("parquet", skipped[r["entry"]])
+        self.assertIn("package record modified", skipped[r2["entry"]])
+
+    def test_a_cache_entry_matching_a_removed_register_row_stays_unplaced(self):
+        # AAA-00 (a); naive: a removed row is no live copy, so nothing held the entry
+        v = self.venv(self.wt())
+        man = self.M.store_manifest(self.cfg, self.M.manifest_of(v)[0])  # a copy that was elsewhere
+        self.row("proj/was", "drive", "/Volumes/Gone/was", status="removed", sha256_manifest=man)
+        r = self.M.trash_cache(self.cfg, v, self.wt())                  # not live: no refusal
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [])
+        why = dict(rep["skipped"])[r["entry"]]
+        self.assertIn(self.M.UNPLACED, why)
+        self.assertIn("proj/was", why)
+
+    def test_offload_job_runs_hourly_and_when_a_volume_mounts(self):
+        # D55 "mounting the drive starts a run": the launchd template (conformance; installed by
+        # the user install step, not by this module)
+        t = Path(SCRIPT).parent.parent / "settings" / "launchd" / "org.agent.custody-trash-offload.plist.in"
+        job = plistlib.loads(t.read_bytes())
+        self.assertEqual(job["ProgramArguments"][-2:], ["@REPO@/agent-tooling/scripts/custody.py", "trash-offload"])
+        self.assertEqual((job["StartOnMount"], job["StartInterval"]), (True, 3600))
+
+    def test_trash_cache_cli_prints_one_json_line(self):
+        # AST-02's interface; naive: no command
+        import contextlib, io
+        self.addCleanup(setattr, self.M, "caller", self.M.caller)      # the test home, never the real one
+        self.M.caller = lambda: (os.getuid(), os.getgid(), self.home, False)
+        real_cfg = self.M.Cfg
+        self.addCleanup(setattr, self.M, "Cfg", real_cfg)
+        self.M.Cfg = lambda home: self.cfg
+        v = self.venv(self.wt())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.M.main(["trash-cache", v, "--worktree", self.wt()])
+        self.assertEqual(rc, 0)
+        r = json.loads(out.getvalue().splitlines()[1])
+        self.assertEqual((r["where"], r["files"]), ("mac", 5))
+
+
 # ============================================================== invocation
 
 class TestInvocation(unittest.TestCase):
@@ -1986,10 +2219,66 @@ MUTANTS = [
      '        raise Refused("%s is or passes through a symlink, or is not a folder; nothing created" % a)',
      "        pass"),
     ("TestFixRound.test_B8_a_touched_entry_json_does_not_shorten_the_undo",
-     '            age = cfg.now() - max([applied or 0, float(meta.get("applied") or 0)] + [',
-     '            age = cfg.now() - min([os.lstat(os.path.join(entry, "entry.json")).st_mtime] + ['),
+     '            age = cfg.now() - max([applied or 0, float(meta.get("applied") or 0),\n'
+     '                                   float(meta.get("trashed_at") or 0)] + times)',
+     '            age = cfg.now() - min([os.lstat(os.path.join(entry, "entry.json")).st_mtime] + times)'),
     ("TestStep8.test_S8_remote_copies_count_only_on_a_receipt_under_7_days",
      "            if age >= REMOTE_FRESH_DAYS:", "            if False:"),
+]
+
+
+MUTANTS += [
+    ("TestRound5.test_trash_cache_always_goes_to_staging_and_restores_from_either_place",
+     "    bad = [rel for rel, why in sorted(reasons.items()) if not why]",
+     "    bad = []"),
+    ("TestRound5.test_trash_cache_always_goes_to_staging_and_restores_from_either_place",
+     "    if hit:\n        raise Refused(\"register row %s %s:%s covers this path",
+     "    if False:\n        raise Refused(\"register row %s %s:%s covers this path"),
+    ("TestRound5.test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day",
+     "                        times = [float(off.get(\"mac_time\") or 0), day_start(entry)]",
+     "                        pass"),
+    ("TestRound5.test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day",
+     "                if cfg.free(cfg.drive) - size < cfg.drive_floor:",
+     "                if False:"),
+    ("TestRound5.test_offload_moves_staging_to_the_drive_and_keeps_the_trash_day",
+     "        shutil.copyfile(full, os.path.join(dest, rel))",
+     "        shutil.copy2(full, os.path.join(dest, rel))"),
+    ("TestRound5.test_offload_never_overwrites_and_leaves_one_listed_entry_when_stopped",
+     "        if theirs != whole:\n            raise Refused(",
+     "        if False:\n            raise Refused("),
+    ("TestRound5.test_offload_never_overwrites_and_leaves_one_listed_entry_when_stopped",
+     "    if got != whole:\n        clear_and_remove(tmp)",
+     "    if False:\n        clear_and_remove(tmp)"),
+    ("TestRound5.test_offload_never_overwrites_and_leaves_one_listed_entry_when_stopped",
+     "                if n.startswith(\".\") or (day, n) in seen:",
+     "                if n.startswith(\".\"):"),
+    ("TestRound5.test_offload_runs_once_and_waits_for_the_global_lock",
+     "                with Lock(cfg):\n                    try:\n                        how = offload_one(cfg, e)",
+     "                if True:\n                    try:\n                        how = offload_one(cfg, e)"),
+    ("TestRound5.test_offload_runs_once_and_waits_for_the_global_lock",
+     '    lk = Lock(cfg, "offload.lock", wait=False)', '    lk = Lock(cfg, "offload-%d.lock" % os.getpid() + str(time.time()), wait=False)'),
+    ("TestRound5.test_purge_removes_a_real_cache_entry_after_7_days_wherever_it_sits",
+     "        for entry, meta in trash_entries(cfg, drive=drive_ok):",
+     "        for entry, meta in trash_entries(cfg, drive=drive_ok, staging=False):"),
+    ("TestRound5.test_a_cache_shape_wrapping_data_stays_unplaced",
+     "    flags = data_flags(payload, held)\n    if flags:",
+     "    flags = data_flags(payload, held)\n    if False:"),
+    ("TestRound5.test_a_cache_shape_wrapping_data_stays_unplaced",
+     "            if os.lstat(full).st_mtime > born(folder) + RECORD_SLACK:",
+     "            if False:"),
+    ("TestRound5.test_a_cache_shape_wrapping_data_stays_unplaced",
+     '                if kind == "zip" and (rel.endswith(".whl") or "numpy" in parts[:-1]):',
+     '                if kind == "zip":'),
+    ("TestRound5.test_a_cache_shape_wrapping_data_stays_unplaced",
+     '                if kind == "zip" and (rel.endswith(".whl") or "numpy" in parts[:-1]):',
+     '                if False:'),
+    ("TestRound5.test_a_cache_shape_wrapping_data_stays_unplaced",
+     "                shape = table_shape(head)", "                shape = None"),
+    ("TestRound5.test_a_cache_entry_matching_a_removed_register_row_stays_unplaced",
+     "    for depth in (1, 2):", "    for depth in (2,):"),
+    ("TestRound5.test_trash_cache_cli_prints_one_json_line",
+     '        if cmd == "trash-cache" and len(args) in (3, 5) and args[1] == "--worktree" and (',
+     '        if cmd == "trash-cache" and len(args) in (3, 5) and args[1] == "--wt" and ('),
 ]
 
 
@@ -2040,9 +2329,10 @@ class MutantControls(unittest.TestCase):
             "TestStep8.test_S8_purge_removes_an_old_entry_whose_copies_are_good",
             "TestStep8.test_S8_tier_lowering_with_a_sealed_copy_is_the_directors",
             "TestStep8.test_S8_22_selftest_holds_the_root_checks_and_skips_them_as_a_user",
+            "TestRound5.test_offload_job_runs_hourly_and_when_a_volume_mounts",
         }
         missing = []
-        for cls in (TestStep5, TestStep8, TestFixRound, TestFixRound2):
+        for cls in (TestStep5, TestStep8, TestFixRound, TestFixRound2, TestRound5):
             for name in dir(cls):
                 tid = "%s.%s" % (cls.__name__, name)
                 if name.startswith("test_") and tid not in covered and tid not in exempt:
