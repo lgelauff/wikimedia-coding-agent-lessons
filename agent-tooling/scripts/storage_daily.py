@@ -42,6 +42,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,8 @@ LOCAL = ("mac", "drive")
 TIERED = {"irreplaceable", "paper-output", "pii"}
 SEAL_CLASSES = {"irreplaceable", "pii", "paper-output"}   # D50(b): only these are sealed
 NO_COMMAND = "no command: Lodewijk"
+NOT_ON_DISK = "  (path not on disk: taken from the log, not checked)"
+SNAPSHOT_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}\.json$")
 # (pattern on the block text, reason, the command that clears it or NO_COMMAND). Commands only where
 # one exists at this build and clears the block by itself (V3b section 2); {0} is the pattern's
 # group, {target} the blocked path, {digest} the plan.
@@ -202,11 +205,28 @@ def read_jsonl(path):
     return out
 
 
-def classify(text, target, digest):
+def shown(value, exists=os.path.lexists):
+    """A path from the agent-writable log, as a shell word that cannot run anything (V4 re-check R6),
+    with a note when it is not on disk."""
+    return shlex.quote(value) + ("" if exists(value) else NOT_ON_DISK)
+
+
+def classify(text, target, digest, exists=os.path.lexists):
+    """(reason, command). Values from the log are quoted; a digest that is not hex is not printed.
+    Anything after two spaces in the command is a note, not part of it."""
+    digest = digest if re.match(r"^[0-9a-f]{8,64}$", digest or "") else "<digest>"
     for pattern, reason, command in CLEARS:
         m = re.search(pattern, text or "")
         if m:
-            return reason, command.format(*m.groups(), target=target, digest=digest or "<digest>")
+            vals = [shown(g, exists) for g in m.groups()]
+            note = ""
+            for v in vals + [shown(target, exists)]:
+                if v.endswith(NOT_ON_DISK):
+                    note = NOT_ON_DISK
+            vals = [v[:-len(NOT_ON_DISK)] if v.endswith(NOT_ON_DISK) else v for v in vals]
+            tgt = shlex.quote(target or "")
+            out = command.format(*vals, target=tgt, digest=digest)
+            return reason, out + (note if note and "{" in command else "")
     return "unclassified", NO_COMMAND
 
 
@@ -254,7 +274,7 @@ def stuck(events, retire_events, now, exists=os.path.lexists):
         if kind != "plan" and not exists(what):
             continue
         text, digest = info[t]
-        reason, command = classify(text, what, digest)
+        reason, command = classify(text, what, digest, exists)
         items.append({"kind": kind, "what": what, "since": since, "reason": reason, "command": command,
                       "text": text})
     return [i for i in items if now - i["since"] > STUCK_DAYS * DAY]
@@ -268,8 +288,10 @@ def stuck_lines(items):
         mine = sorted((i for i in items if i["reason"] == reason), key=lambda i: i["since"])
         out += ["### %s (%d)" % (reason, len(mine)), ""]
         for i in mine:
-            out.append("- %s %s, blocked since %s: `%s`" % (
-                i["kind"], i["what"], time.strftime("%Y-%m-%d", time.localtime(i["since"])), i["command"]))
+            cmd, _, note = i["command"].partition("  ")
+            out.append("- %s %s, blocked since %s: `%s`%s" % (
+                i["kind"], shlex.quote(i["what"] or ""), time.strftime("%Y-%m-%d", time.localtime(i["since"])),
+                cmd.replace("`", "'\\`'"), "  " + note if note else ""))
         out.append("")
     return out
 
@@ -334,14 +356,20 @@ def balance_lines(old, new):
 
 
 def save_snapshot(cfg, snap):
+    """Write today's snapshot and remove this job's own old ones: only date-named regular files,
+    never through a symlink (V4 re-check R5)."""
     folder = os.path.join(cfg.reports, "balance")
     os.makedirs(folder, exist_ok=True)
+    if os.path.islink(folder) or os.path.realpath(folder) != os.path.abspath(folder):
+        raise OSError("%s is or passes through a symlink: nothing written or removed" % folder)
     with open(os.path.join(folder, snap["date"] + ".json"), "w") as f:
         json.dump(snap, f, sort_keys=True)
     cutoff = (cfg.today() - timedelta(days=BALANCE_KEEP_DAYS)).isoformat()
-    for n in os.listdir(folder):            # this job's own snapshots only
-        if n.endswith(".json") and n[:-5] < cutoff:
-            os.remove(os.path.join(folder, n))
+    for n in os.listdir(folder):
+        q = os.path.join(folder, n)
+        if SNAPSHOT_NAME.match(n) and n[:-5] < cutoff:
+            if os.path.isfile(q) and not os.path.islink(q):
+                os.remove(q)
 
 
 def untiered(rows, tiered, today):

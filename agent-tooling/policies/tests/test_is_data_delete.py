@@ -292,6 +292,29 @@ class TestStep9(Base):
         self.blocks("osascript -e 'tell application \"Finder\" to delete POSIX file \"%s/set\"'" % self.data)
         self.passes("osascript -e 'display notification \"done\"'")
 
+    # V4 re-check (2026-12-08) R1: a shell option with a value must not hide -c (regression).
+    def test_V4R1_shell_options_with_values_do_not_hide_c(self):
+        d = self.data + "/set"
+        for cmd in ("bash --rcfile /dev/null -c 'rm -rf %s'", "bash --init-file x -c 'rm -rf %s'",
+                    "bash -O extglob -c 'rm -rf %s'", "bash --norc --noprofile -c 'rm -rf %s'"):
+            self.blocks(cmd % d)
+        self.passes("bash --rcfile /dev/null -c 'rm -rf %s/x'" % self.outside)
+
+    # V4 re-check R2: the lease's age is the lease file's own, never a value written inside it.
+    def test_V4R2_a_forged_created_time_in_the_lease_does_not_help(self):
+        j = self.job(lease=False)
+        f = os.path.join(j, "results.parquet")
+        with open(f, "w") as fh:
+            fh.write("x")
+        old = time.time() - 3600
+        os.utime(f, (old, old))
+        lease = os.path.join(j, ".custody-lease")
+        with open(lease, "w") as fh:
+            json.dump({"owner": "s", "created": 0, "expires": time.time() + 3600}, fh)
+        self.blocks("rm -rf %s" % j)
+        os.utime(lease, (0, 0))                         # a backdated lease file does not help either
+        self.blocks("rm -rf %s" % j)
+
     # V4 H3: overwrite and truncate are delete shapes on a data path.
     def existing(self):
         p = os.path.join(self.data, "set", "a.csv")
@@ -456,6 +479,11 @@ MUTANTS = [
      "            if False:"),
     ("test_V4H4_a_lease_planted_in_an_older_scratch_job_blocks", "    if planted_lease(job):\n        return False",
      "    if False:\n        return False"),
+    ("test_V4R1_shell_options_with_values_do_not_hide_c",
+     "        for i, a in enumerate(args):\n            if a == \"-c\"",
+     "        for i, a in enumerate(args):\n            if not a.startswith((\"-\", \"+\")):\n                return None\n            if a == \"-c\""),
+    ("test_V4R2_a_forged_created_time_in_the_lease_does_not_help",
+     "    created = lease_created(job) - 2.0", "    created = float(lease[\"created\"]) - 2.0"),
     ("test_S9_relative_paths_resolve_against_the_working_folder",
      "    p = t if os.path.isabs(t) else os.path.join(cwd, t)", '    p = t if os.path.isabs(t) else os.path.join("/", t)'),
 ]

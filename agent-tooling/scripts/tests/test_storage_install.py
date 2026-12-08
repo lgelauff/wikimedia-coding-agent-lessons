@@ -42,6 +42,9 @@ def load(path, name):
 
 
 user_mod = load(USER_SCRIPT, "storage_user_install_under_test")
+root_mod = load(ROOT_SCRIPT, "storage_root_install_under_test")
+# A stand-in for custody.py: the root part runs `custody.py snapshot` after installing (D52).
+FAKE_CUSTODY = b"import sys\nassert sys.argv[1:] == ['snapshot']\nprint('tier snapshot: 3 dataset(s) added')\n"
 
 
 def sha(b):
@@ -86,7 +89,7 @@ class TestRootPart(Base):
     def setUp(self):
         super().setUp()
         self.bin("cold_seal.py").write_bytes(b"old seal\n")
-        self.staged("custody.py", b"new custody\n", "/usr/local/bin/custody.py")
+        self.staged("custody.py", FAKE_CUSTODY, "/usr/local/bin/custody.py")
         self.staged("cold_seal.py", b"new seal\n", "/usr/local/bin/cold_seal.py")
         self.staged("plist", b"<plist/>", "/Users/x/Library/LaunchAgents/a.plist", mode="644")
 
@@ -97,7 +100,7 @@ class TestRootPart(Base):
     def test_V5_root_installs_and_hashes_match_the_manifest(self):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sha(self.bin("custody.py").read_bytes()), sha(b"new custody\n"))
+        self.assertEqual(sha(self.bin("custody.py").read_bytes()), sha(FAKE_CUSTODY))
         self.assertEqual(oct(self.bin("custody.py").stat().st_mode & 0o777), "0o755")
         self.assertEqual(self.bin("cold_seal.py.prev").read_bytes(), b"old seal\n")
         self.assertFalse((self.root / "Users").exists())        # only /usr/local/bin lines
@@ -153,6 +156,39 @@ class TestRootPart(Base):
         r = self.root_run("--root", str(self.root), "--restore")
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(victim.read_text(), "keep me")
+
+    def set_custody(self, data):
+        (self.stage / "custody.py").write_bytes(data)
+        self.lines[0][1] = sha(data)
+
+    def test_D52_the_tier_snapshot_runs_right_after_the_files_are_installed(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tier snapshot: 3 dataset(s) added", r.stdout)
+
+    def test_D52_a_failed_snapshot_undoes_the_install(self):
+        self.set_custody(b"import sys\nsys.exit(1)\n")
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("snapshot", r.stderr)
+        self.assertFalse(self.bin("custody.py").exists())
+        self.assertEqual(self.bin("cold_seal.py").read_bytes(), b"old seal\n")
+
+    def test_D52_a_snapshot_that_does_not_report_its_count_is_a_failure(self):
+        self.set_custody(b"import sys\n")
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_D52_the_root_state_folder_must_be_root_owned_and_closed_to_others(self):
+        mod = load(self.ROOT, "root_install_%d" % abs(hash(str(self.ROOT))))
+        d = self.tmp / "custody-root"
+        d.mkdir()
+        os.chmod(str(d), 0o755)
+        self.assertIsNone(mod.root_state_problem(str(d), want_uid=os.getuid()))
+        self.assertIn("owner", mod.root_state_problem(str(d), want_uid=0) or "")
+        os.chmod(str(d), 0o775)
+        self.assertIn("writable", mod.root_state_problem(str(d), want_uid=os.getuid()) or "")
 
     def test_root_bare_invocation_is_refused(self):
         self.assertEqual(self.root_run().returncode, 2)
@@ -251,6 +287,14 @@ ROOT_MUTANTS = [
      '        if r["owner"] != OWNER or mode & ~0o755:', "        if False:"),
     ("TestRootPart.test_V1A12b_restore_touches_nothing_outside_bin",
      "        if os.path.dirname(dest) != root + BIN or os.path.islink(dest):", "        if False:"),
+    ("TestRootPart.test_D52_the_tier_snapshot_runs_right_after_the_files_are_installed",
+     "        code, out = snapshot(root)", "        code, out = 0, 'tier snapshot: 0 dataset(s) added'"),
+    ("TestRootPart.test_D52_a_failed_snapshot_undoes_the_install",
+     "            restore(root)\n            raise Refused(\"custody.py snapshot", "            raise Refused(\"custody.py snapshot"),
+    ("TestRootPart.test_D52_a_snapshot_that_does_not_report_its_count_is_a_failure",
+     "        if code != 0 or not SNAPSHOT_LINE.search(out):", "        if code != 0:"),
+    ("TestRootPart.test_D52_the_root_state_folder_must_be_root_owned_and_closed_to_others",
+     "    if st.st_mode & 0o022:", "    if False:"),
     ("TestRootPart.test_V5_root_a_second_install_over_an_uncleared_one_is_refused",
      "    if os.path.lexists(state_p):\n        raise", "    if False:\n        raise"),
 ]

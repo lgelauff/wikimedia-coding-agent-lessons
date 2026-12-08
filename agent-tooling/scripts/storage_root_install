@@ -14,7 +14,16 @@ before the first is written. A file it replaces is kept beside it as <name>.prev
 recorded in /usr/local/bin/.storage_root_install.json, which --restore undoes. It runs nothing it
 copies. Standard library only.
 
-Rehearsal (V5) only, never as root: --root DIR --manifest PATH point it at a throwaway tree.
+Then, before anything can delete (the user part loads the daily job; D52), it runs the tier
+snapshot: `/usr/bin/python3 -I /usr/local/bin/custody.py snapshot`, which seeds the root-owned
+notes/data-locations/custody/root/tiers.jsonl from today's register. The run must exit 0 and
+print "tier snapshot: N dataset(s) added". A real install then checks that the caller's
+custody/root/ folder is owned by root and not writable by group or others. If either step
+fails, the install is undone (as --restore) and the exit is 1.
+
+Rehearsal (V5) only, never as root: --root DIR --manifest PATH point it at a throwaway tree; the
+snapshot runs the custody.py installed there, and the custody/root/ check is skipped. Add
+--no-snapshot to skip the snapshot when rehearsing with the real custody.py, which needs sudo.
 """
 import csv
 import grp
@@ -23,12 +32,15 @@ import io
 import json
 import os
 import pwd
+import re
 import stat
+import subprocess
 import sys
 
 BIN = "/usr/local/bin"
 STATE = ".storage_root_install.json"
 OWNER = "root:wheel"
+SNAPSHOT_LINE = re.compile(r"^tier snapshot: \d+ dataset\(s\) added", re.M)
 
 
 class Refused(Exception):
@@ -102,6 +114,53 @@ def install(manifest_path, digest, root):
     return state
 
 
+def run_snapshot(root):
+    """`custody.py snapshot` from the file just installed (D52), as root in a real install."""
+    try:
+        r = subprocess.run(["/usr/bin/python3", "-I", root + BIN + "/custody.py", "snapshot"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=1800)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, str(e)
+
+
+def root_state_problem(d, want_uid=0):
+    """Why custody.py would not trust the root-owned state folder d, or None (Builder A's install note 2)."""
+    try:
+        st = os.lstat(d)
+    except OSError as e:
+        return "cannot read %s: %s" % (d, e)
+    if not stat.S_ISDIR(st.st_mode):
+        return "%s is not a folder (a symlink or a file)" % d
+    if st.st_uid != want_uid:
+        return "%s: owner uid %d, not %d" % (d, st.st_uid, want_uid)
+    if st.st_mode & 0o022:
+        return "%s is writable by group or others (mode %o)" % (d, st.st_mode & 0o777)
+    return None
+
+
+def caller_root_state():
+    uid = int(os.environ.get("SUDO_UID", "-1"))
+    return os.path.join(pwd.getpwuid(uid).pw_dir, "agent", "notes", "data-locations", "custody", "root")
+
+
+def after_install(root, snapshot, check_state):
+    """The D52 snapshot, then the root-state check. On a failure the install is undone."""
+    if snapshot is None:
+        print("REHEARSAL: tier snapshot skipped (--no-snapshot)")
+    else:
+        code, out = snapshot(root)
+        print(out)
+        if code != 0 or not SNAPSHOT_LINE.search(out):
+            restore(root)
+            raise Refused("custody.py snapshot failed (exit %d); the install was undone" % code)
+    if check_state:
+        why = root_state_problem(caller_root_state())
+        if why:
+            restore(root)
+            raise Refused("%s; the install was undone" % why)
+
+
 def write_state(p, state):
     with open(p + ".tmp", "w") as f:
         json.dump(state, f, sort_keys=True)
@@ -127,6 +186,11 @@ def restore(root):
 
 def main(argv):
     root, manifest = "", None
+    no_snapshot = "--no-snapshot" in argv
+    argv = [a for a in argv if a != "--no-snapshot"]
+    if no_snapshot and "--root" not in argv:
+        print("storage_root_install: --no-snapshot is for the rehearsal only", file=sys.stderr)
+        return 2
     if "--root" in argv or "--manifest" in argv:
         if os.geteuid() == 0:
             print("storage_root_install: --root and --manifest are for the rehearsal, never as root", file=sys.stderr)
@@ -147,6 +211,7 @@ def main(argv):
             restore(root)
         else:
             install(manifest or caller_manifest(), argv[0], root)
+            after_install(root, None if no_snapshot else run_snapshot, check_state=not root)
     except (Refused, OSError, KeyError, ValueError) as e:
         print("storage_root_install: REFUSED: %s" % e, file=sys.stderr)
         return 1

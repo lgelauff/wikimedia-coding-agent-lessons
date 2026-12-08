@@ -35,6 +35,13 @@ NOTES_LIMIT = 50 * MB
 KEEP_LEASE = "KEEP"
 LEASE_FILE = ".custody-lease"
 ROOT_MARKER = ".custody-scratch-root"
+VENV_DIRS = ("bin", "lib", "lib64", "include", "share")
+# Never a dependency cache, whatever folder holds it (V4 re-check R4). A real venv that ships such
+# files (a package's sample data) keeps the worktree: remove the venv first, which the hook allows.
+DATA_EXT = (".csv", ".tsv", ".parquet", ".feather", ".arrow", ".pkl", ".pickle", ".jsonl", ".ndjson",
+            ".xlsx", ".xls", ".sqlite", ".sqlite3", ".db", ".h5", ".hdf5", ".npz", ".npy", ".zst", ".bz2",
+            ".xz", ".gz", ".zip", ".tar", ".dta", ".sav", ".rds", ".rdata", ".mat", ".nc", ".pt", ".ckpt",
+            ".safetensors")
 SLACK = 2.0                      # seconds of clock slack for "created after the lease" (as custody.py)
 GIT_HARDENING = ("--no-optional-locks", "-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null",
                  "-c", "diff.external=", "-c", "core.pager=cat", "-c", "credential.helper=")
@@ -133,20 +140,30 @@ def waiting_receipts(folder):
 
 
 def dep_cache(wt, rel):
-    """A file a dependency tool made and can make again (V4-W1: a folder's name alone is not enough):
-    a .pyc directly in __pycache__/; anything in a top-level .venv/ or venv/ holding pyvenv.cfg;
-    anything in node_modules/ beside a package.json; anything in a top-level uv-cache/ holding
-    CACHEDIR.TAG."""
+    """A file a dependency tool made and can make again. A marker file is only a hint, since an agent
+    can write one (V4 re-check R4), so a file with a data extension is never a cache, and the cache
+    must have its tool's own layout: a .pyc directly in __pycache__/; a file under bin/, lib/,
+    include/ or share/ of a top-level .venv/ or venv/ whose pyvenv.cfg names a home (and that file); a file inside a
+    package folder of node_modules/ that holds its own package.json, with a package.json beside
+    node_modules/; anything in a top-level uv-cache/ holding CACHEDIR.TAG."""
+    if rel.lower().endswith(DATA_EXT):
+        return False
     parts = rel.split("/")
     if len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith((".pyc", ".pyo")):
         return True
-    if len(parts) >= 2 and parts[0] in (".venv", "venv") and os.path.isfile(os.path.join(wt, parts[0], "pyvenv.cfg")):
-        return True
+    if parts[0] in (".venv", "venv") and (parts[1:] == ["pyvenv.cfg"] or (len(parts) >= 3 and parts[1] in VENV_DIRS)):
+        try:
+            with open(os.path.join(wt, parts[0], "pyvenv.cfg")) as f:
+                return any(line.split("=")[0].strip() == "home" for line in f)
+        except (OSError, UnicodeDecodeError):
+            return False
     if len(parts) >= 2 and parts[0] == "uv-cache" and os.path.isfile(os.path.join(wt, "uv-cache", "CACHEDIR.TAG")):
         return True
     if "node_modules" in parts[:-1]:
         i = parts.index("node_modules")
-        return os.path.isfile(os.path.join(wt, *(parts[:i] + ["package.json"])))
+        pkg = parts[:i + 3] if i + 1 < len(parts) and parts[i + 1].startswith("@") else parts[:i + 2]
+        return (len(parts) > len(pkg) and os.path.isfile(os.path.join(wt, *(pkg + ["package.json"])))
+                and os.path.isfile(os.path.join(wt, *(parts[:i] + ["package.json"]))))
     return False
 
 
@@ -188,17 +205,25 @@ def live_scratch(cfg, wt):
         try:
             with open(os.path.join(job, LEASE_FILE)) as f:
                 lease = json.load(f)
-            expires, created = float(lease["expires"]), float(lease["created"])
+            expires = float(lease["expires"])
         except (OSError, ValueError, KeyError, TypeError):
             out.append(job + " (no readable lease)")
             continue
         if cfg.now() < expires:
             out.append(job)
             continue
+        created = lease_created(job)
         old = older_than(job, created - SLACK)
         if old:
             out.append(job + " (%s is older than its lease: not temporary, the director decides)" % old)
     return out
+
+
+def lease_created(job):
+    """The lease file's ctime: the system sets it and an agent cannot set it back. Never the
+    "created" value written inside the file (V4 re-check R2), nor the birth time, which follows a
+    backdated mtime on APFS."""
+    return os.lstat(os.path.join(job, LEASE_FILE)).st_ctime
 
 
 def older_than(job, created):

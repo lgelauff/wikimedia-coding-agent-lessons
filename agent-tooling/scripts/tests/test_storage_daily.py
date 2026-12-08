@@ -187,7 +187,7 @@ class TestBalance(Base):
 
     def test_B1_each_block_names_the_command_that_clears_it_or_no_command(self):
         by = {i["what"]: i["command"] for i in self.stuck_fixture()}
-        self.assertEqual(by["/t1"], "custody.py retire /data/p")
+        self.assertEqual(by["/t1"].split("  ")[0], "custody.py retire /data/p")
         self.assertEqual(by["/t2"], "no command: Lodewijk")
         self.assertEqual(by["/t5"], "no command: Lodewijk")       # unmapped: never invented
         self.assertEqual(by["/trash/e1"], "no command: Lodewijk")
@@ -239,6 +239,37 @@ class TestBalance(Base):
                 drow("p/u", "drive", cls="irreplaceable"), drow("p/w", "mac", cls="paper-output"),
                 drow("p/x", "drive", cls="derived"), drow("p/pii", "mac", cls="pii")]
         self.assertEqual(self.M.backlog(rows)["seal"], 3)          # D50(b): personal data is sealed too
+
+    def test_V4R5_old_snapshots_are_removed_only_by_date_name_and_never_through_a_symlink(self):
+        folder = os.path.join(self.cfg.reports, "balance")
+        os.makedirs(folder)
+        for n in ("2000-01-01.json", "123.json", "notes.json"):
+            Path(folder, n).write_text("{}")
+        snap = {"date": "2026-12-20", "rows": {}, "free": {}, "stuck": 0}
+        self.M.save_snapshot(self.cfg, snap)
+        self.assertEqual(sorted(os.listdir(folder)), ["123.json", "2026-12-20.json", "notes.json"])
+        shutil.rmtree(folder)
+        data = os.path.join(self.tmp, "datafolder")
+        os.makedirs(data)
+        Path(data, "2000-01-01.json").write_text("{}")
+        os.symlink(data, folder)
+        with self.assertRaises(Exception):
+            self.M.save_snapshot(self.cfg, snap)
+        self.assertEqual(sorted(os.listdir(data)), ["2000-01-01.json"])
+
+    def test_V4R6_commands_quote_values_from_the_log(self):
+        evil = "/x`; rm -rf ~/agent/data; `"
+        ev = [{"event": "plan", "target": evil, "blocks": ["the row has no manifest"], "epoch": NOW - 9 * DAY,
+               "digest": "zz"}]
+        items = self.M.stuck(ev, [], NOW)
+        import shlex
+        self.assertEqual(items[0]["command"].split("  ")[0], "custody.py verify " + shlex.quote(evil))
+        self.assertIn("not on disk", items[0]["command"])
+        text = "\n".join(self.M.stuck_lines(items))
+        self.assertNotIn("`; rm", text.replace(shlex.quote(evil), ""))
+        ev = [{"event": "plan", "target": "/t", "blocks": ["below the minimum"], "epoch": NOW - 9 * DAY,
+               "digest": "x; rm -rf /"}]
+        self.assertNotIn("rm -rf", self.M.stuck(ev, [], NOW)[0]["command"])
 
     def test_the_report_has_the_four_sections(self):
         Path(self.cfg.register).write_text("\t".join(COLS) + "\n")
@@ -302,6 +333,12 @@ MUTANTS += [
     ("TestBalance.test_B4_the_seal_queue_counts_irreplaceable_personal_and_paper_output_without_a_sealed_drive_row",
      '    sealed = {r["dataset_id"] for r in lv if r.get("location") == "drive" and r.get("keep_register") == "sealed"}',
      "    sealed = set()"),
+]
+MUTANTS += [
+    ("TestBalance.test_V4R5_old_snapshots_are_removed_only_by_date_name_and_never_through_a_symlink",
+     "        if SNAPSHOT_NAME.match(n) and n[:-5] < cutoff:", "        if n.endswith(\".json\") and n[:-5] < cutoff:"),
+    ("TestBalance.test_V4R6_commands_quote_values_from_the_log",
+     "            tgt = shlex.quote(target or \"\")", "            tgt = target"),
 ]
 EXEMPT = {"TestStep9Remote.test_the_digest_is_read_from_the_custody_log",
           "TestBalance.test_the_report_has_the_four_sections",

@@ -178,14 +178,24 @@ def scratch_job(ctx, path):
     return os.path.join(root, os.path.relpath(path, root).split(os.sep)[0]) if root else None
 
 
+def lease_created(job):
+    """When the lease file came to be, as far as an agent cannot change it: its ctime (V4 re-check
+    R2). The "created" value inside the file is the agent's own word, and the birth time follows a
+    backdated mtime on APFS; the ctime is set by the system on every change. Rewriting a lease
+    makes it younger, which only blocks more."""
+    return os.lstat(os.path.join(job, LEASE_FILE)).st_ctime
+
+
 def planted_lease(job):
     """What in the job folder is older than its lease, or None (V4-H4; the rule of custody.py
     gate_temporary: a lease added to an existing folder does not make it temporary)."""
     try:
         with open(os.path.join(job, LEASE_FILE)) as f:
-            created = float(json.load(f)["created"]) - 2.0
+            lease = json.load(f)
+        float(lease["expires"])
     except (OSError, ValueError, KeyError, TypeError):
-        return "the lease file (unreadable, or no created time)"
+        return "the lease file (unreadable, or no expiry)"
+    created = lease_created(job) - 2.0
     seen = 0
     for d, dirs, files in os.walk(job, followlinks=False):
         for n in [""] + dirs + files:
@@ -479,19 +489,13 @@ class Judge:
 
     @staticmethod
     def shell_c(args):
-        """The command string of `sh -c`, including option clusters such as -ec (V4-H1), or None."""
-        i = 0
-        while i < len(args):
-            a = args[i]
-            if a in ("-o", "+o", "-O", "+O"):
-                i += 2
-                continue
+        """The command string of `sh -c`, or None. A -c (or a cluster such as -ec, V4-H1) anywhere
+        in the arguments counts, so an option with a value (--rcfile F, -O name) cannot hide it
+        (V4 re-check R1); the command is the first argument after it that is not an option."""
+        for i, a in enumerate(args):
             if a == "-c" or re.match(r"^-[A-Za-z]*c[A-Za-z]*$", a):
-                rest = [x for x in args[i + 1:] if not re.match(r"^[-+][A-Za-z]+$", x)]
+                rest = [x for x in args[i + 1:] if x != "--" and not re.match(r"^[-+][A-Za-z]+$", x)]
                 return rest[0] if rest else ""
-            if not a.startswith(("-", "+")):
-                return None
-            i += 1
         return None
 
     def simple(self, w, every, depth):
