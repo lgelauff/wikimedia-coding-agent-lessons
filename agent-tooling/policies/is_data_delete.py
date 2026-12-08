@@ -155,6 +155,9 @@ def data_path(ctx, path):
     custody = os.path.join(ctx.home, "agent", "notes", "data-locations")
     if overlaps(path, custody):
         return "the register, custody state and logs (V1-A7): %s" % custody
+    staging = os.path.join(ctx.home, "agent", "trash-staging")
+    if overlaps(path, staging):
+        return "the custody trash staging (D54/D55): %s" % staging
     if re.search(r"/\.claude/worktrees/[^/]+/\.claude(/|$)", path + "/"):
         return "a worktree's .claude/"
     for parent in ctx.repo_parents:

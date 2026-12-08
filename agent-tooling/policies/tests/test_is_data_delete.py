@@ -292,6 +292,10 @@ class TestStep9(Base):
         self.blocks("osascript -e 'tell application \"Finder\" to delete POSIX file \"%s/set\"'" % self.data)
         self.passes("osascript -e 'display notification \"done\"'")
 
+    def test_D55_the_trash_staging_is_a_data_path(self):
+        self.blocks("rm -rf %s/agent/trash-staging/2026-12-08" % self.home)
+        self.blocks("rm -rf %s/agent/trash-staging" % self.home)
+
     # V4 re-check (2026-12-08) R1: a shell option with a value must not hide -c (regression).
     def test_V4R1_shell_options_with_values_do_not_hide_c(self):
         d = self.data + "/set"
@@ -484,6 +488,7 @@ MUTANTS = [
      "        for i, a in enumerate(args):\n            if not a.startswith((\"-\", \"+\")):\n                return None\n            if a == \"-c\""),
     ("test_V4R2_a_forged_created_time_in_the_lease_does_not_help",
      "    created = lease_created(job) - 2.0", "    created = float(lease[\"created\"]) - 2.0"),
+    ("test_D55_the_trash_staging_is_a_data_path", "    if overlaps(path, staging):", "    if False:"),
     ("test_S9_relative_paths_resolve_against_the_working_folder",
      "    p = t if os.path.isabs(t) else os.path.join(cwd, t)", '    p = t if os.path.isabs(t) else os.path.join("/", t)'),
 ]

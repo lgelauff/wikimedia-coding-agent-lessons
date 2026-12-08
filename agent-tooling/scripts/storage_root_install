@@ -21,11 +21,11 @@ Then, before anything can delete (the user part loads the daily job; D52), it ru
 snapshot: `/usr/bin/python3 -I /usr/local/bin/custody.py snapshot`, which seeds the root-owned
 notes/data-locations/custody/root/tiers.jsonl from today's register. The run must exit 0 and
 print "tier snapshot: N dataset(s) added". A real install then checks that the caller's
-custody/root/ folder is owned by root and not writable by group or others. If either step
+/usr/local/custody is owned by root, not writable by group or others, and has no extended ACL. If either step
 fails, the install is undone (as --restore) and the exit is 1.
 
 Rehearsal (V5) only, never as root: --root DIR --manifest PATH point it at a throwaway tree; the
-snapshot runs the custody.py installed there, and the custody/root/ check is skipped. Add
+snapshot runs the custody.py installed there, and the custody folder must belong to the rehearser. Add
 --no-snapshot to skip the snapshot when rehearsing with the real custody.py, which needs sudo.
 """
 import csv
@@ -135,7 +135,7 @@ def prepare_custody(root):
         if os.geteuid() == 0:
             os.chown(d, 0, grp.getgrnam("wheel").gr_gid)
         os.chmod(d, 0o755)
-    why = dir_problem(d, want)
+    why = dir_problem(d, want) or acl_problem(d)
     if why:
         raise Refused("%s; nothing installed" % why)
     print("custody folder %s: %s 0755" % (d, OWNER if not root else "rehearsal owner"))
@@ -174,12 +174,17 @@ def root_state_problem(d, want_uid=0):
     return dir_problem(d, want_uid)
 
 
-def caller_root_state():
-    uid = int(os.environ.get("SUDO_UID", "-1"))
-    return os.path.join(pwd.getpwuid(uid).pw_dir, "agent", "notes", "data-locations", "custody", "root")
+def acl_problem(d):
+    """An extended ACL on d, or None (AST-04 part 4, low). Read with /bin/ls -lde: lines after the
+    first are ACL entries."""
+    r = subprocess.run(["/bin/ls", "-lde", d], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    extra = [x for x in r.stdout.splitlines()[1:] if x.strip()]
+    if r.returncode != 0:
+        return "cannot list the ACL of %s" % d
+    return "%s has an extended ACL (%s)" % (d, extra[0].strip()) if extra else None
 
 
-def after_install(root, snapshot, check_state):
+def after_install(root, snapshot):
     """The D52 snapshot, then the root-state check. On a failure the install is undone."""
     if snapshot is None:
         print("REHEARSAL: tier snapshot skipped (--no-snapshot)")
@@ -189,11 +194,14 @@ def after_install(root, snapshot, check_state):
         if code != 0 or not SNAPSHOT_LINE.search(out):
             restore(root)
             raise Refused("custody.py snapshot failed (exit %d); the install was undone" % code)
-    if check_state:
-        why = root_state_problem(caller_root_state())
-        if why:
-            restore(root)
-            raise Refused("%s; the install was undone" % why)
+    # V4 re-check part 4, I1: the state folder custody.py writes is /usr/local/custody (its ROOT_STATE),
+    # not the old custody/root folder under the notes. Checked in the rehearsal too, owned by the rehearser.
+    d = root + CUSTODY_DIR
+    why = root_state_problem(d, 0 if not root else os.getuid()) or acl_problem(d)
+    if why:
+        restore(root)
+        raise Refused("%s; the install was undone" % why)
+    print("custody state ok: %s" % d)
 
 
 def write_state(p, state):
@@ -247,7 +255,7 @@ def main(argv):
         else:
             prepare_custody(root)
             install(manifest or caller_manifest(), argv[0], root)
-            after_install(root, None if no_snapshot else run_snapshot, check_state=not root)
+            after_install(root, None if no_snapshot else run_snapshot)
     except (Refused, OSError, KeyError, ValueError) as e:
         print("storage_root_install: REFUSED: %s" % e, file=sys.stderr)
         return 1

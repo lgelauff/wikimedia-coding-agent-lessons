@@ -26,7 +26,10 @@ import fnmatch
 import glob
 import hashlib
 import json
+import base64
 import os
+import pwd
+import re
 import shutil
 import stat
 import subprocess
@@ -45,6 +48,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # D53: the tool reads the INSTALLED, root-owned copy, never the repo copy, which agents can write.
 # storage_root_install installs the repo copy there with its hash in the manifest.
 NEVER_CACHE = "/usr/local/bin/never-cache.json"
+# D54: what a venv makes itself (not in any RECORD), npm package files allowed by name, the pyc header.
+VENV_OWN = (["pyvenv.cfg"], ["bin", "activate"], ["bin", "activate.csh"], ["bin", "activate.fish"],
+            ["bin", "Activate.ps1"])
+VENV_PYTHON = re.compile(r"^(bin/python(\d+(\.\d+)?)?|lib64)$")      # symlinks only
+NPM_CODE = (".js", ".cjs", ".mjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".map", ".css", ".node", ".wasm")
+NPM_META = re.compile(r"^(package\.json|(license|licence|readme|changelog|history|authors|notice)(\.[a-z]+)?|\.npmignore)$", re.I)
 REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "never-cache.json")
 
 
@@ -159,6 +168,7 @@ def load_never(path, owner=0):
         except ValueError as e:
             raise Refused("never-cache list %s is not valid JSON: %s" % (path, e))
     return {"folders": list(never["folders"]), "types": tuple(t.lower() for t in never["types"]),
+            "data_types": tuple(t.lower() for t in never.get("types_unless_recorded", [])),
             "max_file_bytes": int(never["max_file_bytes"])}
 
 
@@ -174,48 +184,92 @@ def register_paths(cfg):
         raise Refused("register %s not readable (%s): every leftover counts" % (cfg.register, e))
 
 
-def never_reason(wt, rel, never, regs):
-    """Why rel is never a dependency cache, or None. Checked first (Lodewijk, 2026-12-08)."""
+def never_reason(wt, rel, never, regs, package_content=False):
+    """Why rel is never a dependency cache, or None. Folder names and register rows always count.
+    File types and the size cap do not count for package content, a file a hash-matching RECORD or
+    an npm metadata name accounts for (AAA-00's decision under D54, 2026-12-08: nothing is deleted
+    outright, caches go to the 7-day trash, and the data-content flag catches data under a forged
+    record)."""
     parts = rel.split("/")
     for d in parts[:-1]:
         for pat in never["folders"]:
-            if fnmatch.fnmatchcase(d, pat):
+            if fnmatch.fnmatchcase(d.lower(), pat.lower()):
                 return "never-cache folder %s" % d
+    full = os.path.join(wt, rel)
+    for r in regs:
+        if under(full, r):
+            return "a live register row covers it: %s" % r
+    if package_content:
+        return None
     if rel.lower().endswith(never["types"]):
         return "never-cache file type"
-    full = os.path.join(wt, rel)
     try:
         if os.lstat(full).st_size > never["max_file_bytes"]:
             return "a file over %d MB" % (never["max_file_bytes"] // MB)
     except OSError:
         pass
-    for r in regs:
-        if under(full, r):
-            return "a live register row covers it: %s" % r
     return None
 
 
-class Caches:
-    """Package records of the worktree's dependency caches. A file is a cache file only when its
-    tool accounts for it: a Python venv's dist-info RECORD (or bin/, or a .pyc in __pycache__),
-    node_modules' .package-lock.json, or a .pyc in __pycache__. A marker alone proves nothing."""
+def pyc_ok(path):
+    """A .pyc with CPython's header (two magic bytes, then \\r\\n) and its .py source beside the
+    __pycache__ folder (D54: a renamed data file is not a pyc)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    src = os.path.join(os.path.dirname(os.path.dirname(path)), os.path.basename(path).split(".")[0] + ".py")
+    return len(head) == 4 and head[2:4] == b"\r\n" and os.path.isfile(src)
 
-    def __init__(self, wt):
-        self.wt, self._records, self._locks = wt, {}, {}
+
+def record_hash_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return base64.urlsafe_b64encode(h.digest()).rstrip(b"=").decode()
+
+
+class Caches:
+    """Package records of the worktree's dependency caches (D53, tightened by D54). A file is a cache
+    file only when its tool accounts for it:
+    - Python venv: a dist-info RECORD lists it with a sha256 that matches its bytes and a path that
+      stays inside the venv; or it is one of the files venv makes itself (pyvenv.cfg, the activate
+      scripts, python symlinks);
+    - node_modules: its project's package.json is tracked by git, the package is in
+      .package-lock.json with the version its own package.json gives, and the file is code or
+      package metadata by name (an output written into the package folder is foreign);
+    - __pycache__: a real .pyc (header checked) beside its .py source.
+    A marker alone proves nothing. A forged record with the right hashes still passes; D54 moves
+    such caches to the trash and the daily report flags data-looking content."""
+
+    def __init__(self, wt, payload=False):
+        """payload=True: judge a cache already in the trash (custody.py purge). It skips ONLY the
+        "project package.json tracked by git" condition, since there is no git there; it runs no
+        git or other subprocess, and reads nothing outside wt. Every hash and version check stays."""
+        self.wt, self.payload, self._records, self._locks, self._tracked = wt, payload, {}, {}, {}
 
     def records(self, venv):
+        """{path relative to the worktree: urlsafe sha256} from the venv's RECORD files."""
         if venv not in self._records:
-            listed = set()
+            listed = {}
             top = os.path.join(self.wt, venv)
             for rec in glob.glob(os.path.join(top, "lib*", "python*", "site-packages", "*.dist-info", "RECORD")):
                 if os.path.islink(rec):
                     continue
                 sp = os.path.dirname(os.path.dirname(rec))
+                listed[os.path.relpath(rec, self.wt)] = "RECORD"   # the record itself (listed without a hash)
                 try:
                     with open(rec, newline="") as f:
                         for row in csv.reader(f):
-                            if row:
-                                listed.add(os.path.relpath(os.path.normpath(os.path.join(sp, row[0])), self.wt))
+                            if not row:
+                                continue
+                            path = os.path.normpath(os.path.join(sp, row[0]))
+                            digest = row[1][len("sha256="):] if len(row) > 1 and row[1].startswith("sha256=") else ""
+                            if not digest:            # lines without a hash (RECORD itself, later .pyc)
+                                continue                  # a path outside the venv never covers a venv file
+                            listed[os.path.relpath(path, self.wt)] = digest
                 except (OSError, UnicodeDecodeError, csv.Error):
                     continue
             self._records[venv] = listed
@@ -225,30 +279,72 @@ class Caches:
         if nm not in self._locks:
             try:
                 with open(os.path.join(self.wt, nm, ".package-lock.json")) as f:
-                    self._locks[nm] = set(json.load(f).get("packages", {}))
+                    packages = json.load(f).get("packages", {})
+                self._locks[nm] = packages if isinstance(packages, dict) else {}
             except (OSError, ValueError, AttributeError):
-                self._locks[nm] = set()
+                self._locks[nm] = {}
         return self._locks[nm]
 
+    def tracked(self, rel):
+        if rel not in self._tracked:
+            try:
+                self._tracked[rel] = bool(git_out(self.wt, "ls-files", "--", rel).strip())
+            except Refused:
+                self._tracked[rel] = False
+        return self._tracked[rel]
+
+    def npm_package_ok(self, nm, entry):
+        key = (nm, entry)
+        if key not in self._tracked:
+            project = os.path.join(os.path.dirname(nm), "package.json") if os.path.dirname(nm) else "package.json"
+            info = self.lock(nm).get("node_modules/" + entry)
+            ok = False
+            if isinstance(info, dict):
+                try:
+                    with open(os.path.join(self.wt, nm, entry, "package.json")) as f:
+                        own = json.load(f)
+                except (OSError, ValueError):
+                    own = {}
+                ok = (self.payload or self.tracked(project)) and all((
+                    isinstance(own, dict), own.get("name") == entry, own.get("version") == info.get("version"),
+                    info.get("version")))
+            self._tracked[key] = ok
+        return self._tracked[key]
+
     def accounted(self, rel):
+        """False, or how the file is accounted for: 'record' (a RECORD line with a matching sha256, or
+        the RECORD itself), 'npm-meta', 'npm-code', 'own' (made by venv) or 'pyc'."""
         parts = rel.split("/")
+        full = os.path.join(self.wt, rel)
         if len(parts) >= 2 and parts[-2] == "__pycache__":
-            return parts[-1].endswith(".pyc")
+            return pyc_ok(os.path.join(self.wt, rel)) and "pyc"
         if parts[0] in (".venv", "venv") and len(parts) >= 2:
-            if rel in self.records(parts[0]):
-                return True
-            if parts[1:] == ["pyvenv.cfg"] or parts[1] == "bin":
-                return bool(self.records(parts[0]))      # a venv with no package record is no venv
-            return False
+            rec = self.records(parts[0])
+            if not rec:
+                return False                               # a venv with no package record is no venv
+            if parts[1:] in VENV_OWN or VENV_PYTHON.match("/".join(parts[1:])) and os.path.islink(full):
+                return "own"
+            if rec.get(rel) == "RECORD":
+                return not os.path.islink(full) and "record"
+            return rel in rec and not os.path.islink(full) and record_hash_of(full) == rec[rel] and "record"
         if "node_modules" in parts[:-1]:
             i = parts.index("node_modules")
             nm = "/".join(parts[:i + 1])
             rest = parts[i + 1:]
-            if rest == [".package-lock.json"] or rest[0] == ".bin":
-                return bool(self.lock(nm))
-            entry = "/".join(rest[:2]) if rest[0].startswith("@") else rest[0]
-            return len(rest) > (2 if rest[0].startswith("@") else 1) and "node_modules/" + entry in self.lock(nm)
+            if rest == [".package-lock.json"]:
+                return bool(self.lock(nm)) and "npm-meta"
+            scoped = rest[0].startswith("@")
+            entry = "/".join(rest[:2]) if scoped else rest[0]
+            if len(rest) <= (2 if scoped else 1):
+                return False
+            return self.npm_file_ok(nm, entry, parts[-1])
         return False
+
+    def npm_file_ok(self, nm, entry, name):
+        """'npm-meta' or 'npm-code' when the package is installed as the lock says, else False."""
+        if not (name.endswith(NPM_CODE) or NPM_META.match(name)):
+            return False
+        return self.npm_package_ok(nm, entry) and ("npm-meta" if NPM_META.match(name) else "npm-code")
 
 
 def leftovers(cfg, wt):
@@ -260,9 +356,11 @@ def leftovers(cfg, wt):
     for rel in out.split("\0"):
         if not rel or rel.startswith(".claude/"):
             continue
-        why = never_reason(wt, rel, never, regs)
-        if why is None and not caches.accounted(rel):
-            why = "not accounted for by a package record"
+        acc = caches.accounted(rel)
+        why = never_reason(wt, rel, never, regs, package_content=acc in ("record", "npm-meta"))
+        if why is None and not acc:
+            why = ("data type, not covered by a package record" if rel.lower().endswith(never["data_types"])
+                   else "not accounted for by a package record")
         if why:
             left[rel] = why
     return left
@@ -452,12 +550,17 @@ def retire(cfg, wt, by):
     return dest, notes
 
 
+def account_home():
+    """The caller's home from the account database, not $HOME (D54: the register is found there)."""
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
 def main(argv):
     if len(argv) != 3 or argv[1] != "--by":
         print(__doc__)
         return 2
     try:
-        dest, notes = retire(Cfg(os.path.expanduser("~")), argv[0], argv[2])
+        dest, notes = retire(Cfg(account_home()), argv[0], argv[2])
     except Refused as e:
         print("worktree_retire: REFUSED: %s" % e, file=sys.stderr)
         return 1

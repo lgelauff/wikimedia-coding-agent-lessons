@@ -247,6 +247,30 @@ class TestRootPart(Base):
         self.assertEqual(self.install().returncode, 0)
         self.assertEqual((var.stat().st_mode, var.stat().st_uid, sorted(os.listdir(str(var)))), before)
 
+    def test_I1_a_full_install_passes_the_post_install_check_on_the_custody_folder(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("custody state ok: %s" % self.custody_dir(), r.stdout)
+
+    def test_I1_a_custody_folder_opened_during_the_install_undoes_it(self):
+        opener = FAKE_CUSTODY + (b"import os\nos.chmod(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath("
+                                 b"__file__))), 'custody'), 0o775)\n")
+        self.set_custody(opener)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("writable", r.stderr)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_P4_an_extended_acl_on_the_custody_folder_is_refused(self):
+        self.custody_dir().mkdir()
+        os.chmod(str(self.custody_dir()), 0o755)
+        subprocess.run(["/bin/chmod", "+a", "everyone allow add_file", str(self.custody_dir())], check=True)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ACL", r.stderr)
+        self.assertIn("nothing installed", r.stderr)        # refused before the first file, not undone after
+        self.assertFalse(self.bin("custody.py").exists())
+
     def test_root_bare_invocation_is_refused(self):
         self.assertEqual(self.root_run().returncode, 2)
 
@@ -364,6 +388,13 @@ ROOT_MUTANTS = [
      "    for d in (root + \"/\", root + \"/usr\", root + BIN_PARENT):", "    for d in ():"),
     ("TestRootPart.test_P3_usr_local_var_is_never_touched",
      "    return d\n\n\ndef run_snapshot", "    os.chmod(root + \"/usr/local/var\", 0o755) if os.path.isdir(root + \"/usr/local/var\") else None\n    return d\n\n\ndef run_snapshot"),
+    ("TestRootPart.test_I1_a_full_install_passes_the_post_install_check_on_the_custody_folder",
+     '    print("custody state ok: %s" % d)', "    pass"),
+    ("TestRootPart.test_I1_a_custody_folder_opened_during_the_install_undoes_it",
+     "    why = root_state_problem(d, 0 if not root else os.getuid()) or acl_problem(d)",
+     "    why = None"),
+    ("TestRootPart.test_P4_an_extended_acl_on_the_custody_folder_is_refused",
+     "    why = dir_problem(d, want) or acl_problem(d)", "    why = dir_problem(d, want)"),
     ("TestRootPart.test_V5_root_a_second_install_over_an_uncleared_one_is_refused",
      "    if os.path.lexists(state_p):\n        raise", "    if False:\n        raise"),
 ]
