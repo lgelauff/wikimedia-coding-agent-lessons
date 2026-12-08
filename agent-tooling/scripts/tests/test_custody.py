@@ -117,6 +117,7 @@ class Base(unittest.TestCase):
         self.ddir = os.path.realpath(tempfile.mkdtemp(prefix="t-", dir=DRIVE))
         self.typed = None
         self.cfg = self.mkcfg()
+        os.makedirs(self.cfg.root_state, mode=0o755, exist_ok=True)   # as storage_root_install
         os.makedirs(os.path.dirname(self.cfg.register))
         self.rows = []
         self.save_rows()
@@ -127,7 +128,8 @@ class Base(unittest.TestCase):
                     repo_parents=[os.path.join(self.home, "dev")], session="test-session",
                     tty=lambda prompt: self.typed, trash=os.path.join(self.ddir, ".custody-trash"),
                     denied=[os.path.join(self.home, "Data_pii")],
-                    root_uid=os.getuid())   # the test user stands in for root; tests that
+                    root_uid=os.getuid(),
+                    root_state=os.path.join(self.home, "rootstate"))   # the test user stands in for root; tests that
                                             # need "a user, not root" set root_uid = 0
         base.update(kw)
         return self.M.Cfg(self.home, **base)
@@ -1544,6 +1546,78 @@ class TestFixRound2(Base):
         self.assertEqual(rc, 2)
         self.assertIn("sudo custody.py snapshot", err.getvalue())
 
+    # ---- round 4: V4 re-check part 2 (P1-P3)
+
+    def test_P1_purge_never_takes_the_location_from_entry_json(self):
+        # V4 P1; naive (a675dea): "location": "hague" in entry.json skipped F3 in purge
+        m = self.mac("p1")
+        self.row("proj/p1", "mac", m)
+        want = self.rows[0]["sha256_manifest"]
+        later = time.strftime("%Y-%m-%d", time.localtime(time.time() + 8 * DAY))
+        self.row("proj/p1", "hague", "/srv/p1", sha256_manifest=want, verified_at=later)
+        self.M.write_root_record(self.cfg, "rechecks", {"location": "hague", "path": "/srv/p1",
+                                                        "manifest": want})
+        digest, plan = self.M.retire(self.cfg, m)
+        self.assertOK(plan)
+        entry = self.M.apply(self.cfg, digest)
+        ej = os.path.join(entry, "entry.json")
+        Path(ej).write_text(json.dumps(dict(json.loads(Path(ej).read_text()), location="hague")))
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [])
+        self.assertTrue(any("recheck" in why for _, why in rep["skipped"]), rep["skipped"])
+
+    def test_P2_a_moved_or_missing_root_state_fails_closed(self):
+        # V4 P2; naive (a675dea): with root/ moved aside the snapshot read as empty: fail open
+        m = self.mac("p2")
+        self.row("proj/p2", "mac", m, "irreplaceable")
+        self.row("proj/p2", "drive", self.drv("p2"), "irreplaceable")
+        self.M.snapshot_tiers(self.cfg)
+        for r in self.rows:
+            r["class"] = "derived"
+        self.save_rows()
+        self.assertBlocks(self.plan(m), "minimum 2")
+        os.rename(self.cfg.root_state, self.cfg.root_state + ".aside")
+        os.mkdir(self.cfg.root_state)                                  # the agent's own folder:
+        self.cfg.root_uid = 0                                           # not root's
+        self.assertBlocks(self.plan(m), "fail closed")
+        self.assertBlocks(self.plan(m), "minimum 2")
+        os.rmdir(self.cfg.root_state)                                   # missing altogether
+        self.assertBlocks(self.plan(m), "fail closed")
+
+    def test_P3_a_root_write_never_follows_a_planted_symlink(self):
+        # V4 P3; naive (a675dea): append and chmod 644 through a planted tiers.jsonl symlink
+        victim = os.path.join(self.tmp, "victim")
+        Path(victim).write_text("secret\n")
+        os.chmod(victim, 0o600)
+        os.symlink(victim, os.path.join(self.cfg.root_state, "tiers.jsonl"))
+        m = self.mac("p3")
+        self.row("proj/p3", "mac", m, "irreplaceable")
+        with self.assertRaises(self.M.Refused):
+            self.M.snapshot_tiers(self.cfg)
+        self.assertEqual((Path(victim).read_text(), stat.S_IMODE(os.stat(victim).st_mode)),
+                         ("secret\n", 0o600))
+        elsewhere = os.path.join(self.tmp, "elsewhere")                 # the folder itself a link
+        os.mkdir(elsewhere, 0o755)
+        os.rename(self.cfg.root_state, self.cfg.root_state + ".aside")
+        os.symlink(elsewhere, self.cfg.root_state)
+        with self.assertRaises(self.M.Refused):
+            self.M.write_root_record(self.cfg, "accepted", {"action": "min0", "dataset": "x", "arg": ""})
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "the installed path is the Mac's")
+    def test_P2_the_root_state_path_sits_in_a_root_owned_chain_on_this_mac(self):
+        # AAA-00 12-08: /usr/local/var belongs to another account and is group-writable, so a
+        # root state there would fail closed for ever. Reads only (lstat), changes nothing.
+        parent = os.path.dirname(self.M.ROOT_STATE)
+        q = ""
+        for part in parent.split(os.sep)[1:]:
+            q += os.sep + part
+            st = os.lstat(q)
+            self.assertTrue(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+                            "%s is not a root-owned folder closed to group and others" % q)
+        self.assertEqual(os.lstat("/").st_uid, 0)
+
     def recipe(self, name, body):
         p = os.path.join(self.tmp, "recipes", name)
         os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -1748,7 +1822,7 @@ MUTANTS = [
      "    created = os.lstat(lp).st_ctime - SLACK      # never the JSON's 'created' (V4 re-check R2)",
      '    created = lease["created"] - SLACK'),
     ("TestFixRound2.test_A4_purge_keeps_the_F3_rule",
-     '        msg = remote_only(cfg, ds, meta.get("location") or "mac", good, notes)',
+     '        msg = remote_only(cfg, ds, "mac", good, notes)     # every entry is a local copy (P1)',
      "        msg = None"),
     ("TestFixRound2.test_A6_a_trash_entry_is_never_a_keeper",
      "    if in_trash(cfg, keeper):\n        raise Refused(", "    if False:\n        raise Refused("),
@@ -1865,14 +1939,33 @@ MUTANTS = [
      "    return any(ds in snap and low.get(ds, -1) <= snap[ds] for ds in ds_ids)",
      "    return any(ds in snap for ds in ds_ids)"),
     ("TestFixRound2.test_tier_snapshot_is_never_written_outside_a_sudo_run",
-     '    if os.getuid() != cfg.root_uid:\n        raise Refused("only Lodewijk',
-     '    if False:\n        raise Refused("only Lodewijk'),
+     [('    if os.getuid() != cfg.root_uid:\n        raise Refused("only Lodewijk',
+       '    if False:\n        raise Refused("only Lodewijk'),
+      ("    if not root_state_ok(cfg):\n        raise Refused(\"root state %s is missing or not root-owned all the way down: run \"",
+       "    if False:\n        raise Refused(\"root state %s is missing or not root-owned all the way down: run \"")]),
     ("TestFixRound2.test_R2_a_lease_saying_created_0_makes_no_old_folder_temporary",
      "    created = os.lstat(lp).st_ctime - SLACK      # never the JSON's 'created' (V4 re-check R2)",
      '    created = lease["created"] - SLACK'),
     ("TestFixRound2.test_snapshot_command_is_a_sudo_run_only",
      "            if not sudo:\n                raise Refused(\"snapshot is a sudo run",
      "            if False:\n                raise Refused(\"snapshot is a sudo run"),
+    ("TestFixRound2.test_P1_purge_never_takes_the_location_from_entry_json",
+     '        msg = remote_only(cfg, ds, "mac", good, notes)     # every entry is a local copy (P1)',
+     '        msg = remote_only(cfg, ds, meta.get("location") or "mac", good, notes)'),
+    ("TestFixRound2.test_P2_a_moved_or_missing_root_state_fails_closed",
+     [('    if cfg is not None and not root_state_ok(cfg):\n        return "nr"', "    if False:\n        return \"nr\""),
+      ("    if not root_state_ok(cfg):\n        blocks.append(ROOT_MISSING % cfg.root_state)",
+       "    if False:\n        blocks.append(ROOT_MISSING % cfg.root_state)")]),
+    ("TestFixRound2.test_P3_a_root_write_never_follows_a_planted_symlink",
+     "                fd = os.open(fn, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, dir_fd=dfd)",
+     "                fd = os.open(fn, os.O_WRONLY | os.O_APPEND, dir_fd=dfd)"),
+    ("TestFixRound2.test_P3_a_root_write_never_follows_a_planted_symlink",
+     [("    if not root_state_ok(cfg):\n        raise Refused(\"root state %s is missing or not root-owned all the way down: run \"",
+       "    if False:\n        raise Refused(\"root state %s is missing or not root-owned all the way down: run \""),
+      ("        dfd = open_dir_nofollow(cfg.root_state)\n        try:\n            fn = name",
+       "        dfd = os.open(cfg.root_state, os.O_RDONLY)\n        try:\n            fn = name")]),
+    ("TestFixRound2.test_P2_the_root_state_path_sits_in_a_root_owned_chain_on_this_mac",
+     'ROOT_STATE = "/usr/local/custody"', 'ROOT_STATE = "/usr/local/var/custody"'),
     ("TestFixRound.test_A10_a_removed_row_carries_the_full_plan_digest",
      '"removed by custody.py apply %s" % rc["plan"]', '"removed by custody.py apply %s" % rc["plan"][:12]'),
     ("TestFixRound.test_A19_a_young_copy_stays_young_when_the_copies_log_is_gone",

@@ -74,6 +74,8 @@ COLUMNS = ["dataset_id", "project", "owner", "what", "class", "location", "path"
 CLASSES = {"paper-output", "irreplaceable", "input", "derived", "cache", "pii"}
 NEEDS_TWO = {"paper-output", "irreplaceable", "pii"}
 LOCAL = ("mac", "drive")
+ROOT_STATE = "/usr/local/custody"   # root:wheel 0755, made by storage_root_install (P2, P3);
+                                    # not under /usr/local/var, which another account owns
 VOLUME_UUID = "A6F9ADD9-3189-41ED-8D98-BC84325C48C0"   # the Research drive (cold_seal.py)
 GIB = 1 << 30
 DAY = 86400
@@ -135,8 +137,9 @@ class Cfg:
         self.cards = os.path.join(notes, "cards")
         self.state = os.path.join(notes, "custody")
         # Records the gate and purge trust (Lodewijk, 12-08, V4 Q2): written only by the root-owned
-        # tool running as root; a file here counts only when root owns it and its folder.
-        self.root_state = os.path.join(self.state, "root")
+        # tool running as root. It lives where only root can rename it: every folder from / down
+        # is root's (V4 re-check P2); storage_root_install creates it root:wheel 0755.
+        self.root_state = ROOT_STATE
         self.root_uid = 0
         self.drive = "/Volumes/Research"
         self.drive_uuid = VOLUME_UUID
@@ -606,7 +609,7 @@ def tested_recipe(text):
 
 def evidence(cfg):
     """Evidence that may lower protection, read only from lines root wrote in
-    notes/custody/root/accepted.jsonl (D49-3; V3b L1, L2): {'recipe': {ds: {manifest}},
+    ROOT_STATE/accepted.jsonl (D49-3; V3b L1, L2): {'recipe': {ds: {manifest}},
     'min0': {ds}, 'keep_lifted': {(ds, path, date)}, 'tier': {ds: class}}. The register and the
     custody log alone never lower protection."""
     ev = {"recipe": {}, "min0": set(), "keep_lifted": set(), "tier": {}}
@@ -689,6 +692,8 @@ def tier(ds_rows, cfg=None):
     classes = {r["class"] for r in ds_rows}
     if classes & NEEDS_TWO:
         return "nr"
+    if cfg is not None and not root_state_ok(cfg):
+        return "nr"                       # no intact root state: the strictest tier (P2)
     if cfg is not None and flagged_as_kept(cfg, ds_rows):
         return "nr"
     if cfg is not None and snapshot_nr(cfg, {r["dataset_id"] for r in ds_rows}):
@@ -1231,23 +1236,48 @@ def remote_rechecked(cfg, r):
     return found
 
 
-def root_written(cfg, path):
-    """Does root (cfg.root_uid) own PATH and its folder, neither writable by group or others?
-    A user cannot make a file that root owns (V4-A3, Lodewijk 12-08 Q2)."""
+def root_state_ok(cfg):
+    """Is cfg.root_state a real folder whose every component from / down is a folder owned by
+    root (cfg.root_uid, or uid 0 above it), not a symlink, not writable by group or others? Then
+    no user can rename it aside or plant a link in it (V4 re-check P2, P3)."""
+    path = os.path.normpath(cfg.root_state)
+    if not os.path.isabs(path):
+        return False
+    parts = path.split(os.sep)
     try:
-        for q in (os.path.dirname(path), path):
+        for i in range(1, len(parts) + 1):
+            q = os.sep.join(parts[:i]) or os.sep
             st = os.lstat(q)
-            if st.st_uid != cfg.root_uid or st.st_mode & 0o022 or stat.S_ISLNK(st.st_mode):
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, cfg.root_uid)
+                    or st.st_mode & 0o022):
                 return False
+        return os.lstat(path).st_uid == cfg.root_uid
     except OSError:
         return False
-    return True
+
+
+def root_written(cfg, path):
+    """Does PATH lie in an intact root state (root_state_ok) as a regular file root owns, not
+    writable by group or others? A user cannot make a file that root owns (V4-A3, 12-08 Q2)."""
+    if os.path.dirname(os.path.normpath(path)) != os.path.normpath(cfg.root_state):
+        return False
+    if not root_state_ok(cfg):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == cfg.root_uid and not st.st_mode & 0o022
 
 
 def stored_manifest_matches(cfg, want):
     """The recheck stored the full hash list; it must still hash to the row's manifest."""
     entries = load_manifest(cfg, want)
     return entries is not None and manifest_sha(entries) == want
+
+
+ROOT_MISSING = ("root state %s is missing, moved or not root-owned all the way down: every "
+                "dataset gates as irreplaceable (fail closed, V4 re-check P2); run storage_root_install")
 
 
 def copies_check(cfg, ds, ds_rows, good, t):
@@ -1272,12 +1302,20 @@ def copies_check(cfg, ds, ds_rows, good, t):
 
 
 def root_records(cfg, name):
-    """Lines of notes/custody/root/NAME.jsonl, only when root wrote the file (D49-3)."""
+    """Lines of ROOT_STATE/NAME.jsonl, only when root wrote the file (D49-3). Read through the
+    folder's descriptor without following a symlink (P3)."""
     p = os.path.join(cfg.root_state, name + ".jsonl")
     if not root_written(cfg, p):
         return []
     out = []
-    with open(p) as f:
+    dfd = open_dir_nofollow(cfg.root_state)
+    try:
+        fd = os.open(name + ".jsonl", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    except OSError:
+        return []
+    finally:
+        os.close(dfd)
+    with os.fdopen(fd) as f:
         for line in f:
             try:
                 out.append(json.loads(line))
@@ -1420,6 +1458,8 @@ def plan_retire(cfg, target, keeper=None, lift=(), sudo=False, retiring=None, ro
 
 def gate_registered(cfg, rows, plan, path, loc, targets, lift, sudo, retiring_paths):
     blocks, notes = plan["blocks"], plan["notes"]
+    if not root_state_ok(cfg):
+        blocks.append(ROOT_MISSING % cfg.root_state)
     ds_ids = sorted({r["dataset_id"] for r in targets})
     pii = personal(cfg, [r for r in live(rows) if r["dataset_id"] in ds_ids])
     if pii:
@@ -2114,6 +2154,8 @@ def purge_gate(cfg, rows, meta, sudo, held=None, entry=None):
     """Why this entry may not be purged now, or None. entry.json's claims (class, targets,
     keeper, origin) only add checks; the datasets are also found from the payload's own manifest
     (V4-A2, R22). An entry that matches no register row and has no proven keeper stays."""
+    if not root_state_ok(cfg):
+        return ROOT_MISSING % cfg.root_state
     held = held if held is not None else meta.get("entries") or {}
     sha = manifest_sha(held)
     origin = os.path.normpath(meta.get("origin") or "")
@@ -2160,7 +2202,7 @@ def purge_gate(cfg, rows, meta, sudo, held=None, entry=None):
         sealed_msg, short_msg = copies_check(cfg, ds, ds_rows, good, t)
         if sealed_msg:
             return "%s: no sealed copy remains" % ds
-        msg = remote_only(cfg, ds, meta.get("location") or "mac", good, notes)
+        msg = remote_only(cfg, ds, "mac", good, notes)     # every entry is a local copy (P1)
         if msg and not sudo:
             return msg
         if short_msg and t == "unknown" and not accepted(cfg, ds, "delete-last"):
@@ -2454,19 +2496,39 @@ def keep_release(cfg, path):
 
 
 def write_root_record(cfg, name, obj):
-    """Append OBJ to notes/custody/root/NAME.jsonl as root (D49-3). Only a sudo run can: its
+    """Append OBJ to ROOT_STATE/NAME.jsonl as root (D49-3). Only a sudo run can: its
     real user is root and it lifts its effective user back to root for this one write."""
     if os.getuid() != cfg.root_uid:
         raise Refused("only Lodewijk's sudo run writes root records")
+    if not root_state_ok(cfg):
+        raise Refused("root state %s is missing or not root-owned all the way down: run "
+                      "storage_root_install; nothing written (V4 re-check P2, P3)" % cfg.root_state)
+    line = (json.dumps(dict(obj, time=stamp(cfg), epoch=cfg.now()), sort_keys=True) + "\n").encode()
     euid = os.geteuid()
     try:
         if euid != cfg.root_uid:
             os.seteuid(cfg.root_uid)
-        if not os.path.isdir(cfg.root_state):
-            os.makedirs(cfg.root_state, mode=0o755)
-        p = os.path.join(cfg.root_state, name + ".jsonl")
-        append_line(p, dict(obj, time=stamp(cfg), epoch=cfg.now()))
-        os.chmod(p, 0o644)
+        dfd = open_dir_nofollow(cfg.root_state)
+        try:
+            fn = name + ".jsonl"
+            try:                         # create: O_EXCL, so a planted name is never reused
+                fd = os.open(fn, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o644, dir_fd=dfd)
+                os.fchmod(fd, 0o644)     # only the file this call just made
+            except FileExistsError:
+                fd = os.open(fn, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, dir_fd=dfd)
+        except OSError as e:
+            raise Refused("root record %s: %s; nothing written (P3)" % (name, e.strerror))
+        finally:
+            os.close(dfd)
+        try:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != cfg.root_uid or st.st_nlink != 1
+                    or st.st_mode & 0o022):
+                raise Refused("root record %s is not a plain root-owned file; nothing written (P3)" % name)
+            os.write(fd, line)
+        finally:
+            os.close(fd)
     finally:
         if os.geteuid() != euid:
             os.seteuid(euid)
@@ -2554,8 +2616,12 @@ def accept_list(cfg, listfile, sudo):
         entries.append(parts)
     if not entries:
         raise Refused("the list is empty")
-    typed = cfg.tty("%s\n%d lines, %d datasets, list sha256 %s\nType the first 12 characters of the "
-                    "hash to accept them: " % (listfile, len(entries), len({e[1] for e in entries}), sha))
+    ran = {(e.get("dataset"), e.get("manifest")) for e in read_log(cfg)
+           if e.get("event") == "recipe-test" and e.get("ok") is True}
+    from_text = sum(1 for a, ds, arg in entries if a == "tested" and (ds, arg) not in ran)
+    typed = cfg.tty("%s\n%d lines, %d datasets, list sha256 %s\n%d 'tested' line(s) come from register "
+                    "text, not from a recipe-test (V4 N2)\nType the first 12 characters of the hash "
+                    "to accept them: " % (listfile, len(entries), len({e[1] for e in entries}), sha, from_text))
     if (typed or "").strip() != sha[:12]:
         raise Refused("not confirmed; nothing accepted")
     for action, ds, arg in entries:
@@ -2671,6 +2737,15 @@ def selftest(home, sudo=False, uid=None):
                    **{"class": "derived"})
         write_atomic(cfg.register, dump_tsv([row]))
         cfg.root_uid = os.getuid()          # 0 under sudo; the test user otherwise
+        cfg.root_state = os.path.join(base, "rootstate")
+        euid = os.geteuid()
+        try:                                 # made by the root uid, as storage_root_install does
+            if euid != cfg.root_uid:
+                os.seteuid(cfg.root_uid)
+            os.mkdir(cfg.root_state, 0o755)
+        finally:
+            if os.geteuid() != euid:
+                os.seteuid(euid)
         write_root_record(cfg, "accepted", {"action": "tested", "dataset": "t/ds", "arg": sha})
 
         def plan_blocks_below_minimum():
