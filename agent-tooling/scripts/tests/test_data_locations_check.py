@@ -89,9 +89,17 @@ class Rules(unittest.TestCase):
                     row(location="toolforge", keep_register="no", **{"class": "irreplaceable"})])
         self.assertTrue(any("has 1 (drive)" in x for x in e))
 
-    def test_toolforge_on_register_counts(self):
-        e, _ = run([row(location="drive"), row(location="toolforge", keep_register="yes")])
-        self.assertEqual(e, [])
+    def test_toolforge_never_counts_even_on_register(self):
+        # Lodewijk 2026-12-07 (E2775): Toolforge is scratch only. A verified, keep_register=yes
+        # toolforge row must not make the second copy of not-recreatable data...
+        e, _ = run([row(location="drive", **{"class": "irreplaceable"}),
+                    row(location="toolforge", keep_register="yes", **{"class": "irreplaceable"})])
+        self.assertTrue(any("needs two counting copies, has 1 (drive)" in x for x in e))
+        # ...nor be the only copy.
+        e, _ = run([row(location="toolforge", keep_register="yes")])
+        self.assertTrue(any("no counting copy" in x and "scratch" in x for x in e))
+        # and before-delete does not count it as remaining.
+        self.assertFalse(dlc.counts(row(location="toolforge", keep_register="yes")))
 
     def test_toolforge_needs_register_field(self):
         e, _ = run([row(location="toolforge")])

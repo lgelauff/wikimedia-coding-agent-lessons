@@ -8,8 +8,9 @@ Only that canonical register is read: a TSV at any other path is refused, whatev
 Exit 0 = clean (warnings allowed), 1 = errors found, 2 = file missing, unreadable or not canonical.
 
 Rules: agent-tooling/storage-rules.md (finalized with Lodewijk 2026-11-26).
-- a copy counts if status=present and it was verified byte-level; a toolforge copy only with
-  keep_register=yes; one copy per location, and hf-private + hf-public are ONE location (hf);
+- a copy counts if status=present and it was verified byte-level; a toolforge row never counts
+  (scratch only, Lodewijk 2026-12-07); one copy per location, and hf-private + hf-public are ONE
+  location (hf);
 - tier: not recreatable (paper-output, irreplaceable, pii) needs 2 locations; 1-copy tier
   (input/derived/cache with a TESTED rebuild recipe) needs 1, and the drive alone is enough;
   tier unknown (no tested recipe) counts as not recreatable at delete time;
@@ -139,10 +140,14 @@ def byte_checked(row):
 
 
 def counts(row):
-    """A copy counts: present, verified byte-level, and (toolforge) on the keep register."""
+    """A copy counts: present, verified byte-level, and not on Toolforge.
+
+    Toolforge is scratch only (Lodewijk 2026-12-07, E2775): a toolforge row records where data
+    sits, never a copy, verified or not and whatever its keep_register says.
+    """
     if row["status"] != "present" or not byte_checked(row) or row.get("_gone"):
         return False
-    if row["location"] == "toolforge" and row["keep_register"] != "yes":
+    if row["location"] == "toolforge":
         return False
     return True
 
@@ -225,7 +230,7 @@ def check(rows, today, check_fs=True):
             if classes <= {"cache"} and has_recipe(ds_rows):
                 continue
             errors.append("%s: no counting copy (present + verified%s)" % (
-                ds, "; toolforge needs keep_register=yes" if any(r["location"] == "toolforge" for r in ds_rows) else ""))
+                ds, "; toolforge is scratch and never counts" if any(r["location"] == "toolforge" for r in ds_rows) else ""))
             continue
         places = sorted({place(r) for r in counting})  # P025: one copy per location; HF is one
         if t == "nr" and len(places) < 2:
