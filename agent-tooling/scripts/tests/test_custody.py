@@ -1991,6 +1991,19 @@ class TestRound6(Base):
         self.assertIn("parquet magic bytes", skipped[behind])
         self.assertIn("HDF5", skipped[r["entry"]])
 
+    def test_N6_1_a_real_header_under_another_name_is_no_pyc(self):
+        # naive (bcea4f0): any name under __pycache__ with a header was a pyc, but data_flags looks
+        # past the header of *.pyc only, so data behind a real header named d.dat was purgeable
+        pc = make(os.path.join(self.wt(), "src", "__pycache__"),
+                  {"d.dat": self.HDR + b"\xe3" + b"PAR1" + b"\0" * 64 + b"PAR1"})
+        Path(self.wt(), "src", "d.py").write_text("x = 1\n")
+        with self.assertRaisesRegex(self.M.Refused, "no package record accounts for"):
+            self.M.trash_cache(self.cfg, pc, self.wt())
+        self.assertTrue(os.path.isfile(os.path.join(pc, "d.dat")))
+        payload = make(os.path.join(self.tmp, "p", "__pycache__"),
+                       {"d.dat": self.HDR + b"\xe3" + b"\0" * 40})          # the purge side
+        self.assertFalse(self.M.Caches(os.path.dirname(payload), payload=True).accounted("__pycache__/d.dat"))
+
     def test_N5_2_an_offloaded_entry_is_never_younger_than_its_drive_ctimes(self):
         # naive (284ddeb): an offload record and the day folder's name replaced the drive ctimes
         staged = self.M.trash_cache(self.cfg, self.venv(self.wt()), self.wt())["entry"]
@@ -2441,6 +2454,9 @@ MUTANTS += [
     ("TestRound6.test_N5_4_restore_makes_only_python_links_into_the_venv_or_a_system_python",
      "                and (strictly_under(aim, origin) or any(under(aim, s) for s in system_pythons(cfg)))):",
      "                and True):"),
+    ("TestRound6.test_N6_1_a_real_header_under_another_name_is_no_pyc",
+     '        if len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith(".pyc"):',
+     '        if len(parts) >= 2 and parts[-2] == "__pycache__":'),
     ("TestRound6.test_N5_4_restore_makes_only_python_links_into_the_venv_or_a_system_python",
      "                and VENV_PYTHON.match(os.path.relpath(q, origin))",
      "                and True"),

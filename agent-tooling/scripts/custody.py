@@ -2123,7 +2123,7 @@ class Caches:
         the RECORD itself), 'npm-meta', 'npm-code', 'own' (made by venv) or 'pyc'."""
         parts = rel.split("/")
         full = os.path.join(self.wt, rel)
-        if len(parts) >= 2 and parts[-2] == "__pycache__":
+        if len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith(".pyc"):
             return pyc_ok(os.path.join(self.wt, rel), need_source=not self.payload) and "pyc"
         if parts[0] in (".venv", "venv") and len(parts) >= 2:
             rec = self.records(parts[0])
