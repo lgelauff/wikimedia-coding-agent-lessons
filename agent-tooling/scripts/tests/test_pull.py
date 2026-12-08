@@ -247,6 +247,7 @@ class TestPull(PullBase):
 
     def test_F3_recheck_reads_the_bytes_and_only_a_match_frees_the_last_local_copy(self):
         # F3 (option 3); naive: a recheck that records whatever the remote lists
+        self.cfg.root_uid = os.getuid()              # stands in for root: sudo hague_pull.py recheck
         m = self.mac("f3")
         self.row("proj/ds", "mac", m, "derived")
         self.assertBlocks(self.plan(m), "remote receipt never makes the last local copy retirable")
@@ -327,11 +328,9 @@ PULL_MUTANTS = [
      "    os.makedirs(os.path.dirname(dest), exist_ok=True)"),
     ("TestPull.test_F3_recheck_reads_the_bytes_and_only_a_match_frees_the_last_local_copy",
      [("    if got != want:", "    if False:"),
-      ("""    C.append_line(os.path.join(cfg.state, "rechecks.jsonl"),
-                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
+      ("""                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
                    "manifest": got,""",
-       """    C.append_line(os.path.join(cfg.state, "rechecks.jsonl"),
-                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
+       """                  {"location": "hague", "path": remote_path, "dataset_id": dataset,
                    "manifest": want,""")]),
     ("TestPull.test_a_transfer_plan_older_than_7_days_is_refused",
      '    if cfg.now() - plan["created"] >= TRANSFER_DAYS * C.DAY:', "    if False:"),

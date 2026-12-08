@@ -13,7 +13,9 @@ Usage:
   hague_pull.py recheck DATASET REMOTE_PATH
                          read the hash list of a registered hague copy over ssh and compare it
                          with the row's manifest (F3). Reads only. A match lets that copy stand
-                         in for the last local copy in custody.py's gate for 24 h.
+                         in for the last local copy in custody.py's gate for 24 h, but only
+                         when run under sudo: the gate trusts root-written records only
+                         (ssh itself runs as the caller).
 
 A pull fetches exactly the plan's files into a transit folder beside the destination and checks
 every file's sha256 on arrival. A file not in the plan, a missing file or a wrong hash fails the
@@ -59,12 +61,17 @@ Refused = C.Refused
 class SshTransport:
     """Every remote action this script can take. The tests replace it with a local stand-in."""
 
-    def __init__(self, host=HOST):
+    def __init__(self, host=HOST, as_user=None):
         self.host = host
+        self.as_user = as_user          # (uid, gid, home): under sudo, ssh runs as the caller
 
     def _ssh(self, command):
+        kw = {}
+        if self.as_user:
+            uid, gid, home = self.as_user
+            kw = {"user": uid, "group": gid, "extra_groups": [], "env": {"HOME": home, "PATH": "/usr/bin:/bin"}}
         r = subprocess.run([SSH, "-o", "BatchMode=yes", self.host, command],
-                           capture_output=True, text=True, errors="surrogateescape")
+                           capture_output=True, text=True, errors="surrogateescape", **kw)
         if r.returncode != 0:
             raise Refused("ssh %s failed (%d): %s" % (self.host, r.returncode, r.stderr.strip()[:300]))
         return r.stdout
@@ -218,12 +225,19 @@ def recheck(cfg, dataset, remote_path, transport):
         C.log(cfg, "recheck-failed", dataset=dataset, path=remote_path, manifest=got, want=want)
         raise Refused("hague:%s does not match its row: manifest %s, row %s"
                       % (remote_path, got[:16], want[:16]))
-    C.store_manifest(cfg, files)
-    C.append_line(os.path.join(cfg.state, "rechecks.jsonl"),
+    rooted = os.geteuid() == cfg.root_uid
+    if rooted:                          # the only record the gate trusts (12-08, V4-A3)
+        if not os.path.isdir(cfg.root_state):
+            os.makedirs(cfg.root_state, mode=0o755)
+    else:
+        C.store_manifest(cfg, files)    # as the caller: informational, the gate ignores it
+    C.append_line(os.path.join(cfg.root_state if rooted else cfg.state, "rechecks.jsonl"),
                   {"location": "hague", "path": remote_path, "dataset_id": dataset,
                    "manifest": got, "files": len(files), "epoch": cfg.now(), "time": C.stamp(cfg),
                    "command": "hague_pull.py recheck %s %s" % (shlex.quote(dataset), shlex.quote(remote_path))})
-    C.log(cfg, "recheck", dataset=dataset, path=remote_path, manifest=got)
+    if rooted:
+        C.store_manifest(cfg, files)
+    C.log(cfg, "recheck", dataset=dataset, path=remote_path, manifest=got, root_written=rooted)
     return got
 
 
@@ -331,10 +345,10 @@ def main(argv, transport=None):
     print("hague_pull.py sha256 %s" % C.sha256_file(os.path.realpath(__file__)))
     try:
         uid, gid, home, sudo = C.caller()
-        if sudo:
-            raise Refused("run as yourself, not under sudo")
+        if sudo and argv[0] != "recheck":
+            raise Refused("run as yourself, not under sudo; only recheck runs under sudo")
         cfg = C.Cfg(home)
-        transport = transport or SshTransport()
+        transport = transport or SshTransport(as_user=(uid, gid, home) if sudo else None)
         if argv[0] == "plan" and len(argv) == 5 and argv[1] in ("pull", "push"):
             fn = plan_pull if argv[1] == "pull" else plan_push
             digest, plan = save(cfg, fn(cfg, argv[2], argv[3], argv[4], transport))

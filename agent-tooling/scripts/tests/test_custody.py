@@ -81,6 +81,12 @@ def unflag(top):
     subprocess.run(["/usr/bin/chflags", "-R", "nouchg", top], capture_output=True)
 
 
+def manifest_of_row(r):
+    import re
+    m = re.search(r"[0-9a-f]{64}", r.get("sha256_manifest", "").lower())
+    return m.group(0) if m else None
+
+
 def make(path, files=None, backdate=True):
     """A folder with files. Backdated by 3 days, so it is no young copy (D27; birth time follows
     an earlier mtime on APFS); scratch jobs are made fresh."""
@@ -131,7 +137,7 @@ class Base(unittest.TestCase):
         shutil.rmtree(self.ddir, ignore_errors=True)
 
     # -- register helpers
-    def row(self, ds, loc, path, cls="derived", **kw):
+    def row(self, ds, loc, path, cls="derived", evidence=True, **kw):
         M = self.M
         r = {c: "" for c in M.COLUMNS}
         r.update({"dataset_id": ds, "project": ds.split("/")[0], "owner": "XDR-00", "what": "w",
@@ -145,7 +151,13 @@ class Base(unittest.TestCase):
         r.update(kw)
         self.rows.append(r)
         self.save_rows()
+        if evidence and cls not in M.NEEDS_TWO and M.tested_recipe(r["rebuild"]) and manifest_of_row(r):
+            M.log(self.cfg, "recipe-test", dataset=ds, manifest=manifest_of_row(r), ok=True)
         return r
+
+    def sudo_min0(self, ds):
+        """Lodewijk's sudo tier run setting the min-copies:0 mark, as the tool logs it."""
+        self.M.log(self.cfg, "tier", dataset_id=ds, min0=True, sudo=True)
 
     def save_rows(self):
         self.M.write_atomic(self.cfg.register, self.M.dump_tsv(self.rows))
@@ -395,6 +407,7 @@ class TestStep8(Base):
     def test_S8_01_extra_file_in_a_duplicate_target_blocks_and_is_named(self):
         # E2650; naive: compare the keeper's files only
         keeper = self.mac("keeper")
+        self.row("proj/keeper", "mac", keeper)           # a kept copy (D9, V4-A8)
         target = make(os.path.join(self.tmp, "loose", "copy"))
         make(target, {"extra.txt": b"only here\n"})
         self.assertBlocks(self.plan(target, keeper), "file only in the target: extra.txt")
@@ -402,6 +415,7 @@ class TestStep8(Base):
     def test_S8_02_same_size_different_bytes_blocks(self):
         # E2561; naive: compare sizes
         keeper = self.mac("k2", {"a.txt": b"AAAA"})
+        self.row("proj/k2", "mac", keeper)
         target = make(os.path.join(self.tmp, "loose", "t2"), {"a.txt": b"BBBB"})
         self.assertBlocks(self.plan(target, keeper), "different bytes")
         self.assertOK(self.plan(make(os.path.join(self.tmp, "loose", "t3"), {"a.txt": b"AAAA"}), keeper))
@@ -489,11 +503,15 @@ class TestStep8(Base):
         # naive: a lease file present = temporary
         old = self.scratch_job("old", age=3600)
         self.assertBlocks(self.plan(old), "lease file added to an existing folder")
-        self.assertOK(self.plan(self.scratch_job("new")))              # control
+        self.assertOK(self.plan(self.scratch_job("new", expires_in=-60)))   # control
 
-    def test_S8_temporary_needs_the_callers_lease_or_an_expired_one(self):
+    def test_S8_temporary_needs_an_expired_lease_whoever_asks(self):
+        # V4-A9; naive: CUSTODY_SESSION naming the lease's owner lifts the block (A12: no
+        # environment variable relaxes a check)
         job = self.scratch_job("other", lease_owner="someone-else")
-        self.assertBlocks(self.plan(job), "only it may remove")
+        self.assertBlocks(self.plan(job), "runs until")
+        own = self.scratch_job("mine", lease_owner=self.cfg.session)
+        self.assertBlocks(self.plan(own), "runs until")
         self.cfg.now = lambda: time.time() + 2 * DAY
         self.assertOK(self.plan(job))
 
@@ -538,11 +556,11 @@ class TestStep8(Base):
         seen = {}
         real = self.M.clear_and_remove
 
-        def spy(path):
+        def spy(path, ident=None):
             entries = [e for e, _ in self.M.trash_entries(self.cfg)]
             seen["trash"] = entries
             seen["payload"] = self.M.manifest_of(os.path.join(entries[0], "payload"))[0] if entries else None
-            real(path)
+            real(path, ident)
         self.M.clear_and_remove = spy
         self.addCleanup(setattr, self.M, "clear_and_remove", real)
         digest, plan = self.M.retire(self.cfg, m)
@@ -601,6 +619,7 @@ class TestStep8(Base):
         # D26; naive: tier is a free-text edit
         m = self.mac("t16")
         self.row("proj/t16", "mac", m, "irreplaceable")
+        self.M.log(self.cfg, "recipe-test", dataset="proj/t16", manifest=self.rows[-1]["sha256_manifest"], ok=True)
         with self.assertRaises(self.M.Refused):
             self.M.tier_change(self.cfg, "proj/t16", "derived")
         e = self.M.tier_change(self.cfg, "proj/t16", "derived", sudo=True)
@@ -613,6 +632,7 @@ class TestStep8(Base):
         d = self.drv("t16b")
         self.seal(d)
         self.row("proj/t16b", "drive", d, "irreplaceable")
+        self.M.log(self.cfg, "recipe-test", dataset="proj/t16b", manifest=self.rows[-1]["sha256_manifest"], ok=True)
         self.M.tier_change(self.cfg, "proj/t16b", "derived")
 
     def test_S8_17_reaper_lists_first_and_removes_nothing_listed_under_48h(self):
@@ -697,6 +717,7 @@ class TestStep8(Base):
         # D31; naive: every row needs one copy, or no row does
         c = self.mac("cache0")
         self.row("proj/cache0", "mac", c, "cache", note="min-copies:0 set by XDR-00 2026-12-07")
+        self.sudo_min0("proj/cache0")
         self.assertOK(self.plan(c))
         c1 = self.mac("cache1")
         self.row("proj/cache1", "mac", c1, "cache")
@@ -706,11 +727,14 @@ class TestStep8(Base):
         c = self.mac("cachein")
         self.row("proj/cachein", "mac", c, "cache")
         with self.assertRaises(self.M.Refused) as cm:
-            self.M.tier_change(self.cfg, "proj/cachein", "cache", True, ["https://example.org/live"])
+            self.M.tier_change(self.cfg, "proj/cachein", "cache", True, ["https://example.org/live"], sudo=True)
         self.assertIn("not a kept copy", str(cm.exception))
         i = self.mac("input")
         self.row("proj/input", "mac", i, "input")
-        self.M.tier_change(self.cfg, "proj/cachein", "cache", True, ["proj/input"])
+        with self.assertRaises(self.M.Refused) as cm:                   # V4-A5: sudo only
+            self.M.tier_change(self.cfg, "proj/cachein", "cache", True, ["proj/input"])
+        self.assertIn("sudo", str(cm.exception))
+        self.M.tier_change(self.cfg, "proj/cachein", "cache", True, ["proj/input"], sudo=True)
 
     def test_S8_26_a_purge_above_the_weekly_cap_stops(self):
         m, d, entry = self.apply_registered("t26")
@@ -775,7 +799,9 @@ class TestStep8(Base):
         self.row("proj/remote", "mac", m)
         self.row("proj/remote", "hague", "/srv/r", sha256_manifest=self.rows[0]["sha256_manifest"],
                  verified_at="2026-01-01")
-        self.assertBlocks(self.plan(m), "the custodian runs")
+        p = self.plan(m)
+        self.assertBlocks(p, "last copy")
+        self.assertTrue(any("not counted" in n for n in p["notes"]), p["notes"])
 
 
 # ============================================================== fix round (V1 of Builder B, V1-A10/18/19)
@@ -855,6 +881,7 @@ class TestFixRound(Base):
         self.M.copy(self.cfg, m, dest)
         self.row("proj/a19", "drive", dest)
         os.unlink(os.path.join(self.cfg.state, "copies.jsonl"))
+        os.unlink(os.path.join(self.cfg.state, "custody-log.jsonl"))     # birth time alone
         self.M.RUN_COPIES.clear()
         p = self.plan(m)
         self.assertBlocks(p, "last copy")
@@ -894,6 +921,7 @@ class TestFixRound(Base):
         # V1-B6; naive: purge reads the min-copies:0 note alone
         c = self.mac("b6")
         self.row("proj/b6", "mac", c, "cache", note="min-copies:0 set by XDR-00 2026-12-07")
+        self.sudo_min0("proj/b6")
         digest, plan = self.M.retire(self.cfg, c)
         self.assertOK(plan)
         entry = self.M.apply(self.cfg, digest)
@@ -933,7 +961,9 @@ class TestFixRound(Base):
         self.row("proj/f3", "mac", m)
         want = self.rows[0]["sha256_manifest"]
         self.row("proj/f3", "hague", "/srv/f3", sha256_manifest=want)
-        log = os.path.join(self.cfg.state, "rechecks.jsonl")
+        self.cfg.root_uid = os.getuid()               # stands in for root (V4-A3)
+        os.makedirs(self.cfg.root_state, mode=0o755)
+        log = os.path.join(self.cfg.root_state, "rechecks.jsonl")
 
         def recheck(manifest, epoch):
             self.M.append_line(log, {"location": "hague", "path": "/srv/f3", "manifest": manifest,
@@ -948,6 +978,435 @@ class TestFixRound(Base):
         p = self.plan(m)
         self.assertOK(p)
         self.assertTrue(any("hague_pull.py recheck" in n for n in p["notes"]), p["notes"])
+
+
+# ============================================================== fix round 2 (V4 of c19b6a1; M3, M9)
+
+class TestFixRound2(Base):
+    def shadow(self):
+        os.makedirs(os.path.dirname(self.cfg.ingest_target), exist_ok=True)
+        shutil.copyfile(self.cfg.register, self.cfg.ingest_target)
+
+    def scratch_root(self):
+        root = self.cfg.mac_scratch
+        os.makedirs(root, exist_ok=True)
+        Path(root, self.M.ROOT_MARKER).write_text("scratch root\n")
+        return root
+
+    def reap_twice(self, first=2, second=5):
+        rep = None
+        for days in (first, second):
+            self.cfg.now = lambda d=days: time.time() + d * DAY
+            rep = self.M.reaper(self.cfg)
+        return rep
+
+    def test_A1_the_reaper_never_works_through_a_symlinked_scratch_root(self):
+        # V4-A1; naive: roots compared as unresolved strings, the job removed through the link
+        wt = os.path.join(self.home, "dev", "repo", ".claude", "worktrees", "w1", ".claude")
+        os.makedirs(wt)
+        os.makedirs(self.cfg.data_root, exist_ok=True)
+        os.symlink(self.cfg.data_root, os.path.join(wt, "scratch"))
+        Path(self.cfg.data_root, self.M.ROOT_MARKER).write_text("planted\n")
+        job = os.path.join(self.cfg.data_root, "repo")
+        os.makedirs(job)
+        Path(job, self.M.LEASE_FILE).write_text(json.dumps(
+            {"owner": "x", "created": time.time(), "expires": time.time() + 60}))
+        make(os.path.join(job, "results"), backdate=False)    # newer than the lease
+        rep = self.reap_twice()
+        self.assertTrue(os.path.exists(os.path.join(job, "results", "a.txt")))
+        self.assertTrue(any("symlink" in why for _, why in rep["refused"]), rep)
+
+    def test_A1_the_reaper_never_removes_flagged_data(self):
+        # V4-A1, second layer; naive: clear_and_remove clears uchg and removes
+        root = self.scratch_root()
+        job = make(os.path.join(root, "flagged"), backdate=False)
+        Path(job, self.M.LEASE_FILE).write_text(json.dumps(
+            {"owner": "x", "created": time.time(), "expires": time.time() + 60}))
+        self.seal(os.path.join(job, "sub"))
+        rep = self.reap_twice()
+        self.assertTrue(os.path.exists(os.path.join(job, "sub", "b.txt")))
+        self.assertTrue(os.path.exists(os.path.join(job, "a.txt")))       # the whole job stays
+        self.assertTrue(any("protection flag" in why for _, why in rep["refused"]), rep)
+        self.assertIn(job, rep["listed"])
+        self.assertTrue(self.M.has_flag(os.path.join(job, "sub", "b.txt"), stat.UF_IMMUTABLE))
+        self.assertTrue(any(e.get("event") == "reap-refused" for e in self.M.read_log(self.cfg)))
+
+    def test_A1b_the_reaper_never_reaps_a_folder_with_a_lease_planted_later(self):
+        # V4-A1b; naive: any expired lease, its 'created' field believed
+        root = self.scratch_root()
+        job = make(os.path.join(root, "planted"))                  # three days old
+        Path(job, self.M.LEASE_FILE).write_text(json.dumps(
+            {"owner": "x", "created": time.time() - 10 * DAY, "expires": time.time() - 9 * DAY}))
+        rep = self.reap_twice(1, 4)
+        self.assertTrue(os.path.exists(os.path.join(job, "a.txt")))
+        self.assertTrue(any("older than the lease" in why for _, why in rep["refused"]), rep)
+
+    def test_A4_purge_keeps_the_F3_rule(self):
+        # V4-A4; naive: purge counts a fresh remote receipt where the gate asked for a recheck
+        m = self.mac("a4")
+        self.row("proj/a4", "mac", m)
+        want = self.rows[0]["sha256_manifest"]
+        later = time.strftime("%Y-%m-%d", time.localtime(time.time() + 8 * DAY))
+        self.row("proj/a4", "hague", "/srv/a4", sha256_manifest=want, verified_at=later)
+        self.cfg.root_uid = os.getuid()
+        os.makedirs(self.cfg.root_state, mode=0o755)
+        self.M.append_line(os.path.join(self.cfg.root_state, "rechecks.jsonl"),
+                           {"location": "hague", "path": "/srv/a4", "manifest": want,
+                            "epoch": time.time(), "time": "t"})
+        digest, plan = self.M.retire(self.cfg, m)
+        self.assertOK(plan)
+        self.M.apply(self.cfg, digest)
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [])
+        self.assertTrue(any("recheck" in why for _, why in rep["skipped"]), rep["skipped"])
+
+    def test_A6_a_trash_entry_is_never_a_keeper(self):
+        # V4-A6; naive: any folder with the same bytes is a keeper (M2: an entry never counts)
+        m = self.mac("a6")
+        self.row("proj/a6", "mac", m)
+        self.row("proj/a6", "drive", self.drv("a6"))
+        digest, plan = self.M.retire(self.cfg, m)
+        self.assertOK(plan)
+        entry = self.M.apply(self.cfg, digest)
+        loose = make(os.path.join(self.tmp, "loose", "a6"))
+        with self.assertRaises(self.M.Refused) as cm:
+            self.plan(loose, os.path.join(entry, "payload"))
+        self.assertIn("trash entry", str(cm.exception))
+
+    def test_A7_a_backdated_copy_is_young_until_24_h_after_its_first_hash(self):
+        # V4-A7; naive: youth from the birth time, which follows a backdated mtime
+        m = self.mac("a7")
+        self.row("proj/a7", "mac", m)
+        d = os.path.join(self.ddir, "datasets", "proj", "a7")
+        shutil.copytree(m, d)                                   # cp -R, then backdated
+        old = time.time() - 3 * DAY
+        for dd, dirs, fs in os.walk(d, topdown=False):
+            for n in fs + dirs:
+                os.utime(os.path.join(dd, n), (old, old))
+        os.utime(d, (old, old))
+        self.M.verify(self.cfg, d)
+        self.row("proj/a7", "drive", d)
+        p = self.plan(m)
+        self.assertBlocks(p, "last copy")
+        self.assertTrue(any("first hashed by a custody tool" in n for n in p["notes"]), p["notes"])
+        self.cfg.now = lambda: time.time() + 2 * DAY
+        self.assertOK(self.plan(m))
+
+    def test_A8_a_keeper_must_be_a_kept_copy(self):
+        # V4-A8; naive: any unregistered folder with the same bytes (D9: "a kept copy")
+        keeper = make(os.path.join(self.tmp, "downloads", "a8"))
+        target = make(os.path.join(self.tmp, "loose", "a8"))
+        with self.assertRaises(self.M.Refused) as cm:
+            self.plan(target, keeper)
+        self.assertIn("not a kept copy", str(cm.exception))
+        kept = self.mac("a8")
+        self.row("proj/a8", "mac", kept)
+        self.assertOK(self.plan(target, kept))
+
+    def test_R18_a_parent_swapped_for_a_symlink_after_the_gate_removes_nothing(self):
+        # V4-R18; naive: rmtree by name after the trash copy, through whatever the path is now
+        m = self.mac("r18")
+        self.row("proj/r18", "mac", m)
+        self.row("proj/r18", "drive", self.drv("r18"))
+        decoy = make(os.path.join(self.tmp, "decoy", "r18"))
+        parent = os.path.dirname(m)
+        real_copy = self.M.copy_tree_hashing
+
+        def swap(src, dest):
+            real_copy(src, dest)
+            os.rename(parent, parent + "-moved")
+            os.symlink(os.path.dirname(decoy), parent)
+        self.M.copy_tree_hashing = swap
+        self.addCleanup(setattr, self.M, "copy_tree_hashing", real_copy)
+        digest, plan = self.M.retire(self.cfg, m)
+        self.assertOK(plan)
+        with self.assertRaises(self.M.Refused):
+            self.M.apply(self.cfg, digest)
+        self.assertTrue(os.path.exists(os.path.join(decoy, "a.txt")))
+        self.assertTrue(os.path.exists(os.path.join(parent + "-moved", "r18", "a.txt")))
+        self.assertEqual(self.M.trash_entries(self.cfg), [])
+
+    def test_scrub_rehashes_sealed_first_and_its_receipts_are_ingested(self):
+        # M9, D27; naive: rows in register order, or a receipt ingest refuses
+        m = self.mac("sc1")
+        self.row("proj/sc1", "mac", m)
+        d = self.drv("sc1")
+        self.row("proj/sc1", "drive", d)
+        self.seal(d)
+        self.shadow()
+        self.cfg.scrub_budget = self.M.bytes_now(d)           # room for one copy a run
+        rep = self.M.scrub(self.cfg)
+        self.assertEqual((rep["ok"], rep["later"]), ([d], [m]))
+        applied, refused, waiting = self.M.ingest(self.cfg)
+        self.assertEqual((len(applied), refused), (1, []))
+        self.assertEqual(self.M.scrub(self.cfg)["ok"], [m])   # d is not due again for 30 days
+
+    def test_scrub_lists_rewritten_apart_from_damaged(self):
+        # M1b; naive: every mismatch reported as damage
+        a = self.mac("sc2")
+        self.row("proj/sc2", "mac", a, verified_at="2026-01-01")
+        with open(os.path.join(a, "a.txt"), "ab") as f:         # rewritten after its check
+            f.write(b"!")
+        b = self.mac("sc3")
+        self.row("proj/sc3", "mac", b)
+        q = os.path.join(b, "a.txt")
+        with open(q, "ab") as f:                               # changed, mtime unchanged
+            f.write(b"!")
+        old = time.time() - 3 * DAY
+        os.utime(q, (old, old))
+        rep = self.M.scrub(self.cfg)
+        self.assertEqual([p for p, _ in rep["rewritten"]], [a])
+        self.assertEqual([p for p, _ in rep["damaged"]], [b])
+        self.assertEqual(rep["ok"], [])
+
+    # ---- 12-08 decisions on V4 Q1 (A5) and Q2 (A2, A3, R22)
+
+    def test_A5_register_free_text_never_lowers_protection(self):
+        # V4-A5; naive: class, rebuild "tested ..." and a min-copies:0 note, typed into the row,
+        # make the last copy of an unknown-tier dataset retirable
+        c = self.mac("a5")
+        self.row("proj/a5", "mac", c, "cache", evidence=False,
+                 note="min-copies:0 set by XDR-00 2026-12-07")
+        self.assertBlocks(self.plan(c), "irreplaceable")              # read at its strictest
+        self.M.log(self.cfg, "recipe-test", dataset="proj/a5",
+                   manifest=self.rows[0]["sha256_manifest"], ok=True)
+        self.assertBlocks(self.plan(c), "last copy")                  # min0 needs the sudo run
+        self.sudo_min0("proj/a5")
+        self.assertOK(self.plan(c))
+
+    def test_A5_a_typed_keep_lifted_lifts_nothing(self):
+        # V4-A5 (D42); naive: the KEEP-LIFTED text alone lifts the mark
+        m = self.mac("a5k")
+        self.row("proj/a5k", "mac", m, note="KEEP-LIFTED 2026-12-01 by Lodewijk")
+        self.row("proj/a5k", "drive", self.drv("a5k"))
+        self.assertBlocks(self.plan(m), "keep-lift")
+        self.M.keep_lift(self.cfg, "proj/a5k")
+        self.assertOK(self.plan(m))
+
+    def test_A3_an_agent_written_recheck_line_lifts_nothing(self):
+        # V4-A3; naive: one appended line in a user-writable rechecks.jsonl lifts the block
+        m = self.mac("a3")
+        self.row("proj/a3", "mac", m)
+        want = self.rows[0]["sha256_manifest"]
+        self.row("proj/a3", "hague", "/srv/a3", sha256_manifest=want)
+        line = {"location": "hague", "path": "/srv/a3", "manifest": want, "epoch": time.time(), "time": "t"}
+        self.M.append_line(os.path.join(self.cfg.state, "rechecks.jsonl"), line)
+        os.makedirs(self.cfg.root_state, mode=0o755)
+        self.M.append_line(os.path.join(self.cfg.root_state, "rechecks.jsonl"), line)   # user-owned
+        self.assertBlocks(self.plan(m), "remote receipt never makes the last local copy retirable")
+        self.cfg.root_uid = os.getuid()                                 # control: as if root wrote it
+        self.assertOK(self.plan(m))
+
+    def test_A2_purge_re_derives_what_a_forged_entry_json_hides(self):
+        # V4-A2; naive: purge trusts entry.json's targets and bytes
+        m, d = self.mac("a2"), self.drv("a2")
+        self.row("proj/a2", "mac", m)
+        self.row("proj/a2", "drive", d)
+        digest, plan = self.M.retire(self.cfg, m)
+        self.assertOK(plan)
+        entry = self.M.apply(self.cfg, digest)
+        with open(os.path.join(d, "a.txt"), "ab") as f:                 # the other copy goes bad
+            f.write(b"!")
+        ej = os.path.join(entry, "entry.json")
+        meta = json.loads(Path(ej).read_text())
+        meta.update(targets=[], bytes=0, lifted=True, origin="/nowhere")
+        Path(ej).write_text(json.dumps(meta))
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [])
+        self.assertEqual(self.M.purge(self.cfg, sudo=True)["purged"], [])
+        self.assertTrue(os.path.exists(entry))
+
+    def test_A2_sudo_lifts_the_minimum_only_for_named_entries(self):
+        # V4-A2; naive: sudo purge lifts every entry whose entry.json says "lifted": true
+        m, d = self.mac("a2s"), self.drv("a2s")
+        self.row("proj/a2s", "mac", m)
+        self.row("proj/a2s", "drive", d)
+        digest, plan = self.M.retire(self.cfg, m)
+        entry = self.M.apply(self.cfg, digest)
+        self.rows[1]["status"] = "removed"                              # below the minimum now
+        self.save_rows()
+        ej = os.path.join(entry, "entry.json")
+        Path(ej).write_text(json.dumps(dict(json.loads(Path(ej).read_text()), lifted=True, bytes=0)))
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        self.assertEqual(self.M.purge(self.cfg, sudo=True)["purged"], [])
+        self.cfg.purge_cap = 1                                          # bytes from the payload
+        rep = self.M.purge(self.cfg, sudo=True, lift_entries=[entry])
+        self.assertEqual((rep["purged"], bool(rep["stopped"])), ([], True))
+        self.cfg.purge_cap = 200 * self.M.GIB
+        self.assertEqual(self.M.purge(self.cfg, sudo=True, lift_entries=[entry])["purged"], [entry])
+
+    def test_R22_a_folder_planted_in_the_trash_is_never_purged(self):
+        # V4-R22; naive: an entry.json and an 'apply' line in the custody log make any folder
+        # under the trash purgeable
+        planted = os.path.join(self.cfg.trash, "2026-12-01", "abcdef012345-planted")
+        make(os.path.join(planted, "payload"))
+        Path(planted, "entry.json").write_text(json.dumps(
+            {"plan": "x" * 64, "applied": time.time(), "origin": "/nowhere", "location": "mac",
+             "class": "registered", "manifest": "", "entries": {}, "is_file": False, "bytes": 1,
+             "targets": [], "remaining": [], "keeper": None, "lifted": False}))
+        self.M.log(self.cfg, "apply", trash=planted)
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        rep = self.M.purge(self.cfg)
+        self.assertEqual(rep["purged"], [])
+        self.assertTrue(os.path.exists(os.path.join(planted, "payload", "a.txt")))
+
+    # ---- 12-08, AAA-00 step 2: every block names its way out
+
+    def test_named_sudo_purge_clears_an_entry_the_tool_cannot_place(self):
+        # V3b section 3; naive (round 2, step 2): a named, typed purge removed whatever the entry
+        # held, without showing its bytes or checking them against the register
+        day = os.path.join(self.cfg.trash, "2026-12-07")
+        wikidrop = make(os.path.join(day, "wikidrop"), {"pageviews.tsv": b"titles\n", "SUMS": b"s\n"})
+        laptop = make(os.path.join(day, "laptop-awesome-chatterjee"), {"t115/store.bin": b"t\n"})
+        holds = make(os.path.join(day, "holds-a-live-row"))           # a live row's only copy
+        self.row("proj/inside", "drive", holds)
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        rep = self.M.purge(self.cfg, sudo=True)                       # not named: all stay
+        self.assertEqual(rep["purged"], [])
+        self.assertTrue(any("sudo custody.py purge" in why for _, why in rep["skipped"]), rep)
+        self.typed = "wrong"
+        self.assertEqual(self.M.purge(self.cfg, sudo=True, lift_entries=[wikidrop])["purged"], [])
+        prompts = []
+        self.cfg.tty = lambda q: (prompts.append(q), os.path.basename(q.splitlines()[0]))[1]
+        rep = self.M.purge(self.cfg, sudo=True, lift_entries=[wikidrop, laptop, holds])
+        self.assertEqual(sorted(rep["purged"]), sorted([wikidrop, laptop]))
+        self.assertTrue(os.path.exists(os.path.join(holds, "a.txt")))  # never, named or not
+        self.assertTrue(all("manifest" in q and "register rows" in q for q in prompts), prompts)
+
+    def test_lease_extend_keeps_an_extended_job_temporary(self):
+        # naive (before): extending meant rewriting the lease, which makes the job look planted
+        root = self.scratch_root()
+        job = make(os.path.join(root, "long"), backdate=False)
+        Path(job, self.M.LEASE_FILE).write_text(json.dumps(
+            {"owner": "x", "created": time.time(), "expires": time.time() + DAY}))
+        self.M.lease_extend(self.cfg, job, 2)
+        self.cfg.now = lambda: time.time() + 2 * DAY
+        self.assertBlocks(self.plan(job), "runs until")
+        self.cfg.now = lambda: time.time() + 4 * DAY
+        self.assertOK(self.plan(job))
+        old = make(os.path.join(root, "rewritten"))                   # files older than its lease
+        Path(old, self.M.LEASE_FILE).write_text(json.dumps(
+            {"owner": "x", "created": time.time(), "expires": time.time()}))
+        self.assertBlocks(self.plan(old), "custody.py lease-extend")
+        with self.assertRaises(self.M.Refused):                       # V3b: nothing extended
+            self.M.lease_extend(self.cfg, old, 2)
+
+    def test_import_tested_accepts_todays_tested_rows_in_one_sudo_run(self):
+        # 12-08, AAA-00 (e); naive (before): free-text 'tested' rows stay unknown until each
+        # dataset's recipe is run, or a hand-typed list is believed without sudo or a check
+        with self.assertRaises(self.M.Refused) as cm:                # held (V3b question 3)
+            self.M.import_tested(self.cfg, os.devnull, sudo=True)
+        self.assertIn("held", str(cm.exception))
+        self.addCleanup(setattr, self.M, "IMPORT_TESTED", self.M.IMPORT_TESTED)
+        self.M.IMPORT_TESTED = True
+        m = self.mac("imp")
+        self.row("proj/imp", "mac", m, evidence=False)
+        self.row("proj/imp", "drive", self.drv("imp"), evidence=False)
+        self.assertBlocks(self.plan(m), "irreplaceable")
+        lst = os.path.join(self.tmp, "tested.tsv")
+        Path(lst).write_text(self.M.tested_list(self.cfg))
+        sha = hashlib.sha256(Path(lst).read_bytes()).hexdigest()
+        self.typed = sha[:12]                                           # only sudo is missing
+        with self.assertRaises(self.M.Refused):
+            self.M.import_tested(self.cfg, lst, sudo=False)
+        self.assertFalse(any(e.get("imported") for e in self.M.read_log(self.cfg)))
+        self.typed = "0" * 12
+        with self.assertRaises(self.M.Refused):
+            self.M.import_tested(self.cfg, lst, sudo=True)
+        bad = os.path.join(self.tmp, "tampered.tsv")
+        Path(bad).write_text("proj/imp\t" + "e" * 64 + "\n")
+        self.typed = hashlib.sha256(Path(bad).read_bytes()).hexdigest()[:12]
+        with self.assertRaises(self.M.Refused):
+            self.M.import_tested(self.cfg, bad, sudo=True)
+        self.assertFalse(any(e.get("imported") for e in self.M.read_log(self.cfg)))   # nothing
+        self.typed = sha[:12]
+        self.M.import_tested(self.cfg, lst, sudo=True)
+        self.assertOK(self.plan(m))
+        self.assertEqual(self.M.tested_list(self.cfg), "")              # nothing left to import
+
+    # ---- V3b, released by AAA-00 (12-08)
+
+    def test_R1a_a_stale_remote_receipt_is_not_counted_and_blocks_only_via_the_minimum(self):
+        # V3b R1(a); naive: a stale hague row blocks every retire of the dataset's other copies
+        m = self.mac("r1a")
+        self.row("proj/r1a", "mac", m)
+        self.row("proj/r1a", "drive", self.drv("r1a"))
+        self.row("proj/r1a", "hague", "/srv/r1a", sha256_manifest=self.rows[0]["sha256_manifest"],
+                 verified_at="2026-01-01")
+        p = self.plan(m)
+        self.assertOK(p)
+        self.assertTrue(any("not counted" in n for n in p["notes"]), p["notes"])
+
+    def test_R6_retire_never_clears_a_flag_on_a_scratch_job(self):
+        # V3b R6; naive: gate_temporary has no flag check, apply clears uchg and removes
+        root = self.scratch_root()
+        job = make(os.path.join(root, "flagged-job"), backdate=False)
+        Path(job, self.M.LEASE_FILE).write_text(json.dumps(
+            {"owner": "x", "created": time.time(), "expires": time.time() - 1}))
+        self.seal(os.path.join(job, "sub"))
+        self.assertBlocks(self.plan(job), "protection flag")
+
+    def test_R7_keep_release_removes_exactly_one_KEEP_file(self):
+        # V3b R7; naive (before): no command; once the hook blocks, a KEEP lease is a dead end
+        m = self.mac("r7")
+        self.row("proj/r7", "mac", m)
+        self.row("proj/r7", "drive", self.drv("r7"))
+        Path(m, "KEEP").write_text("set by XDR-00 2026-12-08\n")
+        self.assertBlocks(self.plan(m), "KEEP lease")
+        with self.assertRaises(self.M.Refused) as cm:
+            self.M.keep_release(self.cfg, os.path.join(m, "a.txt"))
+        self.assertIn("only a file named", str(cm.exception))
+        os.symlink(os.path.join(m, "a.txt"), os.path.join(m, "sub", "KEEP"))
+        with self.assertRaises(self.M.Refused):
+            self.M.keep_release(self.cfg, os.path.join(m, "sub", "KEEP"))
+        os.unlink(os.path.join(m, "sub", "KEEP"))
+        self.M.keep_release(self.cfg, os.path.join(m, "KEEP"))
+        self.assertTrue(os.path.exists(os.path.join(m, "a.txt")))
+        self.assertNotIn("KEEP", os.listdir(m))
+
+    def test_R9_purge_does_not_need_an_apply_line_in_the_log(self):
+        # V3b R9; naive: an entry with no 'apply' in the agent-writable log is never purged
+        # (D45 pull-first entries); and the cap message names no way out
+        m, d = self.mac("r9"), self.drv("r9")
+        self.row("proj/r9", "mac", m)
+        self.row("proj/r9", "drive", d)
+        digest, plan = self.M.retire(self.cfg, m)
+        entry = self.M.apply(self.cfg, digest)
+        lp = os.path.join(self.cfg.state, "custody-log.jsonl")
+        lines = [l for l in Path(lp).read_text().splitlines() if '"event": "apply"' not in l]
+        Path(lp).write_text("".join(l + "\n" for l in lines))
+        self.cfg.now = lambda: time.time() + 8 * DAY
+        self.cfg.purge_cap = 1
+        self.assertIn("by itself", self.M.purge(self.cfg)["stopped"])
+        self.cfg.purge_cap = 200 * self.M.GIB
+        self.assertEqual(self.M.purge(self.cfg)["purged"], [entry])
+
+    def recipe(self, name, body):
+        p = os.path.join(self.tmp, "recipes", name)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        Path(p).write_text("#!/bin/sh\nset -e\n" + body)
+        os.chmod(p, 0o755)
+        return p
+
+    def test_recipe_test_writes_a_tested_receipt_only_on_a_match(self):
+        # M3 ("tested recipe is a tool receipt"); naive: any recipe that exits 0 counts
+        self.scratch_root()
+        m = self.mac("rt")
+        self.row("proj/rt", "mac", m, rebuild="make.sh, not tested")
+        self.shadow()
+        bad = self.recipe("bad.sh", 'printf "other\\n" > "$1/a.txt"\n')
+        with self.assertRaises(self.M.Refused):
+            self.M.recipe_test(self.cfg, "proj/rt", bad)
+        self.assertFalse(os.path.isdir(self.cfg.inbox) and any(
+            "recipe-test" in n for n in os.listdir(self.cfg.inbox)))
+        good = self.recipe("good.sh", 'printf "alpha\\n" > "$1/a.txt"\nmkdir -p "$1/sub"\n'
+                                      'printf "beta\\n" > "$1/sub/b.txt"\n')
+        self.M.recipe_test(self.cfg, "proj/rt", good)
+        applied, refused, waiting = self.M.ingest(self.cfg)
+        self.assertEqual((len(applied), refused), (1, []))
+        rows = self.M.read_tsv(self.cfg.ingest_target)
+        self.assertEqual(self.M.tier(rows, self.cfg), "1c")
 
 
 # ============================================================== invocation
@@ -1043,7 +1502,7 @@ MUTANTS = [
     ("TestStep8.test_S8_05_an_unlisted_file_blocks",
      '        out.append("unlisted file: %s" % k)', "        pass"),
     ("TestStep8.test_S8_14_a_purge_whose_remaining_copy_went_bad_is_skipped",
-     "            why = purge_gate(cfg, rows, meta, sudo)", "            why = None"),
+     "            why = purge_gate(cfg, rows, meta, False, held, entry)", "            why = None"),
     ("TestStep8.test_S8_15_two_concurrent_plans_on_the_two_copies_of_one_dataset_one_succeeds",
      "        if key in retiring_paths:", "        if False:"),
     ("TestStep8.test_S8_16_tier_lowering_without_a_sealed_copy_needs_sudo_and_is_logged",
@@ -1063,7 +1522,7 @@ MUTANTS = [
     ("TestStep8.test_S8_24_restore_gives_back_bytes_equal_to_the_plans_hashes",
      "    if held != meta[\"entries\"]:", "    if False:"),
     ("TestStep8.test_S8_25_a_cache_with_the_min0_mark_may_lose_its_last_copy",
-     '    return 0 if min0(rows) and all(r["class"] == "cache" for r in rows) else 1',
+     '    return 0 if min0(rows, cfg) and all(r["class"] == "cache" for r in rows) else 1',
      "    return 0"),
     ("TestStep8.test_S8_25b_the_min0_mark_is_refused_when_a_recipe_input_is_not_a_kept_copy",
      "                if not in_rows:", "                if False:"),
@@ -1073,7 +1532,7 @@ MUTANTS = [
      '    if cfg.now() - plan["created"] >= PLAN_DAYS * DAY:\n        raise Refused("plan %s is older',
      '    if False:\n        raise Refused("plan %s is older'),
     ("TestStep8.test_S8_28_personal_data_is_refused_by_retire",
-     "    if pii:\n        raise Refused(\"personal data is not retired", "    if False:\n        raise Refused(\"personal data is not retired"),
+     "    if pii:\n        raise Refused(\"personal data has no tool", "    if False:\n        raise Refused(\"personal data has no tool"),
     ("TestStep8.test_S8_apply_refuses_when_a_listed_fact_changed",
      "        if facts_digest(now_plan) != facts_digest(old_facts):", "        if False:"),
     ("TestStep8.test_S8_irreplaceable_happy_path_needs_a_sealed_remaining_copy",
@@ -1087,17 +1546,16 @@ MUTANTS = [
      '    if row["location"] == "toolforge":     # scratch space only',
      '    if row["location"] == "toolforge" and row["keep_register"] != "yes":     # scratch space only'),
     ("TestFixRound.test_B1_copy_and_pull_receipts_pass_the_byte_check",
-     'TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "copy"), ("hague_pull.py", "run")}',
-     'TOOL_VERBS = {("custody.py", "verify")}'),
+     'TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "copy"), ("custody.py", "scrub"),\n              ("hague_pull.py", "run")}',
+     'TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "scrub"),\n              ("hague_pull.py", "zzz")}'),
     ("TestFixRound.test_B2a_a_receipt_from_the_future_is_refused",
      '    if float(rc.get("epoch", 0)) > cfg.now() + FUTURE_SLACK:', "    if False:"),
     ("TestFixRound.test_B2b_a_remote_receipt_counts_only_from_custody_verify",
      '        return (tool, verb) == ("custody.py", "verify")', "        pass"),
     ("TestFixRound.test_B2c_a_remote_receipt_alone_never_frees_the_last_local_copy",
-     '        elif loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL]:', "        elif False:"),
+     '    return ("%s: every remaining copy is remote', '    return None and ("%s: every remaining copy is remote'),
     ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",   # the old gate
-     '        if loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL] and rechecked:',
-     "        if False:"),
+     '    if rechecked:\n        for r, when in rechecked:', '    if False:\n        for r, when in rechecked:'),
     ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",
      '                    and c.get("manifest") == want', "                    and True"),
     ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",
@@ -1106,12 +1564,111 @@ MUTANTS = [
     ("TestFixRound.test_F3_a_fresh_matching_recheck_lets_a_remote_copy_stand_in",
      "                    and -FUTURE_SLACK <= cfg.now() - epoch < RECHECK_SECONDS):",
      "                    and cfg.now() - epoch < RECHECK_SECONDS):"),
+    ("TestStep8.test_S8_temporary_needs_an_expired_lease_whoever_asks",
+     '    if now < lease["expires"]:          # no session name or env var lifts it (A12, V4-A9)',
+     '    if now < lease["expires"] and lease["owner"] != cfg.session:'),
+    ("TestFixRound2.test_A1_the_reaper_never_works_through_a_symlinked_scratch_root",
+     "                check_reaper_root(cfg, root)\n            except", "            except"),
+    ("TestFixRound2.test_A1_the_reaper_never_removes_flagged_data",
+     "                flagged = any_flag(job, REAPER_FLAGS | cfg.seal_flag)", "                flagged = False"),
+    ("TestFixRound2.test_A1_the_reaper_never_removes_flagged_data",     # c19b6a1: clears, removes
+     [("                flagged = any_flag(job, REAPER_FLAGS | cfg.seal_flag)", "                flagged = False"),
+      ("                        remove_unflagged(job, identity(job))", "                        clear_and_remove(job)")]),
+    ("TestFixRound2.test_A1b_the_reaper_never_reaps_a_folder_with_a_lease_planted_later",
+     "                old = older_than_lease(job)\n                if old:\n                    report",
+     "                old = None\n                if old:\n                    report"),
+    ("TestFixRound2.test_A1b_the_reaper_never_reaps_a_folder_with_a_lease_planted_later",
+     '    created = max(lease["created"], os.lstat(lp).st_ctime) - SLACK',
+     '    created = lease["created"] - SLACK'),
+    ("TestFixRound2.test_A4_purge_keeps_the_F3_rule",
+     '        msg = remote_only(cfg, ds, meta.get("location") or "mac", good, notes)',
+     "        msg = None"),
+    ("TestFixRound2.test_A6_a_trash_entry_is_never_a_keeper",
+     "    if in_trash(cfg, keeper):\n        raise Refused(", "    if False:\n        raise Refused("),
+    ("TestFixRound2.test_A7_a_backdated_copy_is_young_until_24_h_after_its_first_hash",
+     "    if manifest:\n        first = first_hashed(cfg, path, manifest)",
+     "    if False:\n        first = first_hashed(cfg, path, manifest)"),
+    ("TestFixRound2.test_A8_a_keeper_must_be_a_kept_copy",
+     "    if not kept:\n        raise Refused(", "    if False:\n        raise Refused("),
+    ("TestFixRound2.test_R18_a_parent_swapped_for_a_symlink_after_the_gate_removes_nothing",
+     [("    ident = identity(path) if ident is None else ident\n    pfd = open_dir_nofollow(os.path.dirname(path))",
+       "    ident = identity(path) if ident is None else ident\n    pfd = os.open(os.path.dirname(path), os.O_RDONLY)"),
+      ("        if (st.st_dev, st.st_ino) != tuple(ident):\n            raise Refused(\"%s is not the object the gate",
+       "        if False:\n            raise Refused(\"%s is not the object the gate"),
+      ("        set_flags(path, stat.UF_IMMUTABLE, False)\n        _remove_at(pfd, name)",
+       "        set_flags(path, stat.UF_IMMUTABLE, False)\n        shutil.rmtree(path)")]),
+    ("TestFixRound2.test_scrub_rehashes_sealed_first_and_its_receipts_are_ingested",
+     "            due.append((not sealed, float(state.get(key, 0)), key, r))",
+     "            due.append((sealed, float(state.get(key, 0)), key, r))"),
+    ("TestFixRound2.test_scrub_rehashes_sealed_first_and_its_receipts_are_ingested",
+     'TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "copy"), ("custody.py", "scrub"),',
+     'TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "copy"),'),
+    ("TestFixRound2.test_scrub_lists_rewritten_apart_from_damaged",
+     '            kind = "rewritten" if newest_mtime(path) > checked_epoch(r) else "damaged"',
+     '            kind = "damaged"'),
+    ("TestFixRound2.test_recipe_test_writes_a_tested_receipt_only_on_a_match",
+     "    ok = sha in wants", "    ok = True"),
+    ("TestFixRound2.test_A5_register_free_text_never_lowers_protection",
+     '    return "1c" if recipe_tested(cfg, ds_rows) else "unknown"',
+     '    return "1c" if recipe_tested(cfg, ds_rows) or any(tested_recipe(r["rebuild"]) for r in ds_rows) else "unknown"'),
+    ("TestFixRound2.test_A5_register_free_text_never_lowers_protection",
+     '    return bool({r["dataset_id"] for r in ds_rows} & evidence(cfg)["min0"])', "    return True"),
+    ("TestFixRound2.test_A5_a_typed_keep_lifted_lifts_nothing",
+     '    if KEEP_LIFT.search(note) and (cfg is None or r["dataset_id"] not in evidence(cfg)["keep_lifted"]):',
+     "    if False:"),
+    ("TestFixRound2.test_A3_an_agent_written_recheck_line_lifts_nothing",
+     '    if not want or not root_written(cfg, p):', "    if not want or not os.path.exists(p):"),
+    ("TestFixRound2.test_A2_purge_re_derives_what_a_forged_entry_json_hides",
+     [('    ds_ids |= {r["dataset_id"] for r in rows if manifest_hash(r) == sha',
+       '    ds_ids |= {r["dataset_id"] for r in [] if manifest_hash(r) == sha'),
+      ('    if meta.get("class") == "duplicate" or not ds_ids:',
+       '    if not ds_ids:\n        return None\n    if meta.get("class") == "duplicate":')]),
+    ("TestFixRound2.test_A2_sudo_lifts_the_minimum_only_for_named_entries",
+     "            elif why and named:",
+     '            elif why and (named or (sudo and meta.get("lifted"))):'),
+    ("TestFixRound2.test_A2_sudo_lifts_the_minimum_only_for_named_entries",
+     '            meta = dict(meta, bytes=size, plan=meta.get("plan"))', '            meta = dict(meta, plan=meta.get("plan"))'),
+    ("TestFixRound2.test_R22_a_folder_planted_in_the_trash_is_never_purged",
+     '    if meta.get("class") == "duplicate" or not ds_ids:',
+     '    if not ds_ids:\n        return None\n    if meta.get("class") == "duplicate":'),
+    ("TestFixRound2.test_named_sudo_purge_clears_an_entry_the_tool_cannot_place",
+     "            if why == UNPLACED and named:", "            if False:"),
+    ("TestFixRound2.test_named_sudo_purge_clears_an_entry_the_tool_cannot_place",
+     "    if inside:\n        sudo = False", "    pass"),
+    ("TestFixRound2.test_named_sudo_purge_clears_an_entry_the_tool_cannot_place",
+     "                typed = cfg.tty(unplaced_prompt(cfg, rows, entry, held, size))",
+     "                typed = cfg.tty(entry)"),
+    ("TestFixRound2.test_R1a_a_stale_remote_receipt_is_not_counted_and_blocks_only_via_the_minimum",
+     '                notes.append("remote copy %s:%s: receipt is %d days old, not counted',
+     '                blocks.append("remote copy %s:%s: receipt is %d days old, not counted'),
+    ("TestFixRound2.test_R6_retire_never_clears_a_flag_on_a_scratch_job",
+     "    if any_flag(path, REAPER_FLAGS | cfg.seal_flag):", "    if False:"),
+    ("TestFixRound2.test_R7_keep_release_removes_exactly_one_KEEP_file",
+     "    if os.path.basename(path) != KEEP_LEASE:", "    if False:"),
+    ("TestFixRound2.test_R7_keep_release_removes_exactly_one_KEEP_file",
+     "    if not stat.S_ISREG(st.st_mode):", "    if False:"),
+    ("TestFixRound2.test_R9_purge_does_not_need_an_apply_line_in_the_log",
+     "            applied = applied_at(cfg, entry)     # the custody log can only delay (R9)",
+     "            applied = applied_at(cfg, entry)\n            if applied is None:\n                continue"),
+    ("TestFixRound2.test_lease_extend_keeps_an_extended_job_temporary",
+     "    old = older_than_lease(job)\n    if old:\n        raise Refused(\"%s is older than the job's lease",
+     "    old = None\n    if old:\n        raise Refused(\"%s is older than the job's lease"),
+    ("TestFixRound2.test_lease_extend_keeps_an_extended_job_temporary",
+     '                lease["expires"] = max(lease["expires"], float(json.load(f)["expires"]))',
+     "                pass"),
+    ("TestFixRound2.test_import_tested_accepts_todays_tested_rows_in_one_sudo_run",
+     '    if (typed or "").strip() != sha[:12]:\n        raise Refused("not confirmed; nothing imported")',
+     '    if False:\n        raise Refused("not confirmed; nothing imported")'),
+    ("TestFixRound2.test_import_tested_accepts_todays_tested_rows_in_one_sudo_run",
+     "        if man not in {manifest_hash(r) for r in rs}:", "        if False:"),
+    ("TestFixRound2.test_import_tested_accepts_todays_tested_rows_in_one_sudo_run",
+     '    if not sudo:\n        raise Refused("import-tested is', '    if False:\n        raise Refused("import-tested is'),
     ("TestFixRound.test_A10_a_removed_row_carries_the_full_plan_digest",
      '"removed by custody.py apply %s" % rc["plan"]', '"removed by custody.py apply %s" % rc["plan"][:12]'),
     ("TestFixRound.test_A19_a_young_copy_stays_young_when_the_copies_log_is_gone",
      "    if born is not None and cfg.now() - born < FRESH_SECONDS:", "    if False:"),
     ("TestFixRound.test_B4_restore_re_registers_and_re_flags",
-     '            if ds_ids and tier(ds_rows) in ("nr", "unknown"):        # M1b, V1-B4',
+     '            if ds_ids and tier(ds_rows, cfg) in ("nr", "unknown"):   # M1b, V1-B4',
      "            if False:"),
     ("TestFixRound.test_B4_restore_re_registers_and_re_flags",
      '            if ds_ids:\n                write_receipt(cfg, {"kind": "restored"',
@@ -1120,14 +1677,14 @@ MUTANTS = [
      "        try:\n            rename_flagged(path, payload)",
      "        try:\n            set_flags(path, stat.UF_IMMUTABLE, False)\n            os.rename(path, payload)"),
     ("TestFixRound.test_B6_purge_needs_class_cache_for_the_min0_mark",
-     '    return 0 if min0(rows) and all(r["class"] == "cache" for r in rows) else 1',
-     "    return 0 if min0(rows) else 1"),
+     '    return 0 if min0(rows, cfg) and all(r["class"] == "cache" for r in rows) else 1',
+     "    return 0 if min0(rows, cfg) else 1"),
     ("TestFixRound.test_B7_copy_never_creates_folders_through_a_symlink",
      '        raise Refused("%s is or passes through a symlink, or is not a folder; nothing created" % a)',
      "        pass"),
     ("TestFixRound.test_B8_a_touched_entry_json_does_not_shorten_the_undo",
-     '            age = cfg.now() - max(applied, float(meta.get("applied") or 0),',
-     '            age = cfg.now() - min(applied, float(meta.get("applied") or 0),'),
+     '            age = cfg.now() - max([applied or 0, float(meta.get("applied") or 0)] + [',
+     '            age = cfg.now() - min([os.lstat(os.path.join(entry, "entry.json")).st_mtime] + ['),
     ("TestStep8.test_S8_remote_copies_count_only_on_a_receipt_under_7_days",
      "            if age >= REMOTE_FRESH_DAYS:", "            if False:"),
 ]
@@ -1177,13 +1734,12 @@ class MutantControls(unittest.TestCase):
             "TestStep5.test_S5_verify_refuses_an_in_progress_folder",
             "TestStep5.test_S5_verify_on_the_drive_needs_the_right_uuid",
             "TestStep8.test_S8_duplicate_keeper_inside_target_temporary_or_in_a_worktree_is_refused",
-            "TestStep8.test_S8_temporary_needs_the_callers_lease_or_an_expired_one",
             "TestStep8.test_S8_purge_removes_an_old_entry_whose_copies_are_good",
             "TestStep8.test_S8_tier_lowering_with_a_sealed_copy_is_the_directors",
             "TestStep8.test_S8_22_selftest_holds_the_root_checks_and_skips_them_as_a_user",
         }
         missing = []
-        for cls in (TestStep5, TestStep8, TestFixRound):
+        for cls in (TestStep5, TestStep8, TestFixRound, TestFixRound2):
             for name in dir(cls):
                 tid = "%s.%s" % (cls.__name__, name)
                 if name.startswith("test_") and tid not in covered and tid not in exempt:

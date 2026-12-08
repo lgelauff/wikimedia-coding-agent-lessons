@@ -16,8 +16,22 @@ Usage:
   custody.py cancel DIGEST          drop a plan
   custody.py trash                  list trash entries with age and bytes
   custody.py restore ENTRY          put a trash entry back, checked against the plan's hashes
-  custody.py purge                  remove trash entries older than 7 days; re-runs the gate
+  custody.py purge [ENTRY ...]      remove trash entries older than 7 days; re-runs the gate.
+                                    Under sudo, named entries may go below the minimum
+  custody.py keep-lift DATASET      log that the setter lifts the dataset's KEEP mark (D42)
+  custody.py keep-release PATH      remove one KEEP lease file (the director's; logged)
+  custody.py import-tested --list FILE
+                                    write the one-time list of rows whose recipe says 'tested'
+  sudo custody.py import-tested FILE
+                                    accept that list once (its sha256 is shown and typed back)
+  custody.py lease-extend JOB DAYS  extend a scratch job's lease (at most 30 days a time)
+                                    without rewriting the lease file
   custody.py reaper                 list expired scratch leases; remove what stayed listed 48 h
+  custody.py scrub                  re-hash Mac and drive rows, sealed first, each at least every
+                                    30 days; receipts for matches, mismatches listed (M9, D27)
+  custody.py recipe-test DATASET RECIPE
+                                    run RECIPE OUTPUT_DIR in a scratch job; a match with the
+                                    registered manifest writes a 'tested' receipt (M3)
   custody.py tier DATASET CLASS [--min0 --inputs ID,ID]
                                     the only way to change a tier; logged, applied by ingest
   custody.py selftest               the tool's own checks; the root-only part runs under sudo
@@ -66,9 +80,13 @@ REMOTE_FRESH_DAYS = 7          # M3 item 6: remote copies count on a receipt und
 PLAN_DAYS = 7                  # M2: plans expire after 7 days
 TRASH_DAYS = 7                 # M2: purge after 7 days
 REAPER_SECONDS = 48 * 3600     # M9: remove only what stayed listed 48 h
+REAPER_FLAGS = stat.UF_IMMUTABLE | stat.SF_IMMUTABLE | stat.UF_APPEND | stat.SF_APPEND
+SCRUB_DAYS = 30                # M9, D27: every Mac and drive row re-hashed at least monthly
 SLACK = 2.0                    # seconds of clock slack for "created after the lease"
 APPLY_ENABLED = False          # switch 1 of the swap (Annex C): retire stays dry-run only
 LEASE_FILE = ".custody-lease"
+LEASE_EXT = ".custody-lease-ext"      # written only by lease-extend; can only delay removal
+LEASE_MAX_EXTEND = 30 * 86400
 ROOT_MARKER = ".custody-scratch-root"
 IN_PROGRESS = "_in-progress"
 KEEP_LEASE = "KEEP"
@@ -76,7 +94,8 @@ MIN0 = re.compile(r"(?:^|\|)\s*min-copies:0\b")
 # A receipt's command counts as a byte check by its verb, never by a word inside a path (V1-A18).
 BYTE_TOOLS = {"sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "shasum", "md5",
               "md5sum", "b3sum", "cmp", "diff"}
-TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "copy"), ("hague_pull.py", "run")}
+TOOL_VERBS = {("custody.py", "verify"), ("custody.py", "copy"), ("custody.py", "scrub"),
+              ("hague_pull.py", "run")}
 FUTURE_SLACK = 300             # a receipt from the future is refused (V1-B2)
 RECHECK_SECONDS = DAY          # F3: a remote copy frees the last local copy on a recheck < 24 h old
 HEX64 = re.compile(r"\b[0-9a-f]{64}\b")
@@ -113,6 +132,10 @@ class Cfg:
         self.manifests = os.path.join(notes, "manifests-custody")
         self.cards = os.path.join(notes, "cards")
         self.state = os.path.join(notes, "custody")
+        # Records the gate and purge trust (Lodewijk, 12-08, V4 Q2): written only by the root-owned
+        # tool running as root; a file here counts only when root owns it and its folder.
+        self.root_state = os.path.join(self.state, "root")
+        self.root_uid = 0
         self.drive = "/Volumes/Research"
         self.drive_uuid = VOLUME_UUID
         self.scratch_volume = None        # S3 does not exist yet; set when it is created
@@ -125,6 +148,8 @@ class Cfg:
         self.drive_floor = 100 * GIB
         self.mac_floor = 10 * GIB
         self.purge_cap = 200 * GIB
+        self.scrub_budget = 500 * GIB     # bytes re-hashed per scrub run; sealed rows go first
+        self.recipe_runner = run_recipe
         self.apply_enabled = APPLY_ENABLED
         self.uuid_reader = diskutil_uuid
         self.internal = INTERNAL
@@ -466,6 +491,17 @@ def set_flags(top, flag, on):
             os.chflags(p, new, follow_symlinks=False)
 
 
+def any_flag(top, flag):
+    """Does TOP or anything under it carry FLAG? Never follows a symlink."""
+    if has_flag(top, flag):
+        return True
+    if os.path.isdir(top) and not os.path.islink(top):
+        for d, dirs, files in os.walk(top, followlinks=False):
+            if any(has_flag(os.path.join(d, n), flag) for n in dirs + files):
+                return True
+    return False
+
+
 def has_flag(top, flag):
     try:
         return bool(os.lstat(top).st_flags & flag)
@@ -566,25 +602,68 @@ def tested_recipe(text):
     return bool(TESTED_RECIPE.search(text or "")) and not UNTESTED.search(text or "")
 
 
-def tier(ds_rows):
-    """'nr' (irreplaceable: 2 copies, 1 sealed), '1c' (rebuildable) or 'unknown' (as nr)."""
+def evidence(cfg):
+    """What the tool itself logged that may lower protection (Lodewijk, 12-08, V4 Q1): the
+    register can make data safer by itself, never less safe. {'recipe': {ds: {manifest}},
+    'min0': {ds}, 'keep_lifted': {ds}}. Cached per log size and time."""
+    p = os.path.join(cfg.state, "custody-log.jsonl")
+    try:
+        st = os.stat(p)
+        key = (p, st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = (p, None, None)
+    if _EVIDENCE.get("key") == key:
+        return _EVIDENCE["value"]
+    ev = {"recipe": {}, "min0": set(), "keep_lifted": set()}
+    for e in read_log(cfg):
+        if e.get("event") == "recipe-test" and e.get("ok") is True and e.get("manifest"):
+            ev["recipe"].setdefault(e.get("dataset"), set()).add(e["manifest"])
+        elif e.get("event") == "tier" and e.get("min0") is True and e.get("sudo") is True:
+            ev["min0"].add(e.get("dataset_id"))
+        elif e.get("event") == "keep-lifted":
+            ev["keep_lifted"].add(e.get("dataset"))
+    _EVIDENCE.update(key=key, value=ev)
+    return ev
+
+
+_EVIDENCE = {}
+
+
+def recipe_tested(cfg, ds_rows):
+    """A 'tested recipe' is a recipe-test the tool logged for the dataset whose output matched
+    one of its current manifests; the rebuild column's free text alone is not (V4-A5)."""
+    if cfg is None:
+        return False
+    ev = evidence(cfg)["recipe"]
+    for ds in {r["dataset_id"] for r in ds_rows}:
+        if ev.get(ds, set()) & {manifest_hash(r) for r in ds_rows if r["dataset_id"] == ds}:
+            return True
+    return False
+
+
+def tier(ds_rows, cfg=None):
+    """'nr' (irreplaceable: 2 copies, 1 sealed), '1c' (rebuildable) or 'unknown' (as nr).
+    Rebuildable needs a logged recipe-test; without cfg there is no evidence: never '1c'."""
     classes = {r["class"] for r in ds_rows}
     if classes & NEEDS_TWO:
         return "nr"
-    return "1c" if any(tested_recipe(r["rebuild"]) for r in ds_rows) else "unknown"
+    return "1c" if recipe_tested(cfg, ds_rows) else "unknown"
 
 
-def min0(ds_rows):
-    return any(MIN0.search(r["note"]) for r in ds_rows)
+def min0(ds_rows, cfg=None):
+    """The min-copies:0 mark counts only with a 'tier' log entry of Lodewijk's sudo run (V4-A5)."""
+    if cfg is None or not any(MIN0.search(r["note"]) for r in ds_rows):
+        return False
+    return bool({r["dataset_id"] for r in ds_rows} & evidence(cfg)["min0"])
 
 
-def minimum_for(ds_rows):
+def minimum_for(ds_rows, cfg=None):
     """Counting copies a dataset must keep: 2 for irreplaceable (and unknown), else 1; 0 only for
     a cache whose every row is class cache and carries the min-copies:0 mark (D31; V1-B6)."""
     rows = live(ds_rows) or ds_rows
-    if tier(rows) in ("nr", "unknown"):
+    if tier(rows, cfg) in ("nr", "unknown"):
         return 2
-    return 0 if min0(rows) and all(r["class"] == "cache" for r in rows) else 1
+    return 0 if min0(rows, cfg) and all(r["class"] == "cache" for r in rows) else 1
 
 
 def byte_check_command(command, remote=False):
@@ -624,11 +703,14 @@ def counts(row):
     return True
 
 
-def keep_marks(r, today=None):
-    """Why the row's note keeps it (E1728, D42), or None. Same rule as data_locations_check."""
+def keep_marks(r, today=None, cfg=None):
+    """Why the row's note keeps it (E1728, D42), or None. Same rule as data_locations_check, plus:
+    a KEEP-LIFTED text counts only with a 'keep-lifted' entry the tool logged (V4-A5)."""
     note = unicodedata.normalize("NFKC", r["note"])
     if KEEP_MARK.search(note):
         return "KEEP mark in the row's note"
+    if KEEP_LIFT.search(note) and (cfg is None or r["dataset_id"] not in evidence(cfg)["keep_lifted"]):
+        return "KEEP-LIFTED text without a 'custody.py keep-lift' entry in the custody log (D42)"
     for m in KEEP_LIFT.finditer(note):
         if not m.group(1):
             return "KEEP-LIFTED without 'YYYY-MM-DD by <lifter> (set by <setter>)'"
@@ -749,7 +831,7 @@ def verify(cfg, path):
     previous = sorted({manifest_hash(r) for r in at if manifest_hash(r)})
     changed = bool(previous) and sha not in previous
     flagged = False
-    if at and tier(ds_rows) in ("nr", "unknown") and not changed:
+    if at and tier(ds_rows, cfg) in ("nr", "unknown") and not changed:
         set_flags(path, stat.UF_IMMUTABLE, True)
         flagged = True
     vol_uuid = cfg.drive_uuid if loc == "drive" else ""
@@ -849,7 +931,7 @@ def apply_receipt(cfg, rows, rc):
         if ids and ids != {r["dataset_id"] for r in match}:
             return "refused", "receipt names other datasets than the register row"
         ds_rows = [r for r in live(rows) if r["dataset_id"] in {m["dataset_id"] for m in match}]
-        if rc.get("changed") and tier(ds_rows) in ("nr", "unknown"):
+        if rc.get("changed") and tier(ds_rows, cfg) in ("nr", "unknown"):
             return "refused", "irreplaceable copy changed since its row; the director decides"
         for r in match:
             r["bytes"] = str(rc["bytes"])
@@ -888,6 +970,22 @@ def apply_receipt(cfg, rows, rc):
             r["verified_at"] = rc["time"][:10]
             r["verified_how"] = "custody.py restore: sha256 manifest, %s files" % rc["files"]
             r["note"] = r["note"] + " | restored by custody.py restore %s" % rc["plan"]
+            r["updated_at"] = rc["time"][:16]
+            r["updated_by"] = "custody.py ingest"
+        return "applied", ""
+    if kind == "recipe-test":
+        argv = shlex.split(rc.get("command", ""))
+        if [os.path.basename(a) for a in argv[:2]] != ["custody.py", "recipe-test"]:
+            return "refused", "a recipe-test receipt comes only from custody.py recipe-test"
+        ids = rc.get("dataset_ids") or []
+        match = [r for r in live(rows) if r["dataset_id"] in ids]
+        if len(ids) != 1 or not match:
+            return "refused", "no live rows for %s" % ids
+        if rc.get("manifest_sha256") not in {manifest_hash(r) for r in match if r["location"] in LOCAL}:
+            return "refused", "the dataset's registered manifest changed since the recipe test"
+        for r in match:
+            r["rebuild"] = "%s; tested %s by custody.py recipe-test (recipe sha256 %s)" % (
+                rc["recipe"], rc["time"][:10], rc["recipe_sha256"][:16])
             r["updated_at"] = rc["time"][:16]
             r["updated_by"] = "custody.py ingest"
         return "applied", ""
@@ -990,8 +1088,11 @@ def copy(cfg, src, dest):
     return sha
 
 
-def young_copy(cfg, path):
-    """A copy made in this run or less than 24 h ago does not count (D27, step 5)."""
+def young_copy(cfg, path, manifest=None):
+    """A copy made in this run or less than 24 h ago does not count (D27, step 5). Its age is the
+    earliest of: this run, its birth time, the copies log, and the first time a custody tool
+    hashed these bytes at this path (V4-A7: a backdated mtime moves the birth time, not the
+    custody log)."""
     path = os.path.normpath(path)
     if path in RUN_COPIES:
         return "made in this run"
@@ -1011,7 +1112,31 @@ def young_copy(cfg, path):
                     continue
                 if os.path.normpath(c.get("path", "")) == path and cfg.now() - c["epoch"] < FRESH_SECONDS:
                     return "copied %s, less than 24 h ago" % c["time"]
+    if manifest:
+        first = first_hashed(cfg, path, manifest)
+        if first is not None and cfg.now() - first < FRESH_SECONDS:
+            return "first hashed by a custody tool %s, less than 24 h ago" % time.strftime(
+                "%Y-%m-%d %H:%M", time.localtime(first))
     return None
+
+
+def first_hashed(cfg, path, manifest):
+    """Epoch of the first custody log event that hashed these bytes at this path, or None."""
+    first = None
+    for e in read_log(cfg):
+        if e.get("manifest") != manifest:
+            continue
+        p = e.get("path") if e.get("event") == "verify" else e.get("dest") \
+            if e.get("event") in ("copy", "pull") else None
+        if p and os.path.normpath(p) == path:
+            t = float(e.get("epoch") or 0)
+            first = t if first is None else min(first, t)
+    return first
+
+
+def in_trash(cfg, path):
+    return bool(cfg.trash) and (under(path, cfg.trash) or
+                                ".custody-trash" in os.path.normpath(path).split(os.sep))
 
 
 # ---------------------------------------------------------------- the gate (M3)
@@ -1022,8 +1147,8 @@ def remote_rechecked(cfg, r):
     list hashed to the row's manifest: the bytes were checked, not a receipt's claim about them.
     Returns the recheck's time, or None."""
     want = manifest_hash(r)
-    p = os.path.join(cfg.state, "rechecks.jsonl")
-    if not want or not os.path.exists(p):
+    p = os.path.join(cfg.root_state, "rechecks.jsonl")
+    if not want or not root_written(cfg, p):
         return None
     found = None
     with open(p) as f:
@@ -1042,10 +1167,41 @@ def remote_rechecked(cfg, r):
     return found
 
 
+def root_written(cfg, path):
+    """Does root (cfg.root_uid) own PATH and its folder, neither writable by group or others?
+    A user cannot make a file that root owns (V4-A3, Lodewijk 12-08 Q2)."""
+    try:
+        for q in (os.path.dirname(path), path):
+            st = os.lstat(q)
+            if st.st_uid != cfg.root_uid or st.st_mode & 0o022 or stat.S_ISLNK(st.st_mode):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def stored_manifest_matches(cfg, want):
     """The recheck stored the full hash list; it must still hash to the row's manifest."""
     entries = load_manifest(cfg, want)
     return entries is not None and manifest_sha(entries) == want
+
+
+def remote_only(cfg, ds, loc, good, notes):
+    """F3 for the gate and the purge (V4-A4): when a local copy goes and every remaining copy is
+    remote, one of them must have been re-hashed by 'hague_pull.py recheck' in the last 24 h.
+    Returns the block message, or None."""
+    if loc not in LOCAL or not good or [r for r in good if r["location"] in LOCAL]:
+        return None
+    rechecked = [(r, remote_rechecked(cfg, r)) for r in good]
+    rechecked = [(r, when) for r, when in rechecked if when]
+    if rechecked:
+        for r, when in rechecked:
+            notes.append("%s:%s re-hashed over ssh by hague_pull.py recheck at %s (F3)"
+                         % (r["location"], r["path"], when))
+        return None
+    return ("%s: every remaining copy is remote and counts on a receipt alone; a remote "
+            "receipt never makes the last local copy retirable (V1-B2); run "
+            "'hague_pull.py recheck %s PATH' first (F3)" % (ds, ds))
 
 
 def remaining_copies(cfg, ds_rows, exclude, retiring_paths, notes):
@@ -1084,7 +1240,7 @@ def remaining_copies(cfg, ds_rows, exclude, retiring_paths, notes):
             if manifest_sha(entries) != want:
                 blocks.append("remaining copy %s:%s changed since its last check" % key)
                 continue
-            young = young_copy(cfg, r["path"])
+            young = young_copy(cfg, r["path"], want)
             if young:
                 notes.append("%s:%s %s; not counted" % (key[0], key[1], young))
                 continue
@@ -1094,8 +1250,8 @@ def remaining_copies(cfg, ds_rows, exclude, retiring_paths, notes):
                        datetime.strptime(r["verified_at"][:10], "%Y-%m-%d").date()).days
             except ValueError:
                 age = 9999
-            if age >= REMOTE_FRESH_DAYS:
-                blocks.append("remote copy %s:%s: receipt is %d days old; the custodian runs "
+            if age >= REMOTE_FRESH_DAYS:      # not counted; blocks only via the minimum (V3b R1a)
+                notes.append("remote copy %s:%s: receipt is %d days old, not counted; the custodian runs "
                               "'custody.py verify %s' on %s first" % (key + (age, r["path"], r["location"])))
                 continue
         if place(r) in seen:
@@ -1161,7 +1317,8 @@ def gate_registered(cfg, rows, plan, path, loc, targets, lift, sudo, retiring_pa
     ds_ids = sorted({r["dataset_id"] for r in targets})
     pii = personal(cfg, [r for r in live(rows) if r["dataset_id"] in ds_ids])
     if pii:
-        raise Refused("personal data is not retired by this tool (D43: Lodewijk's sudo run, "
+        raise Refused("personal data has no tool delete path; Lodewijk deletes it by hand under "
+                      "sudo (I2 page, V3b R9). Not retired by this tool (D43: Lodewijk's sudo run, "
                       "root-only trash, not built): %s" % pii)
     if sudo and loc == "drive":
         for r in targets:
@@ -1170,7 +1327,7 @@ def gate_registered(cfg, rows, plan, path, loc, targets, lift, sudo, retiring_pa
                 raise Refused("under sudo a sealed path is refused: %s" % r["path"])
     today = date.fromtimestamp(cfg.now())
     for r in targets:
-        why = keep_marks(r, today)
+        why = keep_marks(r, today, cfg)
         if why:
             blocks.append("%s: %s" % (r["dataset_id"], why))
     if loc in LOCAL:
@@ -1206,23 +1363,15 @@ def gate_registered(cfg, rows, plan, path, loc, targets, lift, sudo, retiring_pa
         blocks.extend(more)
         plan["remaining"] += [{"dataset_id": ds, "location": r["location"], "path": r["path"],
                                "manifest": manifest_hash(r) or ""} for r in good]
-        t = tier(live(ds_rows))
+        t = tier(live(ds_rows), cfg)
         if t in ("nr", "unknown"):
             sealed = [r for r in good if r["location"] == "drive" and seal_proven(r["path"], cfg)[0]]
             if not sealed:
                 blocks.append("%s is irreplaceable and no sealed copy remains (unsealed original "
                               "or its only sealed copy): refused in every case" % ds)
-        minimum = minimum_for(ds_rows)
-        rechecked = [(r, remote_rechecked(cfg, r)) for r in good if r["location"] not in LOCAL]
-        rechecked = [(r, when) for r, when in rechecked if when]
-        if loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL] and rechecked:
-            for r, when in rechecked:
-                notes.append("%s:%s re-hashed over ssh by hague_pull.py recheck at %s (F3)"
-                             % (r["location"], r["path"], when))
-        elif loc in LOCAL and good and not [r for r in good if r["location"] in LOCAL]:
-            msg = ("%s: every remaining copy is remote and counts on a receipt alone; a remote "
-                   "receipt never makes the last local copy retirable (V1-B2); run "
-                   "'hague_pull.py recheck %s PATH' first (F3)" % (ds, ds))
+        minimum = minimum_for(ds_rows, cfg)
+        msg = remote_only(cfg, ds, loc, good, notes)
+        if msg:
             if "minimum" in lift:
                 notes.append("LIFTED by sudo: " + msg)
             else:
@@ -1256,7 +1405,14 @@ def gate_duplicate(cfg, rows, plan, path, loc, keeper, retiring_paths):
         raise Refused("the keeper is temporary (in a scratch root)")
     if in_worktree(keeper):
         raise Refused("the keeper is in a worktree")
+    if in_trash(cfg, keeper):
+        raise Refused("the keeper is a trash entry; an entry never counts as a copy (M2, V4-A6)")
     kloc = location_of(keeper, cfg)
+    kept = [r for r in live(rows) if r["location"] in LOCAL and r["location"] == kloc
+            and os.path.isabs(r["path"]) and under(keeper, r["path"]) and counts(r)]
+    if not kept:
+        raise Refused("the keeper is not a kept copy: no byte-verified Mac or drive register row "
+                      "at or above %s (D9, V4-A8)" % keeper)
     if (kloc, keeper) in retiring_paths:
         raise Refused("the keeper is itself a target of another plan")
     at, above, below = rows_at_or_above(rows, path, loc)
@@ -1271,7 +1427,7 @@ def gate_duplicate(cfg, rows, plan, path, loc, keeper, retiring_paths):
             blocks.append("file only in the target: %s" % rel)
         elif k_entries[rel] != t_entries[rel]:
             blocks.append("same name, different bytes at the keeper: %s" % rel)
-    young = young_copy(cfg, keeper)
+    young = young_copy(cfg, keeper, manifest_sha(k_entries))
     if young:
         blocks.append("the keeper %s %s; it does not count yet" % (keeper, young))
     plan["targets"].append({"location": loc, "path": path, "dataset_id": "",
@@ -1297,16 +1453,70 @@ def cfg_scratch_root(cfg, path):
 
 
 def read_lease(folder):
+    """The job's lease; 'expires' is the later of the lease and any lease-extend record, so an
+    extension never touches the lease file (whose change time dates the job)."""
     p = os.path.join(folder, LEASE_FILE)
     if not os.path.isfile(p) or os.path.islink(p):
         return None
     try:
         with open(p) as f:
             lease = json.load(f)
-        return {"owner": str(lease["owner"]), "created": float(lease["created"]),
-                "expires": float(lease["expires"])}
+        lease = {"owner": str(lease["owner"]), "created": float(lease["created"]),
+                 "expires": float(lease["expires"])}
     except (ValueError, KeyError, TypeError):
         return None
+    x = os.path.join(folder, LEASE_EXT)
+    if os.path.isfile(x) and not os.path.islink(x):
+        try:
+            with open(x) as f:
+                lease["expires"] = max(lease["expires"], float(json.load(f)["expires"]))
+        except (ValueError, KeyError, TypeError):
+            pass
+    return lease
+
+
+def lease_extend(cfg, job, days):
+    """Extend a scratch job's lease without rewriting the lease file, so the job stays
+    temporary (a rewritten lease makes every file look older than it)."""
+    job = check_real(job, "job")
+    root = cfg_scratch_root(cfg, job)
+    if not root or os.path.dirname(job) != root:
+        raise Refused("%s is not a job folder directly in a scratch root" % job)
+    lease = read_lease(job)
+    if lease is None:
+        raise Refused("no readable lease in %s" % job)
+    old = older_than_lease(job)
+    if old:
+        raise Refused("%s is older than the job's lease: not temporary, nothing extended "
+                      "(V3b section 3)" % old)
+    days = float(days)
+    if not 0 < days * DAY <= LEASE_MAX_EXTEND:
+        raise Refused("extend by more than 0 and at most %d days" % (LEASE_MAX_EXTEND // DAY))
+    new = max(lease["expires"], cfg.now()) + days * DAY
+    write_atomic(os.path.join(job, LEASE_EXT), json.dumps({"expires": new}).encode())
+    log(cfg, "lease-extend", path=job, expires=new)
+    return new
+
+
+def older_than_lease(job):
+    """A path in the job older than its lease file, or None (S8_10, V4-A1b). The lease's time is
+    the later of its 'created' field and the lease file's change time, which no user can set
+    back: a lease written into an old folder never makes the folder temporary."""
+    lp = os.path.join(job, LEASE_FILE)
+    lease = read_lease(job)
+    if lease is None:
+        return job
+    created = max(lease["created"], os.lstat(lp).st_ctime) - SLACK
+    for d, dirs, files in os.walk(job, followlinks=False):
+        for n in [""] + dirs + files:
+            q = os.path.join(d, n) if n else d
+            if n in (LEASE_FILE, LEASE_EXT) and d == job:
+                continue
+            st = os.lstat(q)
+            born = min(getattr(st, "st_birthtime", st.st_mtime), st.st_mtime)
+            if born < created:
+                return q
+    return None
 
 
 def check_scratch_root(cfg, root):
@@ -1329,24 +1539,19 @@ def gate_temporary(cfg, rows, plan, path):
     lease = read_lease(path)
     if not lease:
         raise Refused("no readable lease file %s in %s" % (LEASE_FILE, path))
+    if any_flag(path, REAPER_FLAGS | cfg.seal_flag):
+        blocks.append("carries a protection flag (uchg/schg): kept data, never scratch; as for the "
+                      "reaper, no flag is cleared here (V3b R6). Way out: register it as kept data")
     now = cfg.now()
-    if now < lease["expires"] and (not cfg.session or lease["owner"] != cfg.session):
-        blocks.append("lease of %s runs until %s; only it may remove the folder before then"
+    if now < lease["expires"]:          # no session name or env var lifts it (A12, V4-A9)
+        blocks.append("lease of %s runs until %s; the folder is removed after that"
                       % (lease["owner"], time.strftime("%Y-%m-%d %H:%M", time.localtime(lease["expires"]))))
-    created = lease["created"] - SLACK
-    olds = []
-    for d, dirs, files in os.walk(path, followlinks=False):
-        for n in [""] + dirs + files:
-            q = os.path.join(d, n) if n else d
-            if n == LEASE_FILE and d == path:
-                continue
-            st = os.lstat(q)
-            born = min(getattr(st, "st_birthtime", st.st_mtime), st.st_mtime)
-            if born < created:
-                olds.append(q)
-    if olds:
-        blocks.append("lease file added to an existing folder (%s is older than the lease); "
-                      "not temporary, the director decides" % olds[0])
+    old = older_than_lease(path)
+    if old:
+        blocks.append("lease file added to an existing folder, or rewritten (%s is older than "
+                      "the lease); not temporary. Way out: the director registers it as kept data "
+                      "and retires it as registered (V3b R6). Extend leases only with "
+                      "'custody.py lease-extend JOB DAYS'" % old)
     entries, total = manifest_of(path)
     plan["targets"].append({"location": "mac", "path": path, "dataset_id": "",
                             "manifest": manifest_sha(entries), "bytes": total, "files": len(entries)})
@@ -1460,8 +1665,9 @@ def apply(cfg, digest, sudo=False):
 
 def remove_target(cfg, digest, plan, now_plan, sudo):
     path = plan["target"]
+    ident = identity(path)               # the object the gate just hashed (V4-R18)
     if plan["class"] == "temporary":
-        clear_and_remove(path)
+        clear_and_remove(path, ident)
         return None
     check_volume(cfg.drive, cfg.drive_uuid, cfg)        # Mac target: drive not attached, no retire
     total = sum(t["bytes"] for t in plan["targets"])
@@ -1484,7 +1690,11 @@ def remove_target(cfg, digest, plan, now_plan, sudo):
             raise Refused("trash copy is not hash-equal to the target; the target stays")
         meta = entry_meta(cfg, plan, digest, want, sudo)
         write_atomic(os.path.join(entry, "entry.json"), json.dumps(meta, indent=1, sort_keys=True).encode())
-        clear_and_remove(path)
+        try:
+            clear_and_remove(path, ident)
+        except Refused:
+            shutil.rmtree(entry)
+            raise
     else:
         meta = entry_meta(cfg, plan, digest, want, sudo)
         write_atomic(os.path.join(entry, "entry.json"), json.dumps(meta, indent=1, sort_keys=True).encode())
@@ -1533,12 +1743,74 @@ def copy_tree_hashing(src, dest):
         shutil.copyfile(full, out)
 
 
-def clear_and_remove(path):
-    set_flags(path, stat.UF_IMMUTABLE, False)
-    if os.path.isdir(path) and not os.path.islink(path):
-        shutil.rmtree(path)
+def identity(path):
+    st = os.lstat(path)
+    return (st.st_dev, st.st_ino)
+
+
+def open_dir_nofollow(path):
+    """A descriptor of the folder PATH, opened one component at a time from / with O_NOFOLLOW,
+    so no component can be a symlink. Raises Refused otherwise."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in [x for x in os.path.normpath(path).split(os.sep) if x]:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError as e:
+        os.close(fd)
+        raise Refused("%s is or passes through a symlink, or is not a folder (%s); nothing "
+                      "removed (V4-R18)" % (path, e.strerror))
+    return fd
+
+
+def _remove_at(dfd, name):
+    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    if stat.S_ISDIR(st.st_mode):
+        cfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        try:
+            for e in list(os.scandir(cfd)):
+                _remove_at(cfd, e.name)
+        finally:
+            os.close(cfd)
+        os.rmdir(name, dir_fd=dfd)
     else:
-        os.unlink(path)
+        os.unlink(name, dir_fd=dfd)
+
+
+def remove_unflagged(path, ident):
+    """The reaper's own removal: as clear_and_remove, but it never clears a flag. A flagged file
+    met on the way stops it with Refused (EPERM); nothing flagged is removed."""
+    pfd = open_dir_nofollow(os.path.dirname(path))
+    try:
+        name = os.path.basename(path)
+        st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != tuple(ident):
+            raise Refused("%s is not the object checked; nothing removed (V4-R18)" % path)
+        try:
+            _remove_at(pfd, name)
+        except PermissionError as e:
+            raise Refused("a flagged or protected file stopped the removal (%s); the reaper "
+                          "never clears a flag" % e)
+    finally:
+        os.close(pfd)
+
+
+def clear_and_remove(path, ident=None):
+    """Clear uchg, then remove PATH through descriptors: every component of its parent is opened
+    without following symlinks and the object removed must be the one checked (identity), so a
+    folder swapped for a symlink between the gate and the removal is refused (V4-R18)."""
+    ident = identity(path) if ident is None else ident
+    pfd = open_dir_nofollow(os.path.dirname(path))
+    try:
+        name = os.path.basename(path)
+        st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) != tuple(ident):
+            raise Refused("%s is not the object the gate checked; nothing removed (V4-R18)" % path)
+        set_flags(path, stat.UF_IMMUTABLE, False)
+        _remove_at(pfd, name)
+    finally:
+        os.close(pfd)
 
 
 # ---------------------------------------------------------------- trash, restore, purge
@@ -1594,7 +1866,7 @@ def restore(cfg, entry):
             ds_ids = sorted({t["dataset_id"] for t in meta["targets"] if t["dataset_id"]})
             rows = read_tsv(cfg.register)
             ds_rows = [r for r in rows if r["dataset_id"] in ds_ids]
-            if ds_ids and tier(ds_rows) in ("nr", "unknown"):        # M1b, V1-B4
+            if ds_ids and tier(ds_rows, cfg) in ("nr", "unknown"):   # M1b, V1-B4
                 set_flags(origin, stat.UF_IMMUTABLE, True)
                 flagged = True
             if ds_ids:
@@ -1609,8 +1881,11 @@ def restore(cfg, entry):
     return origin
 
 
-def purge(cfg, sudo=False):
-    """Remove entries older than 7 days after re-running the gate; stop at the weekly cap."""
+def purge(cfg, sudo=False, lift_entries=()):
+    """Remove entries older than 7 days after re-running the gate; stop at the weekly cap.
+    entry.json and the custody log are agent-writable, so every fact is re-derived from the
+    payload on disk and the register; they can only add checks or delay (V4-A2, R22). sudo lifts
+    the minimum only for entries named on the command line."""
     check_volume(cfg.drive, cfg.drive_uuid, cfg)
     report = {"purged": [], "skipped": [], "stopped": None}
     df_before = cfg.free(cfg.drive)
@@ -1618,31 +1893,51 @@ def purge(cfg, sudo=False):
         week = sum(e.get("bytes", 0) for e in read_log(cfg)
                    if e.get("event") == "purge-entry" and cfg.now() - e.get("epoch", 0) < 7 * DAY)
         rows = load_register(cfg)
+        named_set = {os.path.normpath(x) for x in lift_entries}
         for entry, meta in trash_entries(cfg):
-            if meta is None:
-                report["skipped"].append((entry, "no readable entry.json"))
+            named = sudo and os.path.normpath(entry) in named_set
+            meta = meta or {}
+            payload = os.path.join(entry, "payload")
+            if not os.path.lexists(payload):
+                payload = entry              # pulled first (D45) or put here by hand (R9)
+            applied = applied_at(cfg, entry)     # the custody log can only delay (R9)
+            age = cfg.now() - max([applied or 0, float(meta.get("applied") or 0)] + [
+                os.lstat(q).st_ctime for q in (entry, os.path.join(entry, "entry.json"), payload)
+                if os.path.lexists(q)])
+            if age < TRASH_DAYS * DAY:       # every time can only delay a purge (V1-B8, R22)
                 continue
-            applied = applied_at(cfg, entry)
-            if applied is None:
-                report["skipped"].append((entry, "no apply of this entry in the custody log"))
+            try:
+                held = held_manifest(entry)
+                size = bytes_now(payload)
+            except Refused as e:
+                report["skipped"].append((entry, str(e)))
                 continue
-            age = cfg.now() - max(applied, float(meta.get("applied") or 0),
-                                  os.lstat(os.path.join(entry, "entry.json")).st_mtime)
-            if age < TRASH_DAYS * DAY:       # every time can only delay a purge (V1-B8)
-                continue
-            why = purge_gate(cfg, rows, meta, sudo)
+            why = purge_gate(cfg, rows, meta, False, held, entry)
+            if why == UNPLACED and named:
+                # V3b section 3: shown from the payload itself, Lodewijk types the name
+                typed = cfg.tty(unplaced_prompt(cfg, rows, entry, held, size))
+                if (typed or "").strip() != os.path.basename(entry):
+                    report["skipped"].append((entry, "not confirmed"))
+                    continue
+                why = None
+            elif why and named:
+                why = purge_gate(cfg, rows, meta, True, held, entry)   # lifts minimum and F3 only
             if why:
+                if why == UNPLACED:
+                    why = "%s; only 'sudo custody.py purge %s' clears it" % (UNPLACED, entry)
                 report["skipped"].append((entry, why))
                 log(cfg, "purge-skip", entry=entry, why=why)
                 continue
+            meta = dict(meta, bytes=size, plan=meta.get("plan"))
             if week + meta["bytes"] > cfg.purge_cap:
-                report["stopped"] = "the weekly purge cap of %d bytes would be crossed; needs " \
-                                    "Lodewijk's yes" % cfg.purge_cap
+                report["stopped"] = "the weekly purge cap of %d bytes would be crossed; the rest " \
+                                    "waits and goes on by itself as the 7-day window frees room " \
+                                    "(R9)" % cfg.purge_cap
                 break
             clear_and_remove(entry)
             week += meta["bytes"]
             report["purged"].append(entry)
-            log(cfg, "purge-entry", entry=entry, bytes=meta["bytes"], plan=meta["plan"])
+            log(cfg, "purge-entry", entry=entry, bytes=meta["bytes"], plan=meta["plan"], named=named)
     report["df_before"], report["df_after"] = df_before, cfg.free(cfg.drive)
     log(cfg, "purge", purged=len(report["purged"]), skipped=len(report["skipped"]),
         stopped=report["stopped"], df_before=df_before, df_after=report["df_after"])
@@ -1654,33 +1949,250 @@ def applied_at(cfg, entry):
     return max(times) if times else None
 
 
-def purge_gate(cfg, rows, meta, sudo):
-    """Why this entry may not be purged now, or None."""
-    if meta["class"] == "duplicate":
-        k = meta["keeper"]
+UNPLACED = "no register row holds these bytes and no keeper is proven"
+
+
+def unplaced_prompt(cfg, rows, entry, held, size):
+    """What Lodewijk sees before a named purge of an entry the tool cannot place: the payload's
+    own size and manifest, and every register row (live or removed) whose manifest matches the
+    whole or one top-level part, or whose path lies in the entry (V3b section 3)."""
+    parts = {manifest_sha(held): "the whole entry"}
+    tops = {}
+    for rel, h in held.items():
+        top, _, rest = rel.partition("/")
+        tops.setdefault(top, {})[rest or top] = h
+    for top, sub in tops.items():
+        parts.setdefault(manifest_sha(sub), top)
+    hits = ["  %s %s:%s (%s) matches %s" % (r["dataset_id"], r["location"], r["path"], r["status"],
+                                            parts[manifest_hash(r)])
+            for r in rows if manifest_hash(r) in parts]
+    hits += ["  %s %s:%s (%s) lies in the entry" % (r["dataset_id"], r["location"], r["path"], r["status"])
+             for r in rows if os.path.isabs(r["path"]) and under(r["path"], entry)]
+    return ("%s\n%s\n%d files, %d bytes, manifest %s\nregister rows:\n%s\n"
+            "Type its folder name to purge it: " % (
+                entry, UNPLACED, len(held), size, manifest_sha(held),
+                "\n".join(hits[:20]) if hits else "  none"))
+
+
+def held_manifest(entry):
+    """The manifest of what the trash entry holds, from the payload on disk; a single file is
+    named after the entry's folder name '<digest12>-<name>', not after entry.json. An entry with
+    no payload (pulled first, or put here by hand) is the folder itself, without entry.json."""
+    payload = os.path.join(entry, "payload")
+    if not os.path.lexists(payload):
+        entries, _ = manifest_of(check_real(entry))
+        entries.pop("entry.json", None)
+        return entries
+    entries, _ = manifest_of(check_real(payload))
+    if os.path.isfile(payload):
+        name = os.path.basename(entry)[13:]
+        entries = {name: entries[os.path.basename(payload)]}
+    return entries
+
+
+def purge_gate(cfg, rows, meta, sudo, held=None, entry=None):
+    """Why this entry may not be purged now, or None. entry.json's claims (class, targets,
+    keeper, origin) only add checks; the datasets are also found from the payload's own manifest
+    (V4-A2, R22). An entry that matches no register row and has no proven keeper stays."""
+    held = held if held is not None else meta.get("entries") or {}
+    sha = manifest_sha(held)
+    origin = os.path.normpath(meta.get("origin") or "")
+    ds_ids = {t.get("dataset_id") for t in meta.get("targets") or [] if t.get("dataset_id")}
+    ds_ids |= {r["dataset_id"] for r in rows if manifest_hash(r) == sha
+               or (origin and os.path.normpath(r["path"]) == origin)}
+    inside = [r for r in live(rows) if entry and os.path.isabs(r["path"]) and under(r["path"], entry)]
+    ds_ids |= {r["dataset_id"] for r in inside}    # a live row in the trash goes with it
+    if inside:
+        sudo = False                   # a live row's copy in the trash: no lift, named or not (V3b)
+    if meta.get("class") == "duplicate" or not ds_ids:
+        k = meta.get("keeper")
+        if not k:
+            return UNPLACED if not ds_ids else "the duplicate's keeper is not recorded"
+        if in_trash(cfg, k):
+            return "the keeper is a trash entry; an entry never counts as a copy (V4-A6)"
+        k = os.path.normpath(k)
+        kept = [r for r in live(rows) if r["location"] in LOCAL and os.path.isabs(r["path"])
+                and under(k, r["path"]) and counts(r)]
+        if not kept:
+            return "the keeper is not under a kept, byte-verified register row (V4-A8)"
         try:
             entries, _ = manifest_of(check_real(k))
         except Refused as e:
             return "keeper: %s" % e
-        if meta["is_file"]:
-            entries = {os.path.basename(meta["origin"]): entries[os.path.basename(k)]}
-        bad = [rel for rel, h in meta["entries"].items() if entries.get(rel) != h]
-        return "keeper no longer holds the same bytes: %s" % ", ".join(bad[:5]) if bad else None
-    exclude = {(t["location"], t["path"]) for t in meta["targets"]}
-    for ds in {t["dataset_id"] for t in meta["targets"]}:
+        if os.path.isfile(k):
+            entries = {next(iter(held)): entries[os.path.basename(k)]}
+        bad = [rel for rel, h in held.items() if entries.get(rel) != h]
+        if bad:
+            return "keeper no longer holds the same bytes: %s" % ", ".join(bad[:5])
+        if not ds_ids:
+            return None
+    exclude = {(t["location"], t["path"]) for t in meta.get("targets") or []}
+    exclude |= {(r["location"], os.path.normpath(r["path"])) for r in inside}
+    if origin:
+        exclude.add((meta.get("location") or "mac", origin))
+    for ds in sorted(ds_ids):
         ds_rows = [r for r in rows if r["dataset_id"] == ds]
         notes = []
         good, blocks = remaining_copies(cfg, ds_rows, exclude, set(), notes)
         if blocks:
             return "; ".join(blocks)
-        t = tier(live(ds_rows) or ds_rows)
-        minimum = minimum_for(ds_rows)
+        t = tier(live(ds_rows) or ds_rows, cfg)
+        minimum = minimum_for(ds_rows, cfg)
         if t in ("nr", "unknown") and not any(
                 r["location"] == "drive" and seal_proven(r["path"], cfg)[0] for r in good):
             return "%s: no sealed copy remains" % ds
-        if len(good) < minimum and not (sudo and meta["lifted"]):
+        msg = remote_only(cfg, ds, meta.get("location") or "mac", good, notes)
+        if msg and not sudo:
+            return msg
+        if len(good) < minimum and not sudo:
             return "%s: %d counting copies, minimum %d" % (ds, len(good), minimum)
     return None
+
+
+# ---------------------------------------------------------------- scrub (M9, D27)
+
+def scrub(cfg):
+    """Re-hash Mac and drive rows on a rolling schedule: every row at least every SCRUB_DAYS,
+    sealed drive rows first, at most cfg.scrub_budget bytes a run. A match writes a receipt
+    (command 'custody.py scrub') that ingest applies like a verify. A mismatch writes none and is
+    listed apart: 'rewritten' when a file is newer than the row's last check, else 'damaged'.
+    Changes no file and no flag (M1b)."""
+    report = {"ok": [], "rewritten": [], "damaged": [], "missing": [], "waiting": [],
+              "later": []}
+    with Lock(cfg, "background.lock", wait=False):
+        state_p = os.path.join(cfg.state, "scrub.json")
+        state = {}
+        if os.path.exists(state_p):
+            with open(state_p) as f:
+                state = json.load(f)
+        drive_ok = True
+        try:
+            check_volume(cfg.drive, cfg.drive_uuid, cfg)
+        except Refused as e:
+            drive_ok = str(e)
+        due = []
+        for r in live(load_register(cfg)):
+            if r["location"] not in LOCAL or not os.path.isabs(r["path"]) or not manifest_hash(r):
+                continue
+            key = "%s:%s" % (r["location"], os.path.normpath(r["path"]))
+            if cfg.now() - float(state.get(key, 0)) < SCRUB_DAYS * DAY:
+                continue
+            if r["location"] == "drive" and drive_ok is not True:
+                report["waiting"].append((r["path"], drive_ok))
+                continue
+            sealed = r["location"] == "drive" and seal_proven(r["path"], cfg)[0]
+            due.append((not sealed, float(state.get(key, 0)), key, r))
+        spent = 0
+        for _, _, key, r in sorted(due, key=lambda x: x[:3]):
+            path, want = os.path.normpath(r["path"]), manifest_hash(r)
+            if not os.path.lexists(path):
+                report["missing"].append(path)
+                log(cfg, "scrub-missing", path=path, dataset=r["dataset_id"])
+                continue
+            try:
+                total = bytes_now(path)
+                if spent and spent + total > cfg.scrub_budget:
+                    report["later"].append(path)
+                    continue
+                entries, total = manifest_of(check_real(path))
+            except Refused as e:
+                report["damaged"].append((path, str(e)))
+                log(cfg, "scrub-mismatch", path=path, kind="unreadable", why=str(e))
+                continue
+            spent += total
+            sha = manifest_sha(entries)
+            if sha == want:
+                write_receipt(cfg, {"kind": "verify", "path": path, "location": r["location"],
+                                    "volume_uuid": cfg.drive_uuid if r["location"] == "drive" else "",
+                                    "bytes": total, "files": len(entries), "manifest_sha256": sha,
+                                    "command": "custody.py scrub", "exit_code": 0,
+                                    "dataset_ids": [r["dataset_id"]], "previous_manifest": [want],
+                                    "changed": False, "flagged": False, "personal": False})
+                state[key] = cfg.now()
+                report["ok"].append(path)
+                continue
+            old = load_manifest(cfg, want)
+            detail = diff_manifest(old, entries)[:10] if old is not None else ["row's manifest not stored"]
+            kind = "rewritten" if newest_mtime(path) > checked_epoch(r) else "damaged"
+            report[kind].append((path, "; ".join(detail)))
+            log(cfg, "scrub-mismatch", path=path, kind=kind, dataset=r["dataset_id"],
+                manifest=sha, want=want)
+        write_atomic(state_p, json.dumps(state, sort_keys=True).encode())
+        log(cfg, "scrub", ok=len(report["ok"]), rewritten=len(report["rewritten"]),
+            damaged=len(report["damaged"]), missing=len(report["missing"]),
+            waiting=len(report["waiting"]), later=len(report["later"]), bytes=spent)
+    return report
+
+
+def newest_mtime(path):
+    st = os.lstat(path)
+    newest = st.st_mtime
+    if stat.S_ISDIR(st.st_mode):
+        for d, dirs, files in os.walk(path, followlinks=False):
+            for n in dirs + files:
+                newest = max(newest, os.lstat(os.path.join(d, n)).st_mtime)
+    return newest
+
+
+def checked_epoch(row):
+    """End of the day of the row's last check: a file newer than that was rewritten after it."""
+    try:
+        return time.mktime(datetime.strptime(row["verified_at"][:10], "%Y-%m-%d").timetuple()) + DAY
+    except ValueError:
+        return 0.0
+
+
+# ---------------------------------------------------------------- recipe-test (M3)
+
+def run_recipe(argv, cwd):
+    return subprocess.run(argv, cwd=cwd).returncode
+
+
+def recipe_test(cfg, dataset, recipe):
+    """Run a dataset's recipe into a fresh job folder in the Mac scratch root and compare the
+    output's manifest with the dataset's registered manifest (M3: "'Tested recipe' is a tool
+    receipt, not free text"). The recipe is an executable file, called as RECIPE OUTPUT_DIR with
+    no shell. A match writes a 'recipe-test' receipt that ingest records in the rows' rebuild
+    column. The job folder carries a one-day lease; the reaper removes it."""
+    recipe = check_real(recipe, "recipe")
+    if not os.path.isfile(recipe) or not os.access(recipe, os.X_OK):
+        raise Refused("the recipe must be an executable file: %s" % recipe)
+    rows = [r for r in live(load_register(cfg)) if r["dataset_id"] == dataset]
+    if not rows:
+        raise Refused("no live register rows for %s" % dataset)
+    if personal(cfg, rows):
+        raise Refused("personal data: recipe-test does not run on it (D43)")
+    wants = sorted({manifest_hash(r) for r in rows if r["location"] in LOCAL and manifest_hash(r)})
+    if not wants:
+        raise Refused("%s has no Mac or drive row with a sha256 manifest to compare with" % dataset)
+    root = cfg.mac_scratch
+    check_scratch_root(cfg, root)
+    check_reaper_root(cfg, root)
+    job = tempfile.mkdtemp(dir=root, prefix="recipe-test-%s-%s-" % (
+        re.sub(r"[^\w.-]", "_", dataset), time.strftime("%Y%m%d-%H%M%S", time.localtime(cfg.now()))))
+    with open(os.path.join(job, LEASE_FILE), "w") as f:
+        json.dump({"owner": "custody.py recipe-test", "created": time.time(),
+                   "expires": time.time() + DAY}, f)
+    out = os.path.join(job, "output")
+    os.mkdir(out)
+    code = cfg.recipe_runner([recipe, out], job)
+    if code != 0:
+        log(cfg, "recipe-test", dataset=dataset, recipe=recipe, exit_code=code, ok=False)
+        raise Refused("the recipe exited %d; its output stays in %s for the reaper" % (code, job))
+    entries, total = manifest_of(out)
+    sha = manifest_sha(entries)
+    ok = sha in wants
+    log(cfg, "recipe-test", dataset=dataset, recipe=recipe, manifest=sha, ok=ok)
+    if not ok:
+        old = load_manifest(cfg, wants[0])
+        detail = diff_manifest(old, entries)[:10] if old is not None else ["registered manifest not stored"]
+        raise Refused("the recipe's output differs from the registered copy: %s" % "; ".join(detail))
+    write_receipt(cfg, {"kind": "recipe-test", "dataset_ids": [dataset], "recipe": recipe,
+                        "recipe_sha256": sha256_file(recipe), "manifest_sha256": sha,
+                        "bytes": total, "files": len(entries), "output": out, "exit_code": 0,
+                        "command": "custody.py recipe-test %s %s" % (shlex.quote(dataset),
+                                                                     shlex.quote(recipe))})
+    return sha
 
 
 # ---------------------------------------------------------------- reaper (M9)
@@ -1707,6 +2219,7 @@ def reaper(cfg, remove=True):
                 continue
             try:
                 check_scratch_root(cfg, root)
+                check_reaper_root(cfg, root)
             except Refused as e:
                 report["refused"].append((root, str(e)))
                 continue
@@ -1717,14 +2230,41 @@ def reaper(cfg, remove=True):
                 lease = read_lease(job) if os.path.isdir(job) else None
                 if lease is None or cfg.now() < lease["expires"]:
                     continue
-                if any(os.path.isabs(r["path"]) and (under(r["path"], job) or under(job, r["path"]))
+                real = os.path.realpath(job)
+                if real != job or not strictly_under(real, root):
+                    report["refused"].append((job, "the job resolves to %s, outside its root" % real))
+                    continue
+                if any(os.path.isabs(r["path"]) and (under(os.path.realpath(r["path"]), real)
+                                                     or under(real, os.path.realpath(r["path"])))
                        for r in live(rows)):
                     report["refused"].append((job, "a register row lies at or under it"))
                     continue
+                old = older_than_lease(job)
+                if old:
+                    report["refused"].append((job, "%s is older than the lease: a lease added to an "
+                                                   "existing folder (V4-A1b). Way out: the director "
+                                                   "registers it as kept data (V3b R6)" % old))
+                    continue
                 first = state.get(job, cfg.now())
                 new_state[job] = first
+                flagged = any_flag(job, REAPER_FLAGS | cfg.seal_flag)
+                if flagged:
+                    # A flag in scratch means someone kept it: a finding, never cleaned up. The
+                    # reaper has no gate, so it never clears a flag (Lodewijk, 2026-12-08).
+                    why = "carries a protection flag (uchg/schg): kept data, never scratch; " \
+                          "left in place and listed (V4-A1)"
+                    report["refused"].append((job, why))
+                    report["listed"].append(job)
+                    log(cfg, "reap-refused", path=job, why=why)
+                    continue
                 if remove and cfg.now() - first >= REAPER_SECONDS:
-                    clear_and_remove(job)
+                    try:
+                        remove_unflagged(job, identity(job))
+                    except Refused as e:
+                        report["refused"].append((job, str(e)))
+                        report["listed"].append(job)
+                        log(cfg, "reap-refused", path=job, why=str(e))
+                        continue
                     new_state.pop(job)
                     report["removed"].append(job)
                     log(cfg, "reap", path=job)
@@ -1732,6 +2272,21 @@ def reaper(cfg, remove=True):
                     report["listed"].append(job)
         write_atomic(state_p, json.dumps(new_state, sort_keys=True).encode())
     return report
+
+
+def check_reaper_root(cfg, root):
+    """A scratch root the reaper may work in (V4-A1): no symlink in it or its path, and not at,
+    above or below the data root, the drive's data folders or a register row."""
+    real = os.path.realpath(root)
+    if real != os.path.normpath(root):
+        raise Refused("scratch root is or passes through a symlink (real path %s)" % real)
+    for keep in [cfg.data_root] + ([cfg.drive] if cfg.drive else []):
+        if not keep:
+            continue
+        if under(real, keep) and not (cfg.scratch_volume and under(real, cfg.scratch_volume)):
+            raise Refused("scratch root lies in %s" % keep)
+        if under(keep, real):
+            raise Refused("scratch root holds %s" % keep)
 
 
 def sorted_glob_worktrees(parent):
@@ -1752,6 +2307,100 @@ def sorted_glob_worktrees(parent):
 
 # ---------------------------------------------------------------- tier (M3)
 
+IMPORT_TESTED = False   # held: its evidence would land in the agent-writable log (V3b section 3)
+
+
+def tested_list(cfg):
+    """The one-time import list (12-08, AAA-00 (e)): every dataset whose rows say 'tested' in
+    free text, not irreplaceable, with no recipe-test logged yet; one 'DATASET<TAB>MANIFEST' line
+    per current manifest. Lodewijk accepts it once with 'sudo custody.py import-tested FILE'."""
+    by = {}
+    for r in live(load_register(cfg)):
+        by.setdefault(r["dataset_id"], []).append(r)
+    lines = []
+    for ds, rs in sorted(by.items()):
+        if {r["class"] for r in rs} & NEEDS_TWO or recipe_tested(cfg, rs):
+            continue
+        if not any(tested_recipe(r["rebuild"]) for r in rs):
+            continue
+        for m in sorted({manifest_hash(r) for r in rs if manifest_hash(r)}):
+            lines.append("%s\t%s\n" % (ds, m))
+    return "".join(lines)
+
+
+def import_tested(cfg, listfile, sudo):
+    """Accept a tested_list file in one sudo run: Lodewijk sees its sha256 and types its first
+    12 characters; each line becomes a recipe-test entry marked as imported (V4-A5, Q1:
+    lowering protection needs sudo). Every line must still match the register, or nothing is
+    imported. Real recipe-tests replace these over time."""
+    if not IMPORT_TESTED:
+        raise Refused("import-tested is held until Lodewijk answers V3b question 3 (R3: "
+                      "root-recorded evidence); nothing imported")
+    if not sudo:
+        raise Refused("import-tested is Lodewijk's sudo run (lowering protection, 12-08)")
+    with open(listfile, "rb") as f:
+        raw = f.read()
+    sha = sha256_bytes(raw)
+    by = {}
+    for r in live(load_register(cfg)):
+        by.setdefault(r["dataset_id"], []).append(r)
+    entries = []
+    for n, line in enumerate(raw.decode().splitlines(), 1):
+        try:
+            ds, man = line.split("\t")
+        except ValueError:
+            raise Refused("line %d is not DATASET<TAB>MANIFEST" % n)
+        rs = by.get(ds, [])
+        if not rs or {r["class"] for r in rs} & NEEDS_TWO:
+            raise Refused("line %d: %s has no live rows or is irreplaceable" % (n, ds))
+        if not any(tested_recipe(r["rebuild"]) for r in rs):
+            raise Refused("line %d: %s does not say 'tested' in its rebuild column" % (n, ds))
+        if man not in {manifest_hash(r) for r in rs}:
+            raise Refused("line %d: %s has no row with manifest %s" % (n, ds, man[:16]))
+        entries.append((ds, man))
+    if not entries:
+        raise Refused("the list is empty")
+    typed = cfg.tty("%s\n%d datasets, list sha256 %s\nType the first 12 characters of the hash "
+                    "to accept them as tested: " % (listfile, len({e[0] for e in entries}), sha))
+    if (typed or "").strip() != sha[:12]:
+        raise Refused("not confirmed; nothing imported")
+    for ds, man in entries:
+        log(cfg, "recipe-test", dataset=ds, manifest=man, ok=True, imported=sha, sudo=True)
+    return len(entries), sha
+
+
+def keep_release(cfg, path):
+    """Remove exactly one KEEP lease file (V3b R7): a regular file named KEEP, not a symlink, in
+    a real folder outside the trash. Logged. Who may run it is the director's (rule only)."""
+    path = os.path.normpath(path)
+    if os.path.basename(path) != KEEP_LEASE:
+        raise Refused("keep-release removes only a file named %s" % KEEP_LEASE)
+    folder = check_real(os.path.dirname(path), "folder")
+    if in_trash(cfg, folder):
+        raise Refused("not in the trash")
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused("%s is not a regular file" % path)
+    with open(path, "rb") as f:
+        text = f.read(4096).decode("utf-8", "replace")
+    fd = open_dir_nofollow(folder)
+    try:
+        if os.stat(KEEP_LEASE, dir_fd=fd, follow_symlinks=False).st_ino != st.st_ino:
+            raise Refused("%s changed while it was checked" % path)
+        os.unlink(KEEP_LEASE, dir_fd=fd)
+    finally:
+        os.close(fd)
+    log(cfg, "keep-release", path=path, text=text)
+    return text
+
+
+def keep_lift(cfg, dataset):
+    """Log that the setter lifts a KEEP mark (D42). Who runs it is rule only: the setter."""
+    rows = [r for r in live(load_register(cfg)) if r["dataset_id"] == dataset]
+    if not rows:
+        raise Refused("no live register rows for %s" % dataset)
+    log(cfg, "keep-lifted", dataset=dataset)
+
 def tier_change(cfg, dataset, new, min0_mark=False, inputs=(), sudo=False):
     rows = load_register(cfg)
     ds_rows = [r for r in live(rows) if r["dataset_id"] == dataset]
@@ -1763,15 +2412,15 @@ def tier_change(cfg, dataset, new, min0_mark=False, inputs=(), sudo=False):
     if len(olds) != 1:
         raise Refused("rows of %s carry different classes %s; the director fixes that first" % (dataset, sorted(olds)))
     old = olds.pop()
-    lowering = tier(ds_rows) in ("nr", "unknown") and new not in NEEDS_TWO
+    lowering = tier(ds_rows, cfg) in ("nr", "unknown") and new not in NEEDS_TWO
     entry = {"dataset_id": dataset, "old": old, "new": new, "min0": bool(min0_mark),
              "inputs": list(inputs), "sudo": sudo}
     try:
         if new == "pii" or old == "pii":
             raise Refused("personal data changes tier only by Lodewijk's decision, not this tool")
         if lowering or min0_mark:
-            if not any(tested_recipe(r["rebuild"]) for r in ds_rows):
-                raise Refused("no tested recipe recorded for %s (D7, D20)" % dataset)
+            if not recipe_tested(cfg, ds_rows):
+                raise Refused("no custody.py recipe-test recorded for %s (D7, D20, V4-A5)" % dataset)
         if lowering:
             sealed = [r for r in ds_rows if r["location"] == "drive" and seal_proven(r["path"], cfg)[0]]
             if not sealed:
@@ -1780,6 +2429,8 @@ def tier_change(cfg, dataset, new, min0_mark=False, inputs=(), sudo=False):
                                   "run (D26)" % (dataset, old))
                 entry["lifted"] = "sealed-copy condition"
         if min0_mark:
+            if not sudo:
+                raise Refused("the minimum-0 mark is Lodewijk's sudo run (12-08, V4-A5)")
             if new != "cache":
                 raise Refused("the minimum-0 mark is for a cache only (D31)")
             if not inputs:
@@ -1852,6 +2503,7 @@ def selftest(home, sudo=False, uid=None):
                    location="mac", path=data, sha256_manifest=sha, rebuild="tested 2026-01-01",
                    **{"class": "derived"})
         write_atomic(cfg.register, dump_tsv([row]))
+        log(cfg, "recipe-test", dataset="t/ds", manifest=sha, ok=True)    # tested recipe (V4-A5)
 
         def plan_blocks_below_minimum():
             p = plan_retire(cfg, data)
@@ -1928,7 +2580,7 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     try:
         uid, gid, home, sudo = caller()
-        if sudo and cmd not in ("apply", "purge", "tier", "selftest"):
+        if sudo and cmd not in ("apply", "purge", "tier", "selftest", "import-tested"):
             raise Refused("%s runs as yourself, not under sudo" % cmd)
         cfg = Cfg(home)
         if cmd == "verify" and len(args) == 1:
@@ -1971,14 +2623,54 @@ def main(argv):
         if cmd == "restore" and len(args) == 1:
             print("RESTORED %s" % restore(cfg, args[0]))
             return 0
-        if cmd == "purge" and not args:
-            rep = purge(cfg, sudo=sudo)
+        if cmd == "purge":
+            if args and not sudo:
+                raise Refused("naming entries lifts the minimum: that is Lodewijk's sudo run")
+            rep = purge(cfg, sudo=sudo, lift_entries=args)
             print("purged %d, skipped %d; free %d -> %d bytes%s" % (
                 len(rep["purged"]), len(rep["skipped"]), rep["df_before"], rep["df_after"],
                 "; STOPPED: " + rep["stopped"] if rep["stopped"] else ""))
             for e, why in rep["skipped"]:
                 print("  skipped %s: %s" % (e, why))
             return 0 if not rep["stopped"] else 1
+        if cmd == "scrub" and not args:
+            rep = scrub(cfg)
+            print("scrub: ok %d, rewritten %d, damaged %d, missing %d, waiting %d, later %d" % tuple(
+                len(rep[k]) for k in ("ok", "rewritten", "damaged", "missing", "waiting", "later")))
+            for k in ("rewritten", "damaged", "waiting"):
+                for p, why in rep[k]:
+                    print("%-9s %s: %s" % (k, p, why))
+            for p in rep["missing"]:
+                print("missing   %s" % p)
+            return 0 if not (rep["damaged"] or rep["missing"]) else 1
+        if cmd == "lease-extend" and len(args) == 2:
+            new = lease_extend(cfg, args[0], args[1])
+            print("lease of %s runs until %s" % (args[0], time.strftime("%Y-%m-%d %H:%M", time.localtime(new))))
+            return 0
+        if cmd == "import-tested" and len(args) == 2 and args[0] == "--list":
+            if os.path.lexists(args[1]):
+                raise Refused("%s exists; nothing is overwritten" % args[1])
+            text = tested_list(cfg)
+            with open(args[1], "x") as f:
+                f.write(text)
+            print("wrote %d lines, sha256 %s; accept with: sudo custody.py import-tested %s"
+                  % (text.count("\n"), sha256_bytes(text.encode()), args[1]))
+            return 0
+        if cmd == "import-tested" and len(args) == 1:
+            n, sha = import_tested(cfg, args[0], sudo)
+            print("IMPORTED %d tested rows from list %s" % (n, sha))
+            return 0
+        if cmd == "keep-release" and len(args) == 1:
+            keep_release(cfg, args[0])
+            print("KEEP lease removed: %s" % args[0])
+            return 0
+        if cmd == "keep-lift" and len(args) == 1:
+            keep_lift(cfg, args[0])
+            print("KEEP lift logged for %s" % args[0])
+            return 0
+        if cmd == "recipe-test" and len(args) == 2:
+            print("RECIPE MATCHES manifest %s" % recipe_test(cfg, args[0], args[1]))
+            return 0
         if cmd == "reaper" and not args:
             rep = reaper(cfg)
             for k in ("listed", "removed"):
