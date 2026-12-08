@@ -1,0 +1,6 @@
+{
+  "_about": "Limits for storage_daily's trash-offload section (D55, AAA-00 2026-12-08). The daily report only reports: Mac trash staging waiting above offload_wait_bytes or older than offload_wait_days is flagged, and so is an offload job that has logged no trash-offload event in offload_silence_hours.",
+  "offload_wait_bytes": 2000000000,
+  "offload_wait_days": 2,
+  "offload_silence_hours": 24
+}

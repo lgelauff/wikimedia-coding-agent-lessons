@@ -42,6 +42,9 @@ def load(path, name):
 
 
 user_mod = load(USER_SCRIPT, "storage_user_install_under_test")
+root_mod = load(ROOT_SCRIPT, "storage_root_install_under_test")
+# A stand-in for custody.py: the root part runs `custody.py snapshot` after installing (D52).
+FAKE_CUSTODY = b"import sys\nassert sys.argv[1:] == ['snapshot']\nprint('tier snapshot: 3 dataset(s) added')\n"
 
 
 def sha(b):
@@ -86,7 +89,7 @@ class TestRootPart(Base):
     def setUp(self):
         super().setUp()
         self.bin("cold_seal.py").write_bytes(b"old seal\n")
-        self.staged("custody.py", b"new custody\n", "/usr/local/bin/custody.py")
+        self.staged("custody.py", FAKE_CUSTODY, "/usr/local/bin/custody.py")
         self.staged("cold_seal.py", b"new seal\n", "/usr/local/bin/cold_seal.py")
         self.staged("plist", b"<plist/>", "/Users/x/Library/LaunchAgents/a.plist", mode="644")
 
@@ -97,7 +100,7 @@ class TestRootPart(Base):
     def test_V5_root_installs_and_hashes_match_the_manifest(self):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sha(self.bin("custody.py").read_bytes()), sha(b"new custody\n"))
+        self.assertEqual(sha(self.bin("custody.py").read_bytes()), sha(FAKE_CUSTODY))
         self.assertEqual(oct(self.bin("custody.py").stat().st_mode & 0o777), "0o755")
         self.assertEqual(self.bin("cold_seal.py.prev").read_bytes(), b"old seal\n")
         self.assertFalse((self.root / "Users").exists())        # only /usr/local/bin lines
@@ -154,6 +157,120 @@ class TestRootPart(Base):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(victim.read_text(), "keep me")
 
+    def set_custody(self, data):
+        (self.stage / "custody.py").write_bytes(data)
+        self.lines[0][1] = sha(data)
+
+    def test_D52_the_tier_snapshot_runs_right_after_the_files_are_installed(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tier snapshot: 3 dataset(s) added", r.stdout)
+
+    def test_D52_a_failed_snapshot_undoes_the_install(self):
+        self.set_custody(b"import sys\nsys.exit(1)\n")
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("snapshot", r.stderr)
+        self.assertFalse(self.bin("custody.py").exists())
+        self.assertEqual(self.bin("cold_seal.py").read_bytes(), b"old seal\n")
+
+    def test_D52_a_snapshot_that_does_not_report_its_count_is_a_failure(self):
+        self.set_custody(b"import sys\n")
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_D52_the_root_state_folder_must_be_root_owned_and_closed_to_others(self):
+        mod = load(self.ROOT, "root_install_%d" % abs(hash(str(self.ROOT))))
+        d = self.tmp / "custody-root"
+        d.mkdir()
+        os.chmod(str(d), 0o755)
+        self.assertIsNone(mod.root_state_problem(str(d), want_uid=os.getuid()))
+        self.assertIn("owner", mod.root_state_problem(str(d), want_uid=0) or "")
+        os.chmod(str(d), 0o775)
+        self.assertIn("writable", mod.root_state_problem(str(d), want_uid=os.getuid()) or "")
+
+    # AST-01 round 4 (V4 P2/P3): /usr/local/custody, root:wheel 0755, made before the snapshot.
+    def custody_dir(self):
+        return self.root / "usr/local/custody"
+
+    def test_P3_the_custody_folder_is_made_before_the_snapshot(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.custody_dir()
+        self.assertTrue(d.is_dir() and not d.is_symlink())
+        self.assertEqual(oct(d.stat().st_mode & 0o777), "0o755")
+        self.assertLess(r.stdout.index("custody folder"), r.stdout.index("tier snapshot"))
+
+    def test_P3_an_existing_custody_symlink_is_refused(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        self.custody_dir().symlink_to(elsewhere)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symlink", r.stderr)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_P3_an_existing_custody_folder_writable_by_others_is_refused(self):
+        self.custody_dir().mkdir()
+        os.chmod(str(self.custody_dir()), 0o775)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("writable", r.stderr)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_P3_an_existing_custody_folder_not_owned_by_root_is_refused(self):
+        mod = load(self.ROOT, "root_install_p3_%d" % abs(hash(str(self.ROOT))))
+        self.custody_dir().mkdir()
+        os.chmod(str(self.custody_dir()), 0o755)
+        self.assertTrue(hasattr(mod, "dir_problem"), "no owner check for the custody folder")
+        self.assertIsNone(mod.dir_problem(str(self.custody_dir()), os.getuid()))
+        self.assertIn("owner", mod.dir_problem(str(self.custody_dir()), 0) or "")
+
+    def test_P3_usr_local_or_usr_writable_by_others_is_refused(self):
+        for d in ("usr/local", "usr"):
+            os.chmod(str(self.root / d), 0o775)
+            r = self.install()
+            self.assertNotEqual(r.returncode, 0, d)
+            self.assertIn("writable", r.stderr)
+            self.assertFalse(self.bin("custody.py").exists())
+            self.assertFalse(self.custody_dir().exists())
+            os.chmod(str(self.root / d), 0o755)
+
+    def test_P3_usr_local_var_is_never_touched(self):
+        # Conformance: on this Mac /usr/local/var is uid 501, group admin, 0775; the installer leaves it.
+        var = self.root / "usr/local/var"
+        var.mkdir()
+        (var / "keep.txt").write_text("x")
+        os.chmod(str(var), 0o775)
+        before = (var.stat().st_mode, var.stat().st_uid, sorted(os.listdir(str(var))))
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual((var.stat().st_mode, var.stat().st_uid, sorted(os.listdir(str(var)))), before)
+
+    def test_I1_a_full_install_passes_the_post_install_check_on_the_custody_folder(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("custody state ok: %s" % self.custody_dir(), r.stdout)
+
+    def test_I1_a_custody_folder_opened_during_the_install_undoes_it(self):
+        opener = FAKE_CUSTODY + (b"import os\nos.chmod(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath("
+                                 b"__file__))), 'custody'), 0o775)\n")
+        self.set_custody(opener)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("writable", r.stderr)
+        self.assertFalse(self.bin("custody.py").exists())
+
+    def test_P4_an_extended_acl_on_the_custody_folder_is_refused(self):
+        self.custody_dir().mkdir()
+        os.chmod(str(self.custody_dir()), 0o755)
+        subprocess.run(["/bin/chmod", "+a", "everyone allow add_file", str(self.custody_dir())], check=True)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ACL", r.stderr)
+        self.assertIn("nothing installed", r.stderr)        # refused before the first file, not undone after
+        self.assertFalse(self.bin("custody.py").exists())
+
     def test_root_bare_invocation_is_refused(self):
         self.assertEqual(self.root_run().returncode, 2)
 
@@ -181,6 +298,24 @@ class TestUserPart(Base):
 
     def at(self, dest):
         return self.root / dest.lstrip("/")
+
+    def test_D55_every_launchagent_plist_gets_its_own_start_command_and_none_is_run(self):
+        offload = "/Users/x/Library/LaunchAgents/org.agent.trash-offload.plist"
+        self.staged("offload", b"<plist o/>", offload, mode="644")
+        said = []
+        self.U.print = lambda *a, **k: said.append(" ".join(str(x) for x in a))
+        ran = []
+        real = self.U.subprocess.run
+        self.U.subprocess.run = lambda argv, *a, **k: ran.append(argv) or real(argv, *a, **k)
+        try:
+            self.U.install(self.cfg(), self.manifest()[1][:16])
+        finally:
+            self.U.subprocess.run = real
+        text = "\n".join(said)
+        for p in (self.plist, offload):
+            self.assertIn("launchctl bootstrap gui/%d %s" % (os.getuid(), p), text)
+        self.assertNotIn("launchctl bootstrap gui/%d %s" % (os.getuid(), self.conf), text)
+        self.assertFalse([a for a in ran if "launchctl" in " ".join(map(str, a))])
 
     def test_V5_user_installs_and_backs_up_what_it_replaces(self):
         backup = self.U.install(self.cfg(), self.manifest()[1][:16])
@@ -251,10 +386,40 @@ ROOT_MUTANTS = [
      '        if r["owner"] != OWNER or mode & ~0o755:', "        if False:"),
     ("TestRootPart.test_V1A12b_restore_touches_nothing_outside_bin",
      "        if os.path.dirname(dest) != root + BIN or os.path.islink(dest):", "        if False:"),
+    ("TestRootPart.test_D52_the_tier_snapshot_runs_right_after_the_files_are_installed",
+     "        code, out = snapshot(root)", "        code, out = 0, 'tier snapshot: 0 dataset(s) added'"),
+    ("TestRootPart.test_D52_a_failed_snapshot_undoes_the_install",
+     "            restore(root)\n            raise Refused(\"custody.py snapshot", "            raise Refused(\"custody.py snapshot"),
+    ("TestRootPart.test_D52_a_snapshot_that_does_not_report_its_count_is_a_failure",
+     "        if code != 0 or not SNAPSHOT_LINE.search(out):", "        if code != 0:"),
+    ("TestRootPart.test_D52_the_root_state_folder_must_be_root_owned_and_closed_to_others",
+     "    if st.st_mode & 0o022:", "    if False:"),
+    ("TestRootPart.test_P3_the_custody_folder_is_made_before_the_snapshot",
+     "        os.mkdir(d, 0o755)", "        pass"),
+    ("TestRootPart.test_P3_an_existing_custody_symlink_is_refused",
+     "    if stat.S_ISLNK(st.st_mode):", "    if False:"),
+    ("TestRootPart.test_P3_an_existing_custody_folder_writable_by_others_is_refused",
+     "    if st.st_mode & 0o022:\n        return \"%s is writable", "    if False:\n        return \"%s is writable"),
+    ("TestRootPart.test_P3_an_existing_custody_folder_not_owned_by_root_is_refused",
+     "    if st.st_uid != want_uid:\n        return \"%s: owner", "    if False:\n        return \"%s: owner"),
+    ("TestRootPart.test_P3_usr_local_or_usr_writable_by_others_is_refused",
+     "    for d in (root + \"/\", root + \"/usr\", root + BIN_PARENT):", "    for d in ():"),
+    ("TestRootPart.test_P3_usr_local_var_is_never_touched",
+     "    return d\n\n\ndef run_snapshot", "    os.chmod(root + \"/usr/local/var\", 0o755) if os.path.isdir(root + \"/usr/local/var\") else None\n    return d\n\n\ndef run_snapshot"),
+    ("TestRootPart.test_I1_a_full_install_passes_the_post_install_check_on_the_custody_folder",
+     '    print("custody state ok: %s" % d)', "    pass"),
+    ("TestRootPart.test_I1_a_custody_folder_opened_during_the_install_undoes_it",
+     "    why = root_state_problem(d, 0 if not root else os.getuid()) or acl_problem(d)",
+     "    why = None"),
+    ("TestRootPart.test_P4_an_extended_acl_on_the_custody_folder_is_refused",
+     "    why = dir_problem(d, want) or acl_problem(d)", "    why = dir_problem(d, want)"),
     ("TestRootPart.test_V5_root_a_second_install_over_an_uncleared_one_is_refused",
      "    if os.path.lexists(state_p):\n        raise", "    if False:\n        raise"),
 ]
 USER_MUTANTS = [
+    ("TestUserPart.test_D55_every_launchagent_plist_gets_its_own_start_command_and_none_is_run",
+     '        if os.path.basename(os.path.dirname(d)) == "LaunchAgents" and d.endswith(".plist"):',
+     '        if d.endswith("storage-daily.plist"):'),
     ("TestUserPart.test_V5_user_installs_and_backs_up_what_it_replaces",
      "                shutil.copy2(d, b)\n", "                open(b, 'w').close()\n"),
     ("TestUserPart.test_V5_user_a_staged_file_that_differs_from_the_frozen_manifest_is_refused",

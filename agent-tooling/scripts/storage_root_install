@@ -14,7 +14,19 @@ before the first is written. A file it replaces is kept beside it as <name>.prev
 recorded in /usr/local/bin/.storage_root_install.json, which --restore undoes. It runs nothing it
 copies. Standard library only.
 
-Rehearsal (V5) only, never as root: --root DIR --manifest PATH point it at a throwaway tree.
+First, before anything is written, it checks that /, /usr and /usr/local are root-owned and
+closed to group and others, and makes /usr/local/custody as root:wheel 0755 (an existing one must
+already be that, never a symlink; AST-01 round 4). It never touches /usr/local/var.
+Then, before anything can delete (the user part loads the daily job; D52), it runs the tier
+snapshot: `/usr/bin/python3 -I /usr/local/bin/custody.py snapshot`, which seeds the root-owned
+notes/data-locations/custody/root/tiers.jsonl from today's register. The run must exit 0 and
+print "tier snapshot: N dataset(s) added". A real install then checks that the caller's
+/usr/local/custody is owned by root, not writable by group or others, and has no extended ACL. If either step
+fails, the install is undone (as --restore) and the exit is 1.
+
+Rehearsal (V5) only, never as root: --root DIR --manifest PATH point it at a throwaway tree; the
+snapshot runs the custody.py installed there, and the custody folder must belong to the rehearser. Add
+--no-snapshot to skip the snapshot when rehearsing with the real custody.py, which needs sudo.
 """
 import csv
 import grp
@@ -23,12 +35,17 @@ import io
 import json
 import os
 import pwd
+import re
 import stat
+import subprocess
 import sys
 
 BIN = "/usr/local/bin"
 STATE = ".storage_root_install.json"
 OWNER = "root:wheel"
+BIN_PARENT = "/usr/local"
+CUSTODY_DIR = "/usr/local/custody"    # custody.py's root-written records (AST-01 round 4, V4 P2/P3)
+SNAPSHOT_LINE = re.compile(r"^tier snapshot: \d+ dataset\(s\) added", re.M)
 
 
 class Refused(Exception):
@@ -102,6 +119,91 @@ def install(manifest_path, digest, root):
     return state
 
 
+def prepare_custody(root):
+    """Before anything is installed: /, /usr and /usr/local must be root-owned and closed to group
+    and others; then /usr/local/custody is made root:wheel 0755, or an existing one must already be
+    that (never a symlink). /usr/local/var is never touched. In the rehearsal the owner is the
+    rehearsing user."""
+    want = 0 if not root else os.getuid()
+    for d in (root + "/", root + "/usr", root + BIN_PARENT):
+        why = dir_problem(d, want)
+        if why:
+            raise Refused("%s; nothing installed" % why)
+    d = root + CUSTODY_DIR
+    if not os.path.lexists(d):
+        os.mkdir(d, 0o755)
+        if os.geteuid() == 0:
+            os.chown(d, 0, grp.getgrnam("wheel").gr_gid)
+        os.chmod(d, 0o755)
+    why = dir_problem(d, want) or acl_problem(d)
+    if why:
+        raise Refused("%s; nothing installed" % why)
+    print("custody folder %s: %s 0755" % (d, OWNER if not root else "rehearsal owner"))
+    return d
+
+
+def run_snapshot(root):
+    """`custody.py snapshot` from the file just installed (D52), as root in a real install."""
+    try:
+        r = subprocess.run(["/usr/bin/python3", "-I", root + BIN + "/custody.py", "snapshot"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=1800)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, str(e)
+
+
+def dir_problem(d, want_uid):
+    """Why d is not a folder owned by want_uid and closed to group and others, or None."""
+    try:
+        st = os.lstat(d)
+    except OSError as e:
+        return "cannot read %s: %s" % (d, e)
+    if stat.S_ISLNK(st.st_mode):
+        return "%s is a symlink" % d
+    if not stat.S_ISDIR(st.st_mode):
+        return "%s is not a folder" % d
+    if st.st_uid != want_uid:
+        return "%s: owner uid %d, not %d" % (d, st.st_uid, want_uid)
+    if st.st_mode & 0o022:
+        return "%s is writable by group or others (mode %o)" % (d, st.st_mode & 0o777)
+    return None
+
+
+def root_state_problem(d, want_uid=0):
+    """Why custody.py would not trust the root-owned state folder d, or None (Builder A's install note 2)."""
+    return dir_problem(d, want_uid)
+
+
+def acl_problem(d):
+    """An extended ACL on d, or None (AST-04 part 4, low). Read with /bin/ls -lde: lines after the
+    first are ACL entries."""
+    r = subprocess.run(["/bin/ls", "-lde", d], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    extra = [x for x in r.stdout.splitlines()[1:] if x.strip()]
+    if r.returncode != 0:
+        return "cannot list the ACL of %s" % d
+    return "%s has an extended ACL (%s)" % (d, extra[0].strip()) if extra else None
+
+
+def after_install(root, snapshot):
+    """The D52 snapshot, then the root-state check. On a failure the install is undone."""
+    if snapshot is None:
+        print("REHEARSAL: tier snapshot skipped (--no-snapshot)")
+    else:
+        code, out = snapshot(root)
+        print(out)
+        if code != 0 or not SNAPSHOT_LINE.search(out):
+            restore(root)
+            raise Refused("custody.py snapshot failed (exit %d); the install was undone" % code)
+    # V4 re-check part 4, I1: the state folder custody.py writes is /usr/local/custody (its ROOT_STATE),
+    # not the old custody/root folder under the notes. Checked in the rehearsal too, owned by the rehearser.
+    d = root + CUSTODY_DIR
+    why = root_state_problem(d, 0 if not root else os.getuid()) or acl_problem(d)
+    if why:
+        restore(root)
+        raise Refused("%s; the install was undone" % why)
+    print("custody state ok: %s" % d)
+
+
 def write_state(p, state):
     with open(p + ".tmp", "w") as f:
         json.dump(state, f, sort_keys=True)
@@ -127,6 +229,11 @@ def restore(root):
 
 def main(argv):
     root, manifest = "", None
+    no_snapshot = "--no-snapshot" in argv
+    argv = [a for a in argv if a != "--no-snapshot"]
+    if no_snapshot and "--root" not in argv:
+        print("storage_root_install: --no-snapshot is for the rehearsal only", file=sys.stderr)
+        return 2
     if "--root" in argv or "--manifest" in argv:
         if os.geteuid() == 0:
             print("storage_root_install: --root and --manifest are for the rehearsal, never as root", file=sys.stderr)
@@ -146,7 +253,9 @@ def main(argv):
         if argv[0] == "--restore":
             restore(root)
         else:
+            prepare_custody(root)
             install(manifest or caller_manifest(), argv[0], root)
+            after_install(root, None if no_snapshot else run_snapshot)
     except (Refused, OSError, KeyError, ValueError) as e:
         print("storage_root_install: REFUSED: %s" % e, file=sys.stderr)
         return 1

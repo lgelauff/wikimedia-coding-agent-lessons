@@ -1,0 +1,52 @@
+{
+  "_about": "Never a dependency cache, whatever folder holds it: worktree_retire keeps such a file and the worktree with it (Lodewijk, 2026-12-08, 'go' in AAA-00's chat on the R4/W1 design). Checked before the package records. Folder names are matched against every folder in the path (globs allowed); types against the end of the file name. Directors add their project folder names before switch-on; every change goes through review.",
+  "folders": [
+    "data",
+    "output*",
+    "out",
+    "results",
+    "figures",
+    "notebooks",
+    "runs",
+    "reports",
+    "exports",
+    ".claude",
+    "snapshots"
+  ],
+  "types": [
+    ".parquet",
+    ".csv",
+    ".tsv",
+    ".jsonl",
+    ".json.gz",
+    ".gz",
+    ".zst",
+    ".sqlite",
+    ".db",
+    ".npz",
+    ".pkl",
+    ".feather",
+    ".xlsx",
+    ".pdf",
+    ".png"
+  ],
+  "max_file_bytes": 50000000,
+  "types_unless_recorded": [
+    ".json",
+    ".txt",
+    ".md",
+    ".html",
+    ".xml",
+    ".log",
+    ".joblib",
+    ".onnx",
+    ".bin",
+    ".wav",
+    ".mp3",
+    ".mp4",
+    ".jpg",
+    ".svg",
+    ".tex"
+  ],
+  "_about_types_unless_recorded": "D54 (AST-04 part 3): data types that keep a file unless a package record accounts for it (a venv RECORD with a matching sha256, or npm package metadata by name). Not absolute like 'types': packages ship top_level.txt, package.json and READMEs."
+}
