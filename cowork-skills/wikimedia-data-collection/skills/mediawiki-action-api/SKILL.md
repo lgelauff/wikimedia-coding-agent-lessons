@@ -47,6 +47,11 @@ the full set is in `agent-tooling/skills/source-connectors/references/wikimedia-
 - **Members of a category:** `list=categorymembers&cmtitle=Category:<X>&cmlimit=max`
 - **Full-text search:** `list=search&srsearch=<query>&srlimit=max`
 - **Resolve redirects:** add `redirects=1`.
+- **Wikidata labels** (`www.wikidata.org`, `action=wbgetentities&ids=Q42&props=labels`):
+  ask for `languages=en|mul&languagefallback=1`. Many items keep a name once under
+  `mul` ("multiple languages") with no `en` copy, so `languages=en` alone comes back
+  empty (Q42, 2026-12-07). With fallback, `en` returns the `mul` value marked
+  `"language": "mul", "for-language": "en"`.
 
 ## Pagination (do not skip)
 Responses include a `continue` object when there's more. Loop: merge `continue`

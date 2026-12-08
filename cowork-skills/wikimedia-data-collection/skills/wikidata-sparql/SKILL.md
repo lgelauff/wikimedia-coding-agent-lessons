@@ -30,6 +30,12 @@ of `var → {type, value}`.
   can get the client temporarily banned. We run one query at a time.
 - Prefer the **`wdt:`/`wd:` truthy** predicates for simple facts; use labels via
   the label service.
+- **Labels and `mul`:** many items keep a name once under language `mul`
+  ("multiple languages") and have no `en` label. The label service does NOT fall
+  back to `mul` on its own: with `wikibase:language "en"` it returns the bare QID
+  (Q42 came back as "Q42", 2026-12-07). Always write `wikibase:language "en,mul"`.
+  A hand-written `rdfs:label` filter needs `FILTER(LANG(?l) IN ("en", "mul"))`,
+  preferring `en` when both exist.
 
 ## Pattern
 ```python
@@ -44,7 +50,7 @@ SELECT ?city ?cityLabel ?population WHERE {
   ?city wdt:P31 wd:Q515 ;          # instance of: city
         wdt:P1082 ?population ;     # population
         wdt:P17 wd:Q55 .           # country: Netherlands
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }
 } ORDER BY DESC(?population) LIMIT 100
 """
 req = urllib.request.Request(EP + "?" + urllib.parse.urlencode({"query": SPARQL}),
