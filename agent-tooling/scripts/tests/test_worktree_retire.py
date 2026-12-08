@@ -389,7 +389,7 @@ class TestStep7b(Base):
 
     def test_D54b_payload_mode_checks_only_the_pyc_header(self):
         # In the trash a __pycache__ has no .py source beside it (AST-01's purge runs payload mode).
-        write(os.path.join(self.wt, "pl", "__pycache__", "m.cpython-39.pyc"), PYC_MAGIC + b"\0" * 12)
+        write(os.path.join(self.wt, "pl", "__pycache__", "m.cpython-39.pyc"), PYC_MAGIC + b"\0" * 12 + b"\xe3")
         write(os.path.join(self.wt, "pl", "__pycache__", "x.cpython-39.pyc"), b"PAR1 data")
         try:
             c = self.R.Caches(self.wt, payload=True)
@@ -398,6 +398,22 @@ class TestStep7b(Base):
         self.assertTrue(c.accounted("pl/__pycache__/m.cpython-39.pyc"))
         self.assertFalse(c.accounted("pl/__pycache__/x.cpython-39.pyc"))
         self.assertFalse(self.R.Caches(self.wt).accounted("pl/__pycache__/m.cpython-39.pyc"))
+
+    def test_N5_1_in_the_trash_only_a_real_pyc_header_passes(self):
+        # V4 N5-1: without the source beside it, "two bytes then \r\n" is not enough.
+        d = os.path.join(self.wt, "pl", "__pycache__")
+        cases = {
+            "real39.pyc": (PYC_MAGIC + b"\0" * 12 + b"\xe3", True),
+            "real314.pyc": ((3627).to_bytes(2, "little") + b"\r\n" + (1).to_bytes(4, "little") + b"\0" * 8 + b"c", True),
+            "badmagic.pyc": (b"PA\r\n" + b"\0" * 12 + b"\xe3", False),     # magic 16720
+            "badflags.pyc": (PYC_MAGIC + (2).to_bytes(4, "little") + b"\0" * 8 + b"\xe3", False),
+            "nocode.pyc": (PYC_MAGIC + b"\0" * 12 + b"P", False),
+            "short.pyc": (PYC_MAGIC + b"\0" * 12, False),
+        }
+        for name, (data, _) in cases.items():
+            write(os.path.join(d, name), data)
+        for name, (_, want) in cases.items():
+            self.assertEqual(bool(self.R.pyc_ok(os.path.join(d, name), need_source=False)), want, name)
 
     def test_D54_the_register_is_found_from_the_account_not_from_HOME(self):
         self.assertTrue(hasattr(self.R, "account_home"), "the home still comes from $HOME")
@@ -688,6 +704,17 @@ MUTANTS = [
     ("TestStep7b.test_D54c_a_forged_record_over_a_planted_parquet_is_trashed_not_kept",
      "        code, info, err = cfg.trasher(os.path.join(wt, root), wt, by)",
      "        code, info, err = 2, None, 'mutant'"),
+    ("TestStep7b.test_N5_1_in_the_trash_only_a_real_pyc_header_passes",
+     "    return (len(head) == 17 and any(lo <= magic <= hi for lo, hi in PYC_MAGIC)",
+     "    return (len(head) == 17 and True"),
+    ("TestStep7b.test_N5_1_in_the_trash_only_a_real_pyc_header_passes",
+     "            and int.from_bytes(head[4:8], \"little\") in PYC_FLAGS and head[16] in PYC_CODE)",
+     "            and head[16] in PYC_CODE)"),
+    ("TestStep7b.test_N5_1_in_the_trash_only_a_real_pyc_header_passes",
+     "            and int.from_bytes(head[4:8], \"little\") in PYC_FLAGS and head[16] in PYC_CODE)",
+     "            and int.from_bytes(head[4:8], \"little\") in PYC_FLAGS)"),
+    ("TestStep7b.test_N5_1_in_the_trash_only_a_real_pyc_header_passes",
+     "            head = f.read(17)", "            head = f.read(16)"),
     ("TestStep7b.test_V4N_the_never_cache_list_is_one_tracked_file",
      'REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "never-cache.json")',
      'REPO_NEVER_CACHE = os.path.join(os.path.dirname(HERE), "settings", "other.json")'),

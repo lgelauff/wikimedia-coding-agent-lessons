@@ -229,16 +229,31 @@ def never_reason(wt, rel, never, regs, package_content=False):
     return None
 
 
+# CPython's pyc magic numbers, 3.9 to 3.14, each release's whole range (alphas to final): a
+# pyc in the trash has no source beside it, so its header must be a real one (V4 N5-1).
+PYC_MAGIC = ((3400, 3425), (3430, 3439), (3450, 3495), (3500, 3531), (3550, 3571), (3600, 3649))
+PYC_FLAGS = (0, 1, 3)          # PEP 552: timestamp; hash, unchecked; hash, checked
+PYC_CODE = (0x63, 0xe3)        # marshal's code-object type byte, without and with FLAG_REF
+
+
 def pyc_ok(path, need_source=True):
     """A .pyc with CPython's header (two magic bytes, then \\r\\n) and its .py source beside the
-    __pycache__ folder (D54: a renamed data file is not a pyc)."""
+    __pycache__ folder (D54: a renamed data file is not a pyc). Without the source (a pyc in
+    the trash), the header must be a real one: a known CPython magic, a PEP 552 flags word and a
+    marshalled code object after the 16 header bytes (V4 N5-1)."""
     try:
         with open(path, "rb") as f:
-            head = f.read(4)
+            head = f.read(17)
     except OSError:
         return False
     src = os.path.join(os.path.dirname(os.path.dirname(path)), os.path.basename(path).split(".")[0] + ".py")
-    return len(head) == 4 and head[2:4] == b"\r\n" and (not need_source or os.path.isfile(src))
+    if len(head) < 4 or head[2:4] != b"\r\n":
+        return False
+    if need_source:
+        return os.path.isfile(src)
+    magic = int.from_bytes(head[0:2], "little")
+    return (len(head) == 17 and any(lo <= magic <= hi for lo, hi in PYC_MAGIC)
+            and int.from_bytes(head[4:8], "little") in PYC_FLAGS and head[16] in PYC_CODE)
 
 
 def record_hash_of(path):
