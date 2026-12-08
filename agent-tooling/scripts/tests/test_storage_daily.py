@@ -351,6 +351,32 @@ class TestBalance(Base):
         Path(self.cfg.custody_log).write_text(json.dumps({"event": "trash-offload", "epoch": NOW - 3600}) + "\n")
         self.assertNotIn("has not run", "\n".join(self.M.trash_report(self.cfg)[1]))
 
+    def test_D54c_only_a_root_owned_locked_custody_py_is_trusted_for_the_flags(self):
+        import stat
+        st = lambda mode, uid: os.stat_result((mode, 0, 0, 1, uid, 0, 1, 0, 0, 0))
+        self.assertTrue(self.M.locked(st(stat.S_IFREG | 0o755, 0)))
+        self.assertFalse(self.M.locked(st(stat.S_IFREG | 0o755, 501)), "a user-owned custody.py was trusted")
+        self.assertFalse(self.M.locked(st(stat.S_IFREG | 0o775, 0)), "a group-writable custody.py was trusted")
+        self.assertFalse(self.M.locked(st(stat.S_IFREG | 0o757, 0)), "an other-writable custody.py was trusted")
+        self.assertFalse(self.M.locked(st(stat.S_IFLNK | 0o755, 0)), "a symlinked custody.py was trusted")
+
+    def test_D54c_an_untrusted_custody_py_is_never_run_and_the_cache_is_flagged(self):
+        planted = Path(self.tmp, "custody.py")
+        ran = Path(self.tmp, "ran")
+        planted.write_text("open(%r, 'w').close()\ndef data_flags(root, rels):\n    return []\n" % str(ran))
+        old = self.M.CUSTODY
+        self.M.CUSTODY = str(planted)                # owned by this user, not root
+        try:
+            self.cfg = self.trash_cfg(flagger=self.M.installed_data_flags)
+            self.staged_entry(files={"lib/interviews.parquet": b"PAR1...."})
+            text = "\n".join(self.M.trash_report(self.cfg)[0])
+        finally:
+            self.M.CUSTODY = old
+        self.assertFalse(ran.exists(), "storage_daily ran a custody.py it cannot trust")
+        self.assertIn("FLAG", text)
+        self.assertIn("content check failed", text)
+        self.assertNotIn("nothing flagged", text)
+
     def test_D55_the_limits_are_settings(self):
         p = HERE.parent.parent / "settings" / "storage-daily.json"
         self.assertTrue(p.exists(), "no settings file for the report's limits")
@@ -432,6 +458,22 @@ MUTANTS += [
      "        flags = list(cfg.flagger(payload, rels))", "        flags = []"),
     ("TestBalance.test_D54c_a_payload_file_no_record_accounts_for_is_flagged",
      '        flags += [(r, "not accounted for by a package record") for r in rels if not ok(r)]', "        pass"),
+    ("TestBalance.test_D54c_only_a_root_owned_locked_custody_py_is_trusted_for_the_flags",
+     "    return S.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022",
+     "    return S.S_ISREG(st.st_mode) and not st.st_mode & 0o022"),
+    ("TestBalance.test_D54c_only_a_root_owned_locked_custody_py_is_trusted_for_the_flags",
+     "    return S.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022",
+     "    return S.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o002"),
+    ("TestBalance.test_D54c_only_a_root_owned_locked_custody_py_is_trusted_for_the_flags",
+     "    return S.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022",
+     "    return S.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o020"),
+    ("TestBalance.test_D54c_only_a_root_owned_locked_custody_py_is_trusted_for_the_flags",
+     "    return S.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022",
+     "    return st.st_uid == 0 and not st.st_mode & 0o022"),
+    ("TestBalance.test_D54c_an_untrusted_custody_py_is_never_run_and_the_cache_is_flagged",
+     "    if not locked(os.lstat(CUSTODY)):", "    if False:"),
+    ("TestBalance.test_D54c_an_untrusted_custody_py_is_never_run_and_the_cache_is_flagged",
+     '        flags = [("*", "content check failed: %s" % e)]', "        flags = []"),
     ("TestBalance.test_D55_mac_trash_waiting_over_the_limits_is_flagged",
      '    if waiting > lim["offload_wait_bytes"] or (oldest is not None and now - oldest > lim["offload_wait_days"] * DAY):',
      "    if False:"),

@@ -497,13 +497,18 @@ def installed_data_flags(root, rels):
     """data_flags from the installed custody.py, loaded only when root owns it and nobody else can
     write it (the repo copy is agent-writable and is never trusted for a check)."""
     import importlib.util
-    st = os.stat(CUSTODY)
-    if st.st_uid != 0 or st.st_mode & 0o022:
-        raise RuntimeError("%s is not root-owned and locked; no flag check" % CUSTODY)
+    if not locked(os.lstat(CUSTODY)):
+        raise RuntimeError("%s is not a root-owned file nobody else can write; no flag check" % CUSTODY)
     spec = importlib.util.spec_from_file_location("custody_installed", CUSTODY)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.data_flags(root, rels)
+
+
+def locked(st):
+    """True only for a regular file owned by root that neither group nor others can write."""
+    import stat as S
+    return S.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
 
 
 def payload_accounted(root):
