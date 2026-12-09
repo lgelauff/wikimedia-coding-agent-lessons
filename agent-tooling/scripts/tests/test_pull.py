@@ -1,7 +1,8 @@
 """Tests for hague_pull.py (storage policy v5, M5b; Annex C step 5b). Each test names the naive
 behaviour it catches. hague is a local folder behind a stand-in transport that records every
 remote call, so "hague untouched" is checked as: no write call, and the same bytes before and
-after. The real ssh/rsync transport is untested until Lodewijk allows its invocation.
+after. The real rsync runs locally with the shipped argv (E3022: local source, local
+destination, /bin/sh for the remote shell); ssh to hague itself is not tested here.
 
 MutantControls: each guard removed must make its test fail (see test_custody).
 
@@ -95,6 +96,22 @@ class FakeHague:
                 q = os.path.join(d, n)
                 out[os.path.relpath(q, self.root)] = Path(q).read_bytes()
         return out
+
+
+def local_transport(P):
+    """The real SshTransport with only the remote reach made local: rsync gets plain local paths,
+    and the remote shell is /bin/sh on this Mac. fetch() and put() and their argv are the
+    shipped ones, run with the real /usr/bin/rsync (E3022)."""
+    class LocalShell(P.SshTransport):
+        def remote(self, path):
+            return path
+
+        def _ssh(self, command):
+            r = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise P.C.Refused("sh failed (%d): %s" % (r.returncode, r.stderr.strip()[:300]))
+            return r.stdout
+    return LocalShell(host="")
 
 
 class PullBase(tc.Base):
@@ -212,6 +229,48 @@ class TestPull(PullBase):
         self.assertFalse(os.path.exists(t.p("/srv/proj/p2")))
         self.assertEqual([c[0] for c in t.writes()], ["put"])
 
+    def test_E3022_the_real_rsync_runs_the_exact_argv_of_a_pull_and_a_push(self):
+        # naive (main 32f105f): --protect-args, which openrsync (/usr/bin/rsync) does not know
+        t = local_transport(self.P)
+        rels = sorted(self.M.manifest_of(self.hague)[0])
+        Path(self.hague, "not-listed.txt").write_text("stays behind\n")
+        transit = os.path.join(self.tmp, "pull-transit")
+        t.fetch(self.hague, rels, transit, False)                          # a folder
+        self.assertEqual(self.M.manifest_of(transit)[0], {r: h for r, h in self.M.manifest_of(self.hague)[0].items()
+                                                          if r in rels})
+        one = os.path.join(self.tmp, "pull-one")
+        t.fetch(os.path.join(self.hague, "a.txt"), ["a.txt"], one, True)    # a single file
+        self.assertEqual(sorted(os.listdir(one)), ["a.txt"])
+        src = self.mac("topush-real")
+        rtransit = os.path.join(self.tmp, "hague-side", "pushed.push-transit-0123456789ab")
+        os.makedirs(os.path.dirname(rtransit))
+        t.put(src, sorted(self.M.manifest_of(src)[0]), rtransit, False)    # mkdir runs in /bin/sh
+        self.assertEqual(self.M.manifest_of(rtransit)[0], self.M.manifest_of(src)[0])
+        argv = self.P.fetch_argv(self.P.SshTransport().remote, "/srv/proj/ds", "/l", "/t", False)
+        self.assertEqual(argv, ["/usr/bin/rsync", "-rt", "--files-from=/l", "hague:/srv/proj/ds/", "/t/"])
+        self.assertEqual(self.P.remote_arg("hague", "/srv/a b"), "hague:'/srv/a b'")
+
+    def test_E3022_names_unsafe_for_hagues_shell_are_refused(self):
+        # naive (main 32f105f): --protect-args carried such names; without it the shell on hague
+        # would split or expand them
+        t = self.fake()
+        src = self.mac("topush-names")
+        self.row("proj/ds", "mac", src)
+        for bad in ("/srv/proj/a b", "/srv/proj/x;rm", "/srv/proj/$(id)", "/srv/proj/*", "/srv/proj/q'"):
+            with self.assertRaisesRegex(self.M.Refused, "cannot pass safely", msg=bad):
+                self.P.plan_push(self.cfg, "proj/ds", src, bad, t)
+        Path(self.hague, "c d.txt").write_text("spaced\n")                 # a remote file name
+        with self.assertRaisesRegex(self.M.Refused, "cannot pass safely"):
+            self.planned(t)
+        os.remove(os.path.join(self.hague, "c d.txt"))
+        plan = self.P.plan_pull(self.cfg, "proj/ds", "/srv/proj/ds", self.dest("ok"), t)
+        plan["files"]["e f.txt"] = "0" * 64                                # a plan made before the check
+        digest = self.P.save(self.cfg, plan)[0]
+        with self.assertRaisesRegex(self.M.Refused, "cannot pass safely"):
+            self.P.run(self.cfg, digest, t)
+        self.assertEqual([c for c in t.calls if c[0] == "fetch"], [])
+        self.P.plan_push(self.cfg, "proj/ds", src, "/srv/proj/ok-name_1.2", t)   # a plain name passes
+
     def test_B3_a_pull_or_push_path_must_belong_to_the_named_dataset(self):
         # V1-B3; naive: the card of the named dataset decides for any path
         other = tc.make(os.path.join(self.tmp, "hague", "srv", "other", "raw"))
@@ -319,6 +378,20 @@ class TestPullInvocation(unittest.TestCase):
 
 
 PULL_MUTANTS = [
+    ("TestPull.test_E3022_the_real_rsync_runs_the_exact_argv_of_a_pull_and_a_push",
+     '    return [RSYNC, "-rt", "--files-from=" + lst, remote(src_dir), transit + "/"]',
+     '    return [RSYNC, "-rt", "--protect-args", "--files-from=" + lst, remote(src_dir), transit + "/"]'),
+    ("TestPull.test_E3022_the_real_rsync_runs_the_exact_argv_of_a_pull_and_a_push",
+     '    return [RSYNC, "-rt", "--files-from=-", src_dir, remote(remote_transit + "/")]',
+     '    return [RSYNC, "-rt", "--protect-args", "--files-from=-", src_dir, remote(remote_transit + "/")]'),
+    ("TestPull.test_E3022_the_real_rsync_runs_the_exact_argv_of_a_pull_and_a_push",
+     '    return "%s:%s" % (host, shlex.quote(path))', '    return "%s:%s" % (host, path)'),
+    ("TestPull.test_E3022_names_unsafe_for_hagues_shell_are_refused",
+     'SAFE_NAME = re.compile(r"^[A-Za-z0-9._/+=,@%-]+$")', 'SAFE_NAME = re.compile(r"^.+$")'),
+    ("TestPull.test_E3022_names_unsafe_for_hagues_shell_are_refused",
+     '    check_names(remote_path, files)\n', ''),
+    ("TestPull.test_E3022_names_unsafe_for_hagues_shell_are_refused",
+     '    check_names(plan["remote_path"] if plan["kind"] == "pull" else plan["remote_dest"], plan["files"])\n', ''),
     ("TestPull.test_5b_1_a_wrong_hash_on_arrival_leaves_hague_untouched",
      "        if extra or missing or wrong:", "        if extra or missing:"),
     ("TestPull.test_5b_2_a_file_outside_the_plan_is_refused",

@@ -35,6 +35,7 @@ import importlib.util
 import json
 import os
 import re
+import re
 import shlex
 import shutil
 import subprocess
@@ -42,7 +43,11 @@ import sys
 
 HOST = "hague"                  # the ssh alias, as in the rest of the repo's docs
 SSH = "/usr/bin/ssh"
-RSYNC = "/usr/bin/rsync"
+RSYNC = "/usr/bin/rsync"      # openrsync on this Mac (protocol 29): no --protect-args (E3022)
+# What may reach the remote shell. Without --protect-args the remote path is split and expanded
+# by the shell on hague, so a plan whose remote path or file names hold anything else is refused,
+# and the remote path is quoted as well (E3022).
+SAFE_NAME = re.compile(r"^[A-Za-z0-9._/+=,@%-]+$")
 TRANSFER_DAYS = 7
 
 
@@ -95,16 +100,16 @@ class SshTransport:
         q = shlex.quote(remote_path)
         return self._ssh("if [ -e %s ] || [ -L %s ]; then echo yes; else echo no; fi" % (q, q)).strip() == "yes"
 
+    def remote(self, path):
+        return remote_arg(self.host, path)
+
     def fetch(self, remote_path, rels, transit, single):
         """Copy exactly rels from remote_path into transit (a new local folder)."""
         os.mkdir(transit)
         lst = os.path.join(transit, ".files-from")
         with open(lst, "w") as f:
             f.write("".join(r + "\n" for r in rels))
-        src = remote_path if single else remote_path.rstrip("/") + "/"
-        src_dir = os.path.dirname(remote_path) + "/" if single else src
-        r = subprocess.run([RSYNC, "-rt", "--protect-args", "--files-from=" + lst,
-                            "%s:%s" % (self.host, src_dir), transit + "/"],
+        r = subprocess.run(fetch_argv(self.remote, remote_path, lst, transit, single),
                            capture_output=True, text=True)
         os.unlink(lst)
         if r.returncode != 0:
@@ -113,9 +118,7 @@ class SshTransport:
     def put(self, local_path, rels, remote_transit, single):
         q = shlex.quote(remote_transit)
         self._ssh("mkdir %s" % q)
-        src_dir = os.path.dirname(local_path) + "/" if single else local_path.rstrip("/") + "/"
-        r = subprocess.run([RSYNC, "-rt", "--protect-args", "--files-from=-", src_dir,
-                            "%s:%s/" % (self.host, remote_transit)],
+        r = subprocess.run(put_argv(self.remote, local_path, remote_transit, single),
                            input="".join(r + "\n" for r in rels), capture_output=True, text=True)
         if r.returncode != 0:
             raise Refused("rsync failed (%d): %s" % (r.returncode, r.stderr.strip()[:300]))
@@ -123,6 +126,33 @@ class SshTransport:
     def rename(self, remote_from, remote_to):
         a, b = shlex.quote(remote_from), shlex.quote(remote_to)
         self._ssh("set -e; test ! -e %s; mv -n %s %s; test -e %s" % (b, a, b, b))
+
+
+def remote_arg(host, path):
+    """host:path for rsync, the path quoted for the remote shell (E3022)."""
+    return "%s:%s" % (host, shlex.quote(path))
+
+
+def fetch_argv(remote, remote_path, lst, transit, single):
+    """rsync's argv for a pull; REMOTE turns a hague path into rsync's source argument."""
+    src_dir = os.path.dirname(remote_path) + "/" if single else remote_path.rstrip("/") + "/"
+    return [RSYNC, "-rt", "--files-from=" + lst, remote(src_dir), transit + "/"]
+
+
+def put_argv(remote, local_path, remote_transit, single):
+    """rsync's argv for a push; the file list comes on stdin."""
+    src_dir = os.path.dirname(local_path) + "/" if single else local_path.rstrip("/") + "/"
+    return [RSYNC, "-rt", "--files-from=-", src_dir, remote(remote_transit + "/")]
+
+
+def check_names(remote_path, rels):
+    """E3022: without --protect-args, a remote path or file name with whitespace or a shell
+    metacharacter would be split or expanded on hague: refuse the plan."""
+    bad = [x for x in [remote_path] + sorted(rels) if not SAFE_NAME.match(x) or x.startswith("-")]
+    if bad:
+        raise Refused("names rsync cannot pass safely to hague's shell (whitespace or shell "
+                      "characters; only letters, digits and ._/+=,@%%- are allowed): %s"
+                      % ", ".join(repr(x) for x in bad[:5]))
 
 
 def parse_sums(text):
@@ -178,7 +208,9 @@ def plan_pull(cfg, dataset, remote_path, local_dest, transport):
     why = allowed_personal(cfg, ds_rows, None, dloc)
     if why:
         raise Refused(why)
+    check_names(remote_path, [])
     files = transport.hashes(remote_path)
+    check_names(remote_path, files)
     single = not transport.is_dir(remote_path)
     return {"kind": "pull", "dataset_id": dataset, "host": HOST, "remote_path": remote_path,
             "local_dest": local_dest, "files": files, "single": single}
@@ -190,6 +222,7 @@ def plan_push(cfg, dataset, local_path, remote_dest, transport):
         raise Refused("source is in a denied folder")
     if not os.path.isabs(remote_dest):
         raise Refused("remote destination must be absolute")
+    check_names(remote_dest, [])
     ds_rows = dataset_rows(cfg, dataset)
     if not ds_rows:
         raise Refused("no live register rows for %s" % dataset)
@@ -202,6 +235,7 @@ def plan_push(cfg, dataset, local_path, remote_dest, transport):
     if transport.exists(remote_dest):
         raise Refused("remote destination exists; nothing is overwritten: %s" % remote_dest)
     files, _ = C.manifest_of(local_path)
+    check_names(remote_dest, files)
     return {"kind": "push", "dataset_id": dataset, "host": HOST, "local_path": local_path,
             "remote_dest": remote_dest, "files": files, "single": os.path.isfile(local_path)}
 
@@ -259,6 +293,7 @@ def run(cfg, digest, transport):
         raise Refused("plan %s is not a transfer plan" % full[:12])
     if cfg.now() - plan["created"] >= TRANSFER_DAYS * C.DAY:
         raise Refused("plan %s is older than 7 days: make a new one" % full[:12])
+    check_names(plan["remote_path"] if plan["kind"] == "pull" else plan["remote_dest"], plan["files"])
     if plan["kind"] == "pull":
         return run_pull(cfg, full, plan, transport)
     return run_push(cfg, full, plan, transport)
