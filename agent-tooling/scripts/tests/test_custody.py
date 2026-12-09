@@ -13,12 +13,15 @@ the UUID and mount checks run on a real volume. The system-immutable flag needs 
 are made with the user flag (uchg) through the same code (as in test_cold_seal).
 
 Root-only behaviour (privilege drop, apply as root, no root-owned file after a sudo run) is in
-`custody.py selftest` and untested until the swap.
+`custody.py selftest`. TestSelftest runs its sudo branch with the test user standing in for
+root; the real root run is step 4 of the install.
 
 Run: python3 -m unittest agent-tooling.scripts.tests.test_custody
 """
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -30,6 +33,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = Path(os.environ.get("CUSTODY_SCRIPT") or HERE.parent / "custody.py")
@@ -2070,6 +2074,60 @@ class TestRound6(Base):
         self.assertEqual(os.readlink(os.path.join(v, "lib64")), "lib")
 
 
+class TestSelftest(Base):
+    """SELFTEST-1 (E2986). Naive: custody.py 15832dd. Root is simulated: the test user stands in
+    for root, and root_state_ok accepts only folders in a stand-in ROOT_STATE, as on the Mac,
+    where the caller's home is not root-owned."""
+
+    def as_sudo(self, ok=None):
+        parent = os.path.join(self.tmp, "usr-local-custody")
+        os.mkdir(parent, 0o755)
+        real = self.M.root_state_ok
+        within = lambda cfg: (os.path.dirname(os.path.normpath(cfg.root_state)) == parent
+                              and real(cfg))
+        for name, value in (("ROOT_STATE", parent), ("root_state_ok", ok or within)):
+            p = mock.patch.object(self.M, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        return parent
+
+    def selftest(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.M.selftest(self.home, sudo=True, uid=os.getuid())
+        return rc, out.getvalue()
+
+    def test_SELFTEST_1_a_sudo_selftest_keeps_its_root_state_in_ROOT_STATE_and_removes_it(self):
+        # naive (15832dd): the scratch root state sat under the caller's home: Refused in setup
+        parent = self.as_sudo()
+        rc, out = self.selftest()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS root part: effective user dropped to the caller", out)
+        self.assertIn("PASS root part: apply as root removes, leaves no root-owned file", out)
+        self.assertNotIn("FAIL", out)
+        self.assertEqual(os.listdir(parent), [])                       # removed again
+
+    def test_SELFTEST_1_a_setup_failure_is_a_FAIL_line_and_a_non_zero_exit(self):
+        # naive (15832dd): setup died with a bare Refused, or ran on and reported success
+        parent = self.as_sudo(ok=lambda cfg: False)                   # root state not root-owned
+        rc, out = self.selftest()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL setup: scratch root state in %s (run storage_root_install first)" % parent, out)
+        self.assertNotIn("PASS", out)
+        self.assertEqual(out.count("FAIL"), 1, out)                    # one failure, one line
+        self.assertEqual(os.listdir(parent), [])                       # removed even so
+        os.rmdir(parent)                                               # ROOT_STATE missing
+        rc, out = self.selftest()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FileNotFoundError", out)
+        with mock.patch.object(self.M, "store_manifest", side_effect=OSError("disk full")):
+            rc, out = self.selftest()                                  # any other setup step
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL setup  (OSError: disk full)", out)
+        self.assertEqual([n for n in os.listdir(os.path.join(self.home, "agent"))
+                          if n.startswith(".custody-selftest-")], [])
+
+
 # ============================================================== invocation
 
 class TestInvocation(unittest.TestCase):
@@ -2454,6 +2512,19 @@ MUTANTS += [
     ("TestRound6.test_N5_4_restore_makes_only_python_links_into_the_venv_or_a_system_python",
      "                and (strictly_under(aim, origin) or any(under(aim, s) for s in system_pythons(cfg)))):",
      "                and True):"),
+    ("TestSelftest.test_SELFTEST_1_a_sudo_selftest_keeps_its_root_state_in_ROOT_STATE_and_removes_it",
+     "dir=ROOT_STATE if sudo else base)",
+     "dir=base)"),
+    ("TestSelftest.test_SELFTEST_1_a_sudo_selftest_keeps_its_root_state_in_ROOT_STATE_and_removes_it",
+     "            as_uid(root_uid, lambda: shutil.rmtree(scratch_root, ignore_errors=True))",
+     "            pass"),
+    ("TestSelftest.test_SELFTEST_1_a_setup_failure_is_a_FAIL_line_and_a_non_zero_exit",
+     "            raise SetupFailed()",
+     "            raise"),
+    ("TestSelftest.test_SELFTEST_1_a_setup_failure_is_a_FAIL_line_and_a_non_zero_exit",
+     "    except Exception as e:   # noqa: any other setup failure is a FAIL line too, never a bare exit\n"
+     "        results.append((\"FAIL\", \"setup\", \"%s: %s\" % (type(e).__name__, e)))\n",
+     ""),
     ("TestRound6.test_N6_1_a_real_header_under_another_name_is_no_pyc",
      '        if len(parts) >= 2 and parts[-2] == "__pycache__" and parts[-1].endswith(".pyc"):',
      '        if len(parts) >= 2 and parts[-2] == "__pycache__":'),
@@ -2574,7 +2645,8 @@ class MutantControls(unittest.TestCase):
             "TestRound5.test_offload_job_runs_hourly_and_when_a_volume_mounts",
         }
         missing = []
-        for cls in (TestStep5, TestStep8, TestFixRound, TestFixRound2, TestRound5, TestRound6):
+        for cls in (TestStep5, TestStep8, TestFixRound, TestFixRound2, TestRound5, TestRound6,
+                    TestSelftest):
             for name in dir(cls):
                 tid = "%s.%s" % (cls.__name__, name)
                 if name.startswith("test_") and tid not in covered and tid not in exempt:
