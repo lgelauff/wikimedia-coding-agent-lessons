@@ -516,11 +516,17 @@ class TestCustodyDrive(unittest.TestCase):
             "sys.exit(json.load(open(%r)).get(sys.argv[-1], 0) if os.path.exists(%r) else 0)\n"
             % (self.rec, self.codes, self.codes))
         os.chmod(fake, 0o755)
-        self.bin = self.build(Path(self.src).read_text(), "-DPYTHON=\"%s\"" % fake,
-                              "-DCUSTODY=\"/fixed/custody.py\"", "-DRUN_UID=%d" % os.getuid(),
-                              "-DTEST_HOME=\"%s\"" % self.home)
+        self.fake = fake
+        self.bin = self.build(Path(self.src).read_text(), "-DRUN_UID=%d" % os.getuid())
 
-    def build(self, text, *defs):
+    def build(self, text, *defs, shipped=False):
+        """A test build always runs the recorder, never /usr/bin/python3 with the installed
+        custody.py, whatever a mutant does to the uid check (12-09 15:20: one did, and ran the
+        real purge and trash-offload against the real home). Only the shipped build has the
+        real paths, and it is never run."""
+        if not shipped:
+            defs = ("-DPYTHON=\"%s\"" % self.fake, "-DCUSTODY=\"/fixed/custody.py\"",
+                    "-DTEST_HOME=\"%s\"" % self.home) + defs
         c = os.path.join(self.tmp, "custody_drive_%d.c" % len(os.listdir(self.tmp)))
         Path(c).write_text(text)
         out = c[:-2]
@@ -568,14 +574,14 @@ class TestCustodyDrive(unittest.TestCase):
         self.assertRegex(self.log(), r"(?m)^\S+ end purge=3 trash-offload=0$")
 
     def test_it_runs_only_as_its_user(self):
-        other = self.build(Path(self.src).read_text(), "-DRUN_UID=%d" % (os.getuid() + 1),
-                           "-DTEST_HOME=\"%s\"" % self.home)
+        other = self.build(Path(self.src).read_text(), "-DRUN_UID=%d" % (os.getuid() + 1))
         r = self.run_bin(binary=other)
         self.assertEqual(r.returncode, 2)
         self.assertIn("runs only as uid", r.stderr)
+        self.assertEqual(self.calls(), [])
 
     def test_the_shipped_build_has_the_fixed_paths_and_no_test_hook(self):
-        shipped = self.build(Path(self.src).read_text())
+        shipped = self.build(Path(self.src).read_text(), shipped=True)
         data = Path(shipped).read_bytes()
         for want in (b"/usr/bin/python3", b"/usr/local/bin/custody.py", b"/agent/notes/data-locations/custody/custody-drive.log",
                      b"PATH=/usr/bin:/bin:/usr/sbin:/sbin"):
