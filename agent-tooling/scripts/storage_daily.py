@@ -13,10 +13,13 @@ custody job runs at a time (M9): this job takes its own lock, runs only on mains
 the Mac slot is free, and runs its steps one after another:
   1. `custody.py ingest`      receipts into the shadow register (the trial; A1)
   2. `data_locations_check.py` on the canonical register, read-only (it refuses any other TSV)
-  3. `custody.py purge`       trash entries older than 7 days, gate re-run for each
-  4. `custody.py reaper`      expired scratch leases: listed first, removed after 48 h
-  5. `worktree_guard.py report`
-  6. the remote check:
+  3. `custody.py reaper`      expired scratch leases: listed first, removed after 48 h
+  4. `worktree_guard.py report`
+  `custody.py purge` is not run here: it reads the drive's trash, which macOS (TCC) refuses to a
+  launchd job's python. /usr/local/bin/custody-drive runs it, then `custody.py trash-offload`,
+  from the offload job, and holds the one Full Disk Access grant (E3001); this report reads its
+  log, notes/data-locations/custody/custody-drive.log, and never lists the drive itself.
+  5. the remote check:
      - a remote row (hague, hf-private, hf-public, other) that turned `removed` in the last 14
        days without a plan digest that the custody log knows: an incident (M3, remote route);
        A removed row listed in custody/remote-removed-baseline.tsv, with the same updated_at,
@@ -25,7 +28,7 @@ the Mac slot is free, and runs its steps one after another:
      - a present remote row whose last verification is over 14 days old (M9).
      Toolforge rows are left out: Toolforge is scratch space only and never counts as a copy
      (Lodewijk, 2026-12-07).
-  7. the balance report (Lodewijk, 2026-12-08, E2865: space must not fill faster than it is freed):
+  6. the balance report (Lodewijk, 2026-12-08, E2865: space must not fill faster than it is freed):
      - everything blocked for more than 7 days, by reason, with the one command that clears it, or
        "no command: Lodewijk" where none exists (never an invented one). Sources: blocked
        `custody.py` plans and purge skips in the custody log, and worktree_retire refusals. Not
@@ -63,6 +66,7 @@ REMOTE_RECEIPT_DAYS = 14
 TURNED_DAYS = 14
 HEX64 = re.compile(r"\b[0-9a-f]{64}\b")
 HEX64_FULL = re.compile(r"^[0-9a-f]{64}$")
+DRIVE_END = re.compile(r"^(\S+) end purge=(-?\d+) trash-offload=(-?\d+)$")
 DAY = 86400.0
 STUCK_DAYS = 7
 UNTIERED_DAYS = 14
@@ -105,6 +109,7 @@ class Cfg:
         self.home = home
         self.register = os.path.join(notes, "DATA-LOCATIONS.tsv")
         self.custody_log = os.path.join(notes, "custody", "custody-log.jsonl")
+        self.drive_log = os.path.join(notes, "custody", "custody-drive.log")   # custody-drive (E3001)
         self.remote_baseline = os.path.join(notes, "custody", "remote-removed-baseline.tsv")
         self.reports = os.path.join(notes, "daily")
         self.lock = os.path.join(home, "agent", "run", "storage-daily.lock")
@@ -115,7 +120,6 @@ class Cfg:
         self.steps = [
             ("ingest", [custody, "ingest"]),
             ("checker", ["/usr/bin/python3", os.path.join(HERE, "data_locations_check.py")]),
-            ("purge", [custody, "purge"]),
             ("reaper", [custody, "reaper"]),
             ("worktree guard", ["/usr/bin/python3", os.path.join(HERE, "worktree_guard.py"), "report"]),
         ]
@@ -125,7 +129,6 @@ class Cfg:
         self.now = time.time
         self.free = lambda p: shutil.disk_usage(p).free
         self.staging = os.path.join(home, "agent", "trash-staging")
-        self.drive_trash = os.path.join(self.drive, ".custody-trash")
         self.flagger = installed_data_flags          # D54: custody.py's data-content check
         self.accounted = payload_accounted           # D54: worktree_retire's package-record rule
         self.limits = None                           # D55: None reads SETTINGS
@@ -631,30 +634,76 @@ def cache_flags(cfg, entry):
     return flags
 
 
+DRIVE_STEPS_DAYS = 7
+DRIVE_LOG_TAIL = 1 << 20
+DRIVE_RUN_LINES = 60
+
+
+def drive_run(path):
+    """The last complete custody-drive run in its log: (end epoch, {step: exit}, lines), or None.
+    A run is the lines from a 'start' line to its 'end purge=N trash-offload=M' line."""
+    from datetime import datetime
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - DRIVE_LOG_TAIL))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for i in range(len(lines) - 1, -1, -1):
+        m = DRIVE_END.match(lines[i])
+        if not m:
+            continue
+        start = max((j for j in range(i) if lines[j].endswith(" start")), default=None)
+        if start is None:
+            return None
+        try:
+            end = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+        except ValueError:
+            return None
+        return end, {"purge": int(m.group(2)), "trash-offload": int(m.group(3))}, lines[start:i + 1]
+    return None
+
+
+def drive_lines(cfg, now):
+    """D55 with E3001: when the drive steps last ran, their exit codes, and their output."""
+    run = drive_run(cfg.drive_log)
+    if run is None:
+        return ["- FLAG: drive steps (custody-drive: purge, trash-offload) never ran; no log at %s"
+                % cfg.drive_log], []
+    end, codes, lines = run
+    days = (now - end) / DAY
+    head = ["- %sdrive steps last ran %.1f days ago (%s): purge exit %d, trash-offload exit %d" % (
+        "FLAG: " if days > DRIVE_STEPS_DAYS or any(codes.values()) else "", days,
+        time.strftime("%Y-%m-%d %H:%M", time.localtime(end)), codes["purge"], codes["trash-offload"])]
+    body = ["    " + l for l in lines[-DRIVE_RUN_LINES:]]
+    return head, body
+
+
 def trash_report(cfg):
-    """(caches lines, offload lines). D54 part 3: every worktree cache in the trash, with owner,
-    origin, size, the content flags re-derived from its payload (entry.json is not trusted for
-    them) and the one restore command. D55: Mac trash still waiting, and the offload job's pulse."""
+    """(caches lines, offload lines). D54 part 3: every worktree cache in the Mac trash staging,
+    with owner, origin, size, the content flags re-derived from its payload (entry.json is not
+    trusted for them) and the one restore command; the drive's trash is shown as custody-drive's
+    last run (E3001), never listed here. D55: Mac trash still waiting, the offload's pulse, and
+    when the drive steps last ran."""
     now, lim = cfg.now(), read_limits(cfg)
     caches = []
     staged = trash_list(cfg.staging)
-    drive = trash_list(cfg.drive_trash)
-    for where, items in (("mac", staged), ("drive", drive)):
-        for entry, meta in items:
-            if not meta or meta.get("kind") != "worktree-cache":
-                continue
-            flags = cache_flags(cfg, entry)
-            caches.append("- %s %s (%s, %s), owner %s: %s" % (
-                "FLAG" if flags else "ok", meta.get("origin", "?"), where, hb(tree_bytes(entry)),
-                meta.get("owner", "?"), "%d file(s) flagged" % len(flags) if flags else "nothing flagged"))
-            caches += ["    - %s: %s" % (r, why) for r, why in flags[:20]]
-            if len(flags) > 20:
-                caches.append("    - ... and %d more" % (len(flags) - 20))
-            caches.append("    restore: %s restore %s" % (CUSTODY, shlex.quote(entry)))
+    for entry, meta in staged:
+        if not meta or meta.get("kind") != "worktree-cache":
+            continue
+        flags = cache_flags(cfg, entry)
+        caches.append("- %s %s (%s, %s), owner %s: %s" % (
+            "FLAG" if flags else "ok", meta.get("origin", "?"), "mac", hb(tree_bytes(entry)),
+            meta.get("owner", "?"), "%d file(s) flagged" % len(flags) if flags else "nothing flagged"))
+        caches += ["    - %s: %s" % (r, why) for r, why in flags[:20]]
+        if len(flags) > 20:
+            caches.append("    - ... and %d more" % (len(flags) - 20))
+        caches.append("    restore: %s restore %s" % (CUSTODY, shlex.quote(entry)))
     if not caches:
-        caches = ["no worktree caches in the trash"]
-    if not os.path.isdir(cfg.drive_trash):
-        caches.append("(drive trash not mounted: only the Mac staging was read)")
+        caches = ["no worktree caches in the Mac trash staging"]
+    head, body = drive_lines(cfg, now)
+    caches += ["drive trash: not read by this job (TCC); custody-drive's last run:"] + (body or ["    none"])
 
     waiting = sum(tree_bytes(e) for e, _ in staged)
     oldest = min((os.lstat(e).st_mtime for e, _ in staged), default=None)
@@ -670,7 +719,7 @@ def trash_report(cfg):
             lim["offload_silence_hours"], "never" if last is None else time.strftime("%Y-%m-%d %H:%M", time.localtime(last))))
     else:
         off.append("- trash offload last ran %.1f h ago" % ((now - last) / 3600))
-    return caches, off
+    return caches, off + head
 
 
 def slot_busy(cfg):

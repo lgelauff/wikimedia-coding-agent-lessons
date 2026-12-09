@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import date
 from pathlib import Path
@@ -352,10 +353,62 @@ class TestBalance(Base):
                                       if Path(root, r).read_bytes()[:4] == b"PAR1"]
         accounted = lambda root: (lambda rel: not rel.endswith(".unrecorded"))
         base = dict(today=lambda: TODAY, now=lambda: NOW, flagger=flagger, accounted=accounted,
-                    drive_trash=os.path.join(self.tmp, "no-drive"),
                     limits={"offload_wait_bytes": 10, "offload_wait_days": 2, "offload_silence_hours": 24})
         base.update(kw)
-        return self.M.Cfg(self.tmp, **base)
+        cfg = self.M.Cfg(self.tmp, **base)
+        cfg.drive_trash = os.path.join(self.tmp, "no-drive")   # older code listed the real drive here
+        return cfg
+
+    def drive_log(self, *runs, tail=""):
+        """Write custody-drive's log: each run is (end epoch, purge exit, offload exit, output)."""
+        stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t))
+        text = ""
+        for end, p, o, out in runs:
+            text += "%s start\n%s step purge\n%s%s exit purge %d\n%s step trash-offload\n%s exit trash-offload %d\n" \
+                    "%s end purge=%d trash-offload=%d\n" % (stamp(end - 60), stamp(end - 59), out, stamp(end - 30), p,
+                                                           stamp(end - 29), stamp(end), o, stamp(end), p, o)
+        os.makedirs(os.path.dirname(self.cfg.drive_log), exist_ok=True)
+        Path(self.cfg.drive_log).write_text(text + tail)
+
+    def test_E3001_the_daily_run_has_no_purge_step(self):
+        # naive (main 5db6a33): the launchd job's python ran purge and met EPERM on the drive (12-09)
+        steps = self.M.Cfg(self.tmp).steps
+        self.assertNotIn("purge", [n for n, _ in steps])
+        self.assertFalse([a for _, argv in steps for a in argv if a == "purge"])
+        self.assertEqual([n for n, _ in steps], ["ingest", "checker", "reaper", "worktree guard"])
+
+    def test_E3001_the_drive_trash_is_never_listed_only_the_launcher_log_is_read(self):
+        # naive (main 5db6a33): trash_report listed /Volumes/Research/.custody-trash itself
+        self.cfg = self.trash_cfg()
+        os.makedirs(os.path.join(self.cfg.drive_trash, "2026-12-01", "1-.venv"))
+        Path(self.cfg.drive_trash, "2026-12-01", "1-.venv", "entry.json").write_text(
+            json.dumps({"kind": "worktree-cache", "origin": "/w/on-drive", "owner": "X"}))
+        seen = []
+        real = self.M.trash_list
+        self.M.trash_list = lambda top: seen.append(top) or real(top)
+        try:
+            self.drive_log((NOW - DAY, 0, 0, "purged 1, skipped 0; free 1 -> 2 bytes\n"))
+            caches, off = self.M.trash_report(self.cfg)
+        finally:
+            self.M.trash_list = real
+        self.assertEqual(seen, [self.cfg.staging])
+        text = "\n".join(caches)
+        self.assertNotIn("/w/on-drive", text)
+        self.assertIn("custody-drive's last run", text)
+        self.assertIn("purged 1, skipped 0", text)
+
+    def test_E3001_drive_steps_last_ran_is_reported_and_flagged_over_7_days_or_on_a_failed_step(self):
+        # naive (main 5db6a33): no such line
+        self.cfg = self.trash_cfg()
+        line = lambda: [l for l in self.M.trash_report(self.cfg)[1] if "drive steps" in l][0]
+        self.assertIn("FLAG: drive steps (custody-drive: purge, trash-offload) never ran", line())
+        self.drive_log((NOW - 9 * DAY, 2, 0, ""), (NOW - DAY, 0, 0, ""), tail="x start\n")   # a run in progress
+        self.assertTrue(line().startswith("- drive steps last ran 1.0 days ago"), line())
+        self.drive_log((NOW - 8 * DAY, 0, 0, ""))
+        self.assertIn("FLAG: drive steps last ran 8.0 days ago", line())
+        self.drive_log((NOW - DAY, 0, 0, ""), (NOW - 3600, 0, 3, ""))
+        self.assertIn("FLAG: drive steps last ran 0.0 days ago", line())
+        self.assertIn("trash-offload exit 3", line())
 
     def test_D54c_a_trashed_cache_with_data_content_is_flagged_with_owner_and_restore(self):
         self.cfg = self.trash_cfg()
@@ -437,6 +490,122 @@ class TestBalance(Base):
             self.assertIn(h, text)
 
 
+CLANG = "/usr/bin/clang"
+DRIVE_SRC = HERE.parent / "custody_drive.c"
+
+
+@unittest.skipUnless(os.path.exists(CLANG), "no clang: the launcher is not built here")
+class TestCustodyDrive(unittest.TestCase):
+    """E3001: custody-drive takes no arguments and runs exactly the two fixed commands. The test
+    build points PYTHON at a recorder and HOME at a test folder with -D; the shipped build
+    defines none of them."""
+    src = DRIVE_SRC
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="drive-", dir=TEST_ROOT))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(self.home, "agent", "notes", "data-locations", "custody"))
+        self.rec = os.path.join(self.tmp, "calls.jsonl")
+        self.codes = os.path.join(self.tmp, "codes.json")
+        fake = os.path.join(self.tmp, "fake-python")
+        Path(fake).write_text(
+            "#!/usr/bin/python3 -I\nimport json, os, sys\n"
+            "open(%r, 'a').write(json.dumps({'argv': sys.argv[1:], 'env': dict(os.environ)}) + '\\n')\n"
+            "print('ran', sys.argv[-1])\n"
+            "sys.exit(json.load(open(%r)).get(sys.argv[-1], 0) if os.path.exists(%r) else 0)\n"
+            % (self.rec, self.codes, self.codes))
+        os.chmod(fake, 0o755)
+        self.bin = self.build(Path(self.src).read_text(), "-DPYTHON=\"%s\"" % fake,
+                              "-DCUSTODY=\"/fixed/custody.py\"", "-DRUN_UID=%d" % os.getuid(),
+                              "-DTEST_HOME=\"%s\"" % self.home)
+
+    def build(self, text, *defs):
+        c = os.path.join(self.tmp, "custody_drive_%d.c" % len(os.listdir(self.tmp)))
+        Path(c).write_text(text)
+        out = c[:-2]
+        subprocess.run([CLANG, "-O2", "-Wall", "-Wextra", "-Werror", *defs, "-o", out, c], check=True,
+                       capture_output=True)
+        return out
+
+    def run_bin(self, *args, binary=None):
+        return subprocess.run([binary or self.bin, *args], capture_output=True, text=True,
+                              env={"LEAK": "1", "PATH": "/tmp/evil", "PYTHONPATH": "/tmp/evil"})
+
+    def calls(self):
+        if not os.path.exists(self.rec):
+            return []
+        return [json.loads(l) for l in Path(self.rec).read_text().splitlines()]
+
+    def log(self):
+        return Path(self.home, "agent", "notes", "data-locations", "custody", "custody-drive.log").read_text()
+
+    def test_it_refuses_any_argument_and_runs_nothing(self):
+        for args in (["purge"], ["--help"], [""]):
+            r = self.run_bin(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("takes no arguments", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_it_runs_exactly_the_two_commands_with_a_cleared_environment_and_logs_both_exits(self):
+        r = self.run_bin()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertEqual([c["argv"] for c in calls], [["-I", "/fixed/custody.py", "purge"],
+                                                     ["-I", "/fixed/custody.py", "trash-offload"]])
+        for c in calls:
+            self.assertEqual(c["env"].get("HOME"), self.home)
+            self.assertEqual(c["env"].get("PATH"), "/usr/bin:/bin:/usr/sbin:/sbin")
+            self.assertNotIn("LEAK", c["env"])
+            self.assertNotIn("PYTHONPATH", c["env"])
+        log = self.log()
+        self.assertIn("ran purge", log)
+        self.assertRegex(log, r"(?m)^\S+ end purge=0 trash-offload=0$")
+        Path(self.codes).write_text(json.dumps({"purge": 3}))               # a failed step: both still run
+        r = self.run_bin()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(self.calls()), 4)
+        self.assertRegex(self.log(), r"(?m)^\S+ end purge=3 trash-offload=0$")
+
+    def test_it_runs_only_as_its_user(self):
+        other = self.build(Path(self.src).read_text(), "-DRUN_UID=%d" % (os.getuid() + 1),
+                           "-DTEST_HOME=\"%s\"" % self.home)
+        r = self.run_bin(binary=other)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("runs only as uid", r.stderr)
+
+    def test_the_shipped_build_has_the_fixed_paths_and_no_test_hook(self):
+        shipped = self.build(Path(self.src).read_text())
+        data = Path(shipped).read_bytes()
+        for want in (b"/usr/bin/python3", b"/usr/local/bin/custody.py", b"/agent/notes/data-locations/custody/custody-drive.log",
+                     b"PATH=/usr/bin:/bin:/usr/sbin:/sbin"):
+            self.assertIn(want, data)
+        self.assertNotIn(self.tmp.encode(), data)
+        self.assertNotIn(b"/fixed/", data)
+
+    def test_mutants_of_the_launcher_are_caught(self):
+        text = Path(self.src).read_text()
+        for old, new, test in (
+                ("    if (argc != 1) {", "    if (0) {", "test_it_refuses_any_argument_and_runs_nothing"),
+                ("rc = posix_spawn(&pid, PYTHON, &fa, NULL, argv, envp);",
+                 "extern char **environ; rc = posix_spawn(&pid, PYTHON, &fa, NULL, argv, environ);",
+                 "test_it_runs_exactly_the_two_commands_with_a_cleared_environment_and_logs_both_exits"),
+                ('    offload = run(logfd, envp, "trash-offload");', '    offload = purge ? 0 : run(logfd, envp, "trash-offload");',
+                 "test_it_runs_exactly_the_two_commands_with_a_cleared_environment_and_logs_both_exits"),
+                ("    if (getuid() != RUN_UID) {", "    if (0) {", "test_it_runs_only_as_its_user")):
+            with self.subTest(old):
+                self.assertEqual(text.count(old), 1)
+                d = os.path.realpath(tempfile.mkdtemp(prefix="drive-mutant-", dir=TEST_ROOT))
+                try:
+                    Path(d, "custody_drive.c").write_text(text.replace(old, new))
+                    cls = type("MutantDrive", (TestCustodyDrive,), {"src": os.path.join(d, "custody_drive.c")})
+                    res = unittest.TestResult()
+                    cls(test).run(res)
+                    self.assertFalse(res.wasSuccessful(), "mutant survived: %s" % new)
+                finally:
+                    shutil.rmtree(d, ignore_errors=True)
+
+
 class TestInvocation(unittest.TestCase):
     def test_the_launchd_template_runs_the_daily_job(self):
         import plistlib
@@ -455,6 +624,24 @@ class TestInvocation(unittest.TestCase):
 
 
 MUTANTS = [
+    ("TestBalance.test_E3001_the_daily_run_has_no_purge_step",
+     '            ("reaper", [custody, "reaper"]),',
+     '            ("purge", [custody, "purge"]),\n            ("reaper", [custody, "reaper"]),'),
+    ("TestBalance.test_E3001_the_drive_trash_is_never_listed_only_the_launcher_log_is_read",
+     "    for entry, meta in staged:",
+     "    for entry, meta in staged + trash_list(cfg.drive_trash):"),
+    ("TestBalance.test_E3001_the_drive_trash_is_never_listed_only_the_launcher_log_is_read",
+     '    caches += ["drive trash: not read by this job (TCC); custody-drive\'s last run:"] + (body or ["    none"])',
+     "    pass"),
+    ("TestBalance.test_E3001_drive_steps_last_ran_is_reported_and_flagged_over_7_days_or_on_a_failed_step",
+     "DRIVE_STEPS_DAYS = 7", "DRIVE_STEPS_DAYS = 70"),
+    ("TestBalance.test_E3001_drive_steps_last_ran_is_reported_and_flagged_over_7_days_or_on_a_failed_step",
+     '"FLAG: " if days > DRIVE_STEPS_DAYS or any(codes.values()) else ""',
+     '"FLAG: " if days > DRIVE_STEPS_DAYS else ""'),
+    ("TestBalance.test_E3001_drive_steps_last_ran_is_reported_and_flagged_over_7_days_or_on_a_failed_step",
+     "    for i in range(len(lines) - 1, -1, -1):", "    for i in range(len(lines)):"),
+    ("TestBalance.test_E3001_drive_steps_last_ran_is_reported_and_flagged_over_7_days_or_on_a_failed_step",
+     "    return caches, off + head", "    return caches, off"),
     ("TestStep9Remote.test_E2995_removals_from_before_custody_are_baselined_and_later_ones_still_flagged",
      "            if baseline_key(r) in baseline:\n                continue\n", ""),
     ("TestStep9Remote.test_E2995_removals_from_before_custody_are_baselined_and_later_ones_still_flagged",

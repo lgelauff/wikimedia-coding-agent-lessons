@@ -1936,7 +1936,7 @@ class TestRound5(Base):
         # the user install step, not by this module)
         t = Path(SCRIPT).parent.parent / "settings" / "launchd" / "org.agent.custody-trash-offload.plist.in"
         job = plistlib.loads(t.read_bytes())
-        self.assertEqual(job["ProgramArguments"][-2:], ["/usr/local/bin/custody.py", "trash-offload"])
+        self.assertEqual(job["ProgramArguments"], ["/usr/local/bin/custody-drive"])   # E3001: it runs
         for arg in job["ProgramArguments"]:            # the installed, root-owned copy only
             self.assertTrue(not arg.startswith("/") or arg.startswith(("/usr/local/bin/", "/usr/bin/")), arg)
             self.assertNotIn("@REPO@", arg)
