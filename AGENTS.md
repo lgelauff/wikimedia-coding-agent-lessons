@@ -40,9 +40,10 @@ threat model and name paths. Read them locally.
 ## The operating contract — non-negotiable
 
 - **The boundary.** `~/dev/`, `~/agent/`, and `/usr/local/bin/` are the only writable locations
-  (the latter two via `extra_allowed_paths`). Plus, for every agent: read the research vault
-  (`~/Documents/GitHub/research-vault`) and add to its `inbox/` (drop files, append to
-  `pending.txt`) — never edit the rest of the vault (Lodewijk, 2026-09-27).
+  (the latter two via `extra_allowed_paths`). Plus, for every agent: standing permission to read and
+  write the research vault (`~/Documents/GitHub/research-vault`) the correct way: add via `inbox/`
+  (drop files, append to `pending.txt`); `index.json`, `cache/` and `pdfs/` change only through
+  `ingest.py`, never by hand (Lodewijk, 2026-12-09; replaces the inbox-only wording of 2026-09-27).
   Plus, for every agent: copy into the Research drive's `/Volumes/Research/incoming/` and
   `/Volumes/Research/datasets/` under all conditions of the drive-copy line in
   `agent-tooling/OPERATING-NOTES.md` (volume UUID checked first; copy only, never overwrite, move

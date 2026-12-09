@@ -38,8 +38,9 @@ director). `AAA-00 sessions coordinator`; one director per section (`<S>DR-00`).
 a proposal. When done: commits pushed or handed over, outputs saved, jobs handed over, STATE
 updated; title `— done`; end messages with **Ready to archive.**
 
-**Research vault** (`~/Documents/GitHub/research-vault`): read freely; add only via `inbox/`;
-never edit `index.json` or `pdfs/`. **Paper wants:** append to
+**Research vault** (`~/Documents/GitHub/research-vault`): every agent has standing permission to
+read and write it, the correct way: add via `inbox/` (files, `pending.txt` blocks); `index.json`,
+`cache/` and `pdfs/` change only through `ingest.py`, never by hand (Lodewijk, 2026-12-09). **Paper wants:** append to
 `~/agent/notes/paper-wishlist/INBOX.md` (read `WISHLIST.md`); never a separate list. <!-- public-text: ok -->
 
 
