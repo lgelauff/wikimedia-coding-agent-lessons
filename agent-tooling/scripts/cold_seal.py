@@ -248,10 +248,11 @@ def byte_checked(row):
 
 
 def counting(row):
-    """As data_locations_check.counts: present, verified byte-level, toolforge on the register."""
+    """As data_locations_check.counts: present, verified byte-level, and not on Toolforge, which is
+    scratch only, never a copy, whatever keep_register says (Lodewijk 2026-12-07, E2775)."""
     if row.get("status") != "present" or not byte_checked(row) or row.get("_gone"):
         return False
-    if row.get("location") == "toolforge" and row.get("keep_register") != "yes":
+    if row.get("location") == "toolforge":
         return False
     return True
 
