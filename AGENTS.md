@@ -49,7 +49,9 @@ threat model and name paths. Read them locally.
   `agent-tooling/OPERATING-NOTES.md` (volume UUID checked first; copy only, never overwrite, move
   or delete; a sealed folder is never unflagged to make room). Not personal data: that goes only
   where the project's data card says, and until a card is confirmed, under the present rules.
-  (Lodewijk, 2026-10-28, 2026-12-04, confirmed 2026-12-06.) `~/Data_pii/` (raw PII, root-owned, mode 700) and
+  (Lodewijk, 2026-10-28, 2026-12-04, confirmed 2026-12-06.) The drive's trash folder
+  `/Volumes/Research/.custody-trash/` is written only by `/usr/local/bin/custody.py`, never by
+  hand; deletes of data follow `agent-tooling/storage-rules.md` (2026-12-09). `~/Data_pii/` (raw PII, root-owned, mode 700) and
   `~/.config/voice-samples/` are denied to every agent on every harness. If a rule blocks you
   from doing the work, say so and stop — that is a design conversation, not an obstacle.
 - **Never allowlist arbitrary code execution.** Not `python:*`, not `npx *`, not `uv run`, not
@@ -70,7 +72,8 @@ threat model and name paths. Read them locally.
   goes only through `claude-code` (Stanford institutional agreement); via `openrouter`/`mistral`
   it is denied. **Cleaned participant data**, meaning data that would be OK to publish from a
   privacy point of view (it may be messy or partial), may also go through `openrouter`/`mistral`
-  and may live on hague (Lodewijk, 2026-09-26). Whether a dataset is clean enough is Lodewijk's
+  and may live on hague (Lodewijk, 2026-09-26); once Lodewijk has confirmed a project's data
+  card, that card says where it may live (2026-12-06). Whether a dataset is clean enough is Lodewijk's
   call; an agent that sees signs of PII pushes back (names the file, column and reason, never
   the values) and asks before using it.
 - **Truthfulness is a feature.** Prefer "I don't know" / "unverified" to a confident guess.
