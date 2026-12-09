@@ -3408,9 +3408,37 @@ def caller(cfg_home=None):
 
 # ---------------------------------------------------------------- selftest
 
+def as_uid(uid, fn):
+    """Run FN with the effective user UID, then give the effective user back."""
+    euid = os.geteuid()
+    try:
+        if euid != uid:
+            os.seteuid(uid)
+        return fn()
+    finally:
+        if os.geteuid() != euid:
+            os.seteuid(euid)
+
+
+class SetupFailed(Exception):
+    """The selftest could not set up; its FAIL line is already recorded."""
+
+
+def selftest_root_state(base, root_uid, sudo):
+    """The selftest's scratch root state, made by ROOT_UID. Under sudo it is a fresh folder in
+    ROOT_STATE: root_state_ok wants root-owned folders from / down, and the caller's home is
+    not one (SELFTEST-1). As a user it stays under BASE, which that user owns."""
+    def make():
+        p = tempfile.mkdtemp(prefix=".selftest-", dir=ROOT_STATE if sudo else base)
+        os.chmod(p, 0o755)               # the caller reads the records; only ROOT_UID writes
+        return p
+    return as_uid(root_uid, make)
+
+
 def selftest(home, sudo=False, uid=None):
     """Checks the tool can run on test folders only. The root part (privilege drop, apply as
-    root, the one-check rule) runs only under sudo; untested until the swap."""
+    root, the one-check rule) runs only under sudo, with its scratch root state in ROOT_STATE,
+    which it removes again. A setup failure is a FAIL line and a non-zero exit."""
     results = []
 
     def check(name, fn):
@@ -3420,6 +3448,7 @@ def selftest(home, sudo=False, uid=None):
         except Exception as e:   # noqa: a selftest reports every failure
             results.append(("FAIL", name, "%s: %s" % (type(e).__name__, e)))
 
+    root_uid, scratch_root = os.getuid(), None    # 0 under sudo; the test user otherwise
     os.makedirs(os.path.join(home, "agent"), exist_ok=True)
     base = tempfile.mkdtemp(prefix=".custody-selftest-", dir=os.path.join(home, "agent"))
     try:
@@ -3445,17 +3474,15 @@ def selftest(home, sudo=False, uid=None):
                    location="mac", path=data, sha256_manifest=sha, rebuild="tested 2026-01-01",
                    **{"class": "derived"})
         write_atomic(cfg.register, dump_tsv([row]))
-        cfg.root_uid = os.getuid()          # 0 under sudo; the test user otherwise
-        cfg.root_state = os.path.join(base, "rootstate")
-        euid = os.geteuid()
-        try:                                 # made by the root uid, as storage_root_install does
-            if euid != cfg.root_uid:
-                os.seteuid(cfg.root_uid)
-            os.mkdir(cfg.root_state, 0o755)
-        finally:
-            if os.geteuid() != euid:
-                os.seteuid(euid)
-        write_root_record(cfg, "accepted", {"action": "tested", "dataset": "t/ds", "arg": sha})
+        cfg.root_uid = root_uid
+        try:
+            scratch_root = cfg.root_state = selftest_root_state(base, root_uid, sudo)
+            write_root_record(cfg, "accepted", {"action": "tested", "dataset": "t/ds", "arg": sha})
+        except Exception as e:   # noqa: setup reports, never dies with a bare refusal
+            results.append(("FAIL", "setup: scratch root state%s" % (
+                " in %s (run storage_root_install first)" % ROOT_STATE if sudo else ""),
+                "%s: %s" % (type(e).__name__, e)))
+            raise SetupFailed()
 
         def plan_blocks_below_minimum():
             p = plan_retire(cfg, data)
@@ -3492,7 +3519,13 @@ def selftest(home, sudo=False, uid=None):
         else:
             results.append(("SKIP", "root part (privilege drop, apply as root)",
                              "not root; untested until the swap"))
+    except SetupFailed:
+        pass                             # its FAIL line is in results
+    except Exception as e:   # noqa: any other setup failure is a FAIL line too, never a bare exit
+        results.append(("FAIL", "setup", "%s: %s" % (type(e).__name__, e)))
     finally:
+        if scratch_root:                 # root-owned under sudo: only root removes it
+            as_uid(root_uid, lambda: shutil.rmtree(scratch_root, ignore_errors=True))
         for d, dirs, files in os.walk(base):
             for n in dirs + files:
                 try:
@@ -3500,6 +3533,13 @@ def selftest(home, sudo=False, uid=None):
                 except OSError:
                     pass
         shutil.rmtree(base, ignore_errors=True)
+    if scratch_root and os.path.lexists(scratch_root):
+        results.append(("FAIL", "scratch root state removed", scratch_root))
+    return report(results)
+
+
+def report(results):
+    """Print the selftest's lines; non-zero when any line is a FAIL."""
     for status, name, why in results:
         print("%-4s %s%s" % (status, name, ("  (%s)" % why) if why else ""))
     return 1 if any(s == "FAIL" for s, _, _ in results) else 0
