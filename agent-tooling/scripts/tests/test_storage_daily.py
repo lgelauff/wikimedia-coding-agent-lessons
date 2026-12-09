@@ -91,6 +91,47 @@ class TestStep9Remote(Base):
     def test_mac_and_drive_rows_are_not_remote(self):
         self.assertEqual(self.check([row("mac", verified="2025-01-01"), row("drive", status="removed")]), [])
 
+    def baseline_of(self, rows):
+        Path(self.cfg.register).write_text("\t".join(COLS) + "\n" + "".join(
+            "\t".join(r[c] for c in COLS) + "\n" for r in rows))
+        os.makedirs(os.path.dirname(self.cfg.remote_baseline), exist_ok=True)
+        return self.M.write_baseline(self.cfg)
+
+    def test_E2995_removals_from_before_custody_are_baselined_and_later_ones_still_flagged(self):
+        # naive (main 1311cbd): every remote removal of the last 14 days was an INCIDENT
+        old = [row("hague", status="removed", updated="2026-12-08", ds="p/old"),
+               row("hf-private", status="removed", updated="2026-12-01", ds="p/old2")]
+        n, sha = self.baseline_of(old + [row("hague", ds="p/live"), row("mac", status="removed", ds="p/mac"),
+                                         row("toolforge", status="removed", ds="p/tf")])
+        self.assertEqual(n, 2)
+        self.assertEqual(len(sha), 64)
+        base = self.M.read_baseline(self.cfg.remote_baseline)
+        today = lambda rows, d=(): self.M.remote_check(rows, set(d), TODAY, base)
+        self.assertEqual(today(old), [])
+        new = row("hague", status="removed", updated="2026-12-19", ds="p/new")
+        self.assertIn("INCIDENT", today([new])[0])                       # a removal after the baseline
+        self.assertEqual(today([dict(new, note="plan " + D)], [D]), [])  # one with its plan digest
+        backdated = row("hague", status="removed", updated="2026-12-08", ds="p/back")
+        self.assertIn("INCIDENT", today([backdated])[0])                 # not listed: its date does not help
+        edited = dict(old[0], updated_at="2026-12-19")
+        self.assertIn("INCIDENT", today([edited])[0])                    # a listed row edited since
+        self.assertEqual(self.M.remote_findings(self.cfg), [])           # read from the file in a run
+
+    def test_E2995_the_baseline_is_written_once_and_a_missing_one_checks_every_row(self):
+        # naive (main 1311cbd): no baseline, no one-time writer
+        old = [row("hague", status="removed", updated="2026-12-08", ds="p/old")]
+        self.baseline_of(old)
+        before = Path(self.cfg.remote_baseline).read_bytes()
+        with self.assertRaises(FileExistsError):
+            self.M.write_baseline(self.cfg)                              # never overwrites
+        self.assertEqual(Path(self.cfg.remote_baseline).read_bytes(), before)
+        os.remove(self.cfg.remote_baseline)
+        self.assertIn("INCIDENT", self.M.remote_findings(self.cfg)[0])   # missing: checked as before
+        Path(self.cfg.remote_baseline).write_text("dataset_id\tpath\np/old\t/srv/x\n")
+        out = self.M.remote_findings(self.cfg)                           # wrong header: said, and checked
+        self.assertIn("remote baseline not readable", out[0])
+        self.assertIn("INCIDENT", out[1])
+
     def test_the_digest_is_read_from_the_custody_log(self):
         os.makedirs(os.path.dirname(self.cfg.custody_log))
         with open(self.cfg.custody_log, "w") as f:
@@ -414,6 +455,19 @@ class TestInvocation(unittest.TestCase):
 
 
 MUTANTS = [
+    ("TestStep9Remote.test_E2995_removals_from_before_custody_are_baselined_and_later_ones_still_flagged",
+     "            if baseline_key(r) in baseline:\n                continue\n", ""),
+    ("TestStep9Remote.test_E2995_removals_from_before_custody_are_baselined_and_later_ones_still_flagged",
+     'BASELINE_COLS = ["dataset_id", "location", "path", "updated_at"]',
+     'BASELINE_COLS = ["dataset_id", "location", "path"]'),
+    ("TestStep9Remote.test_E2995_removals_from_before_custody_are_baselined_and_later_ones_still_flagged",
+     "    return note + remote_check(rows, known_digests(cfg.custody_log), cfg.today(), baseline)",
+     "    return note + remote_check(rows, known_digests(cfg.custody_log), cfg.today())"),
+    ("TestStep9Remote.test_E2995_the_baseline_is_written_once_and_a_missing_one_checks_every_row",
+     "os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW"),
+    ("TestStep9Remote.test_E2995_the_baseline_is_written_once_and_a_missing_one_checks_every_row",
+     '        baseline, note = set(), ["remote baseline not readable, every removed row checked: %s" % e]',
+     "        baseline, note = set(), []"),
     ("TestStep9Remote.test_S9_remote_row_turned_removed_without_a_plan_digest_is_flagged",
      "                if not cited & digests:", "                if False:"),
     ("TestStep9Remote.test_S9_a_digest_the_custody_log_does_not_know_does_not_count",

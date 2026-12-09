@@ -4,6 +4,9 @@
 Usage:
   storage_daily.py run       run the steps below once and write the daily report
   storage_daily.py remote    print only the remote check (reads the register; changes nothing)
+  storage_daily.py baseline-remote-removed
+                             one time: list the remote rows already removed, so the remote
+                             check does not report them; refuses if the list exists (E2995)
 
 Scheduled by launchd once a day (the plist is staged with the swap). At most one background
 custody job runs at a time (M9): this job takes its own lock, runs only on mains power and when
@@ -16,6 +19,9 @@ the Mac slot is free, and runs its steps one after another:
   6. the remote check:
      - a remote row (hague, hf-private, hf-public, other) that turned `removed` in the last 14
        days without a plan digest that the custody log knows: an incident (M3, remote route);
+       A removed row listed in custody/remote-removed-baseline.tsv, with the same updated_at,
+       is a removal from before custody existed and is skipped; a later removal, or an edit to
+       a listed row, is checked whatever date it carries. With no baseline every row is checked;
      - a present remote row whose last verification is over 14 days old (M9).
      Toolforge rows are left out: Toolforge is scratch space only and never counts as a copy
      (Lodewijk, 2026-12-07).
@@ -40,6 +46,7 @@ reads it. A step that fails is reported and the next step still runs.
 import csv
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -98,6 +105,7 @@ class Cfg:
         self.home = home
         self.register = os.path.join(notes, "DATA-LOCATIONS.tsv")
         self.custody_log = os.path.join(notes, "custody", "custody-log.jsonl")
+        self.remote_baseline = os.path.join(notes, "custody", "remote-removed-baseline.tsv")
         self.reports = os.path.join(notes, "daily")
         self.lock = os.path.join(home, "agent", "run", "storage-daily.lock")
         self.slot_lock = os.path.join(home, "agent", "run", "mac-slot.json")
@@ -168,8 +176,48 @@ def parse_day(text):
         return None
 
 
-def remote_check(rows, digests, today):
-    """Findings for remote rows. Toolforge rows are scratch only and never looked at."""
+BASELINE_COLS = ["dataset_id", "location", "path", "updated_at"]
+
+
+def baseline_key(r):
+    return tuple(r.get(c, "") for c in BASELINE_COLS)
+
+
+def remote_removed(rows):
+    """The remote removed rows, Toolforge left out, in register order."""
+    return [r for r in rows if r.get("location") in REMOTE and r.get("location") not in SCRATCH_ONLY
+            and r.get("status") == "removed"]
+
+
+def read_baseline(path):
+    """The keys of the removals from before custody (E2995); an empty set when there is no
+    list, so every row is checked. A list with another header raises ValueError."""
+    try:
+        with open(path, newline="") as f:
+            rd = csv.reader(f, delimiter="\t")
+            if next(rd, None) != BASELINE_COLS:
+                raise ValueError("%s: header is not %s" % (path, "\t".join(BASELINE_COLS)))
+            return {tuple(x) for x in rd if len(x) == len(BASELINE_COLS)}
+    except FileNotFoundError:
+        return set()
+
+
+def write_baseline(cfg):
+    """One time: write the remote rows removed now to cfg.remote_baseline. Never overwrites:
+    refuses with FileExistsError if the list is there. Returns (rows, sha256)."""
+    keys = [baseline_key(r) for r in remote_removed(read_rows(cfg.register))]
+    text = "".join("\t".join(k) + "\n" for k in [tuple(BASELINE_COLS)] + keys)
+    if any("\t" in v or "\n" in v for k in keys for v in k):
+        raise ValueError("a register value holds a tab or a newline; nothing written")
+    fd = os.open(cfg.remote_baseline, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    return len(keys), hashlib.sha256(text.encode()).hexdigest()
+
+
+def remote_check(rows, digests, today, baseline=frozenset()):
+    """Findings for remote rows. Toolforge rows are scratch only and never looked at. A removed
+    row in BASELINE (same id, location, path and updated_at) predates custody: skipped."""
     findings = []
     for r in rows:
         loc = r.get("location", "")
@@ -177,6 +225,8 @@ def remote_check(rows, digests, today):
             continue
         name = "%s %s:%s" % (r.get("dataset_id", ""), loc, r.get("path", ""))
         if r.get("status") == "removed":
+            if baseline_key(r) in baseline:
+                continue
             changed = parse_day(r.get("updated_at"))
             if changed is None or today - changed <= timedelta(days=TURNED_DAYS):
                 cited = set(HEX64.findall(r.get("note", "")))
@@ -196,7 +246,11 @@ def remote_findings(cfg):
         rows = read_rows(cfg.register)
     except OSError as e:
         return ["register not readable: %s" % e]
-    return remote_check(rows, known_digests(cfg.custody_log), cfg.today())
+    try:
+        baseline, note = read_baseline(cfg.remote_baseline), []
+    except (OSError, ValueError) as e:
+        baseline, note = set(), ["remote baseline not readable, every removed row checked: %s" % e]
+    return note + remote_check(rows, known_digests(cfg.custody_log), cfg.today(), baseline)
 
 
 def read_jsonl(path):
@@ -659,10 +713,21 @@ def write_report(cfg, today, lines):
 
 
 def main(argv):
-    if argv not in (["run"], ["remote"]):
+    if argv not in (["run"], ["remote"], ["baseline-remote-removed"]):
         print(__doc__)
         return 2
     cfg = Cfg(os.path.expanduser("~"))
+    if argv == ["baseline-remote-removed"]:
+        try:
+            n, sha = write_baseline(cfg)
+        except FileExistsError:
+            print("refused: %s exists; nothing is overwritten" % cfg.remote_baseline, file=sys.stderr)
+            return 2
+        except (OSError, ValueError) as e:
+            print("refused: %s" % e, file=sys.stderr)
+            return 2
+        print("wrote %d rows to %s, sha256 %s" % (n, cfg.remote_baseline, sha))
+        return 0
     if argv == ["remote"]:
         out = remote_findings(cfg)
         for line in out:
