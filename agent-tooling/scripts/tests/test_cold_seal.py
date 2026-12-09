@@ -692,6 +692,12 @@ class TestParsingAndOutput(unittest.TestCase):
             self.assertEqual(cs.counting(r), dlc.counts(r), r)
         self.assertEqual(cs.BYTE_CHECK.pattern, dlc.BYTE_CHECK.pattern)
 
+    def test_a_toolforge_row_never_counts(self):
+        # E2775 (main 6bcfcab), naive (e134370): keep_register=yes made a toolforge row a copy
+        for keep in ("yes", "no", ""):
+            self.assertFalse(cs.counting(reg_row(location="toolforge", keep_register=keep)), keep)
+        self.assertTrue(cs.counting(reg_row()))
+
     def test_list_header_must_be_exact(self):
         good = "\t".join(cs.LIST_COLUMNS) + "\n"
         cs.parse_tsv(good.encode(), "l", cs.LIST_COLUMNS)
