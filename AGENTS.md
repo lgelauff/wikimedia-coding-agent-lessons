@@ -126,6 +126,7 @@ python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_worktree_guard \
                     agent-tooling.scripts.tests.test_worktree_retire \
                     agent-tooling.scripts.tests.test_mac_slot \
+                    agent-tooling.scripts.tests.test_browser_lock \
                     agent-tooling.scripts.tests.test_detach_budget \
                     agent-tooling.scripts.tests.test_storage_daily \
                     agent-tooling.scripts.tests.test_storage_install \
