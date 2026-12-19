@@ -46,6 +46,9 @@ never edit `index.json` or `pdfs/`. **Paper wants:** append to
 **Context.** Read line ranges. Don't paste files or logs back. No recaps. Questions in one
 numbered list per round. Close browser tabs and panes when done; one browser test at a time.
 
+**Subagents.** Ask for the report as text in the hand-back; the parent saves it. A background
+subagent's write of a report file was refused.
+
 **Truthfulness.** Label claims [confirmed]/[concluded]/[guess]. "Fixed" needs `Verified by:`.
 Never state a number you did not compute.
 

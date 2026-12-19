@@ -20,18 +20,39 @@ paid API later, set AGENT_LLM_PROVIDER (e.g. export it in ~/.claude/settings env
 or your shell) — nothing in the calling code changes.
 
 LiftWing notes (https://wikitech.wikimedia.org/wiki/Machine_Learning/LiftWing/
-Large_Language_Models/Wikimania_2026 — page is a DRAFT; endpoint may move):
-  * Models: llm-qwen3-14b (16K ctx, default), llm-qwen36-27b (32K ctx).
+Large_Language_Models, revision of 2026-12-17, read 2026-12-19. The page is a
+DRAFT and says models and endpoints may change without notice):
+  * General-purpose models: llm-qwen3-14b (16K context, default here),
+    llm-qwen36-27b (32K, due to be retired), llm-qwen38-27b (262,144 in the
+    model table and in Wikimedia's deployment settings; the page also says 32K
+    in two places).
+  * Task models: llm-gpt-oss-safeguard-20b (16K; policy classification, works
+    through this module). llm-clef-flash (`:predict` only) and llm-clef-omni
+    (`/openai/v1/systemone` only) have no chat endpoint, so this module cannot
+    call them.
   * OpenAI-compatible chat-completions; the model name goes in BOTH the URL
     path and the request body.
-  * **100 requests/hour anonymously** — a hard floor, not a soft limit: 1k
-    items ≈ 10h minimum. Bulk work over the anonymous endpoint is an
-    overnight-run by arithmetic (see playbooks/budget-estimate.md). The
-    unlimited tier requires running FROM Toolforge (tool account + Jobs
-    framework), which is a user-action request — SSH is human-only here.
-  * No tool/function calling, no JSON mode: structured output must be prompted
-    and then validated by the caller. Responses may open with a
-    <think>…</think> reasoning block, which this module strips.
+  * **100 requests/hour anonymously**, one budget shared by ALL llm-* models —
+    a hard floor, not a soft limit: 1k items ≈ 10h minimum. Bulk work over
+    the anonymous endpoint is an overnight-run by arithmetic (see
+    playbooks/budget-estimate.md). The
+    "effectively unlimited" tier requires running FROM Cloud VPS or Toolforge
+    (tool account + Jobs framework), which is a user-action request — SSH is
+    human-only here.
+  * **After a 5xx, LiftWing is paused for 15 minutes for every process on this
+    machine.** The call fails at once with ServicePaused (a RateBudgetExceeded)
+    and later calls are refused without a request. AGENT_RATE_WAIT=1 waits
+    instead: the same call then retries after the pause, so it can block for
+    `retries` + 1 times 15 minutes. The pause also holds under
+    AGENT_RATE_DISABLE=1.
+    Source: https://wikitech.wikimedia.org/wiki/Robot_policy (read 2026-12-19),
+    "Pause crawling for at least 15 minutes if you receive a 5xx". It stands
+    under "Rules for other resources", not the API rules; we apply it here too.
+  * The general-purpose models accept a `tools` array, but this module does not
+    send one. The page documents no JSON mode: structured output must be
+    prompted and then validated by the caller. Thinking is off by default for
+    the Qwen models and is returned in a separate `reasoning` field; this module
+    still strips a leading <think>…</think> block from the content.
 
   query_llm("Generate 3 search queries for: ...", system="You are a librarian")
 """
@@ -53,6 +74,7 @@ USER_AGENT = os.environ.get(
 LIFTWING_BASE = ("https://api.wikimedia.org/service/lw/inference/v1/models/"
                  "{model}/openai/v1/chat/completions")
 LIFTWING_DEFAULT_MODEL = "llm-qwen3-14b"
+SERVER_ERROR_PAUSE = 900.0      # seconds; the robot policy's minimum after a 5xx
 
 _THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 
@@ -74,6 +96,20 @@ def _model(default: str | None = None) -> str | None:
     return os.environ.get("AGENT_LLM_MODEL") or default
 
 
+def _rate_wait() -> bool:
+    """The caller opted in to waiting (rate bucket and 5xx pause)."""
+    return os.environ.get("AGENT_RATE_WAIT") == "1"
+
+
+def is_refusal(exc: BaseException) -> bool:
+    """True if `exc` means "stop calling for now": budget used up or service paused.
+
+    Batch callers should stop on it: every further item would be refused too.
+    Checked by attribute so callers need not import rate_budget.
+    """
+    return getattr(exc, "wait_seconds", None) is not None
+
+
 def _dispatch(prompt: str, system: str | None, model: str | None, timeout: int) -> str:
     p = _provider()
     if p == "claude-code":
@@ -84,9 +120,14 @@ def _dispatch(prompt: str, system: str | None, model: str | None, timeout: int) 
         # and cannot see each other, so every call passes the file-backed
         # token bucket. AGENT_RATE_WAIT=1 paces instead of failing (scripted /
         # overnight callers); interactive callers fail fast on purpose.
+        # AGENT_RATE_DISABLE=1 turns the token bucket off (bulk work metered some
+        # other way, e.g. on Toolforge where the cap lifts), not the 5xx pause.
         budget = _liftwing_budget()
-        if budget is not None:
-            budget.acquire(model=m, wait=os.environ.get("AGENT_RATE_WAIT") == "1")
+        wait = _rate_wait()
+        if os.environ.get("AGENT_RATE_DISABLE") == "1":
+            budget.check_pause(wait=wait)
+        else:
+            budget.acquire(model=m, wait=wait)
         # The model name is part of the URL path AND the body for this service.
         return _http_chat(LIFTWING_BASE.format(model=m), None, m,
                           prompt, system, timeout, budget=budget)
@@ -108,7 +149,9 @@ def query_llm(prompt: str, system: str | None = None, *,
 
     Bounded retry with exponential backoff so a transient rate-limit/5xx wall
     doesn't turn into a silent batch-wide failure at the caller. A ValueError
-    (bad provider config) is not retried — it won't fix itself.
+    (bad provider config) is not retried — it won't fix itself. Nor is a
+    refusal (see is_refusal), which includes any LiftWing 5xx, unless
+    AGENT_RATE_WAIT=1: then a 5xx is retried once the pause is over.
     """
     last = None
     for attempt in range(retries + 1):
@@ -119,7 +162,13 @@ def query_llm(prompt: str, system: str | None = None, *,
         except Exception as e:  # noqa: BLE001 — network/CLI/rate-limit, worth a retry
             # A budget refusal is a deliberate decision, not a transient fault:
             # retrying it just burns the backoff and reports the same answer.
-            if type(e).__name__ == "RateBudgetExceeded":
+            if is_refusal(e):
+                if type(e).__name__ == "ServicePaused" and _rate_wait() and attempt < retries:
+                    # Sleep here rather than rely on the stored pause, which
+                    # may have failed to write.
+                    print(f"{e} Waiting.", file=sys.stderr)
+                    time.sleep(e.wait_seconds)
+                    continue
                 raise
             last = e
             if attempt < retries:
@@ -160,16 +209,29 @@ def _claude_code(prompt: str, system: str | None, model: str | None, timeout: in
 
 
 def _liftwing_budget():
-    """The shared LiftWing rate budget, or None if disabled/unavailable.
-
-    AGENT_RATE_DISABLE=1 turns it off (single-session bulk work that is being
-    metered some other way, e.g. running from Toolforge where the cap lifts).
-    """
-    if os.environ.get("AGENT_RATE_DISABLE") == "1":
-        return None
+    """The shared LiftWing state: rate bucket, usage ledger and 5xx pause."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from rate_budget import RateBudget          # local module, same dir
     return RateBudget("liftwing")
+
+
+def _pause_after_server_error(budget, err, model: str):
+    """Pause the service for every process, and return the exception to raise."""
+    from rate_budget import MAX_PAUSE, ServicePaused    # on sys.path: budget came from it
+    try:
+        asked = float(err.headers.get("Retry-After") or 0)
+    except (AttributeError, TypeError, ValueError):
+        asked = 0.0
+    seconds = max(SERVER_ERROR_PAUSE, min(asked, MAX_PAUSE))
+    try:
+        budget.record("error", model=model, status=err.code)
+        budget.pause(seconds, reason=f"HTTP {err.code}", model=model)
+        scope = "all LiftWing calls on this machine are refused until then"
+    except OSError as e:
+        scope = f"the pause could NOT be stored ({e}), so make no calls yourself"
+    return ServicePaused(
+        f"liftwing: HTTP {err.code}; paused for {seconds:.0f}s, {scope}. "
+        "AGENT_RATE_WAIT=1 waits and retries.", seconds)
 
 
 def _http_chat(url: str, key_env: str | None, model: str, prompt: str,
@@ -179,6 +241,8 @@ def _http_chat(url: str, key_env: str | None, model: str, prompt: str,
     `key_env` is None for keyless services (LiftWing's public endpoint), in
     which case no Authorization header is sent at all — an empty Bearer is
     worse than none.
+
+    `budget` is given for LiftWing only. With it, a 5xx pauses the service.
     """
     headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
     if key_env is not None:
@@ -219,6 +283,8 @@ def _http_chat(url: str, key_env: str | None, model: str, prompt: str,
                 f"rate limited (429) by {url.split('/')[2]}; waited {min(wait, 120.0):.0f}s. "
                 "The anonymous pool is shared — for bulk work run from Toolforge.") from e
         if budget is not None:
+            if e.code >= 500:
+                raise _pause_after_server_error(budget, e, model) from e
             budget.record("error", model=model, status=e.code)
         raise
     try:

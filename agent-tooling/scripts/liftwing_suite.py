@@ -152,6 +152,13 @@ class Rate:
         log(f"  !! 429 — rate {old:.2f} -> {self.rate:.2f} req/s; body: {body[:200]}")
         time.sleep(5)
 
+    def server_error(self, code: int):
+        """Robot policy: at least 15 minutes' pause after a 5xx, never a quick retry."""
+        self.streak = 0
+        self.events.append({"t": time.time(), "event": str(code), "pause": 900})
+        log(f"  !! HTTP {code} — pausing 15 minutes before the next request")
+        self.next_at = time.time() + 900
+
 
 def log(msg: str):
     print(msg, file=sys.stderr, flush=True)
@@ -204,7 +211,7 @@ class Caller:
                     continue
                 if e.code < 500:
                     break            # 4xx other than 429 will not fix itself
-                time.sleep(2 ** attempt + random.random())
+                self.rate.server_error(e.code)      # the next wait() sleeps it out
             except Exception as e:  # noqa: BLE001 — network; retry
                 last = f"{type(e).__name__}: {e}"
                 time.sleep(2 ** attempt + random.random())

@@ -101,10 +101,12 @@ def main() -> int:
     with open(a.infile, encoding="utf-8") as f:
         cands = [json.loads(ln) for ln in f if ln.strip()]
     scored = run(cands, focus, a.limit)
+    # Count before --keep-only: a failed candidate is a "maybe", so the filter
+    # would drop it and the failure with it.
+    failed = sum(1 for c in scored if c.get("x_score_failed"))
     if a.keep_only:
         scored = [c for c in scored if c["x_verdict"] == "keep"]
 
-    failed = sum(1 for c in scored if c.get("x_score_failed"))
     lines = [json.dumps(c, ensure_ascii=False) for c in scored]
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:

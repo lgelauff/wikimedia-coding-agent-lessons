@@ -657,8 +657,8 @@
       "host_suffixes": [],
       "protocol": "OpenAI-compatible inference (`/service/lw/inference/...`)",
       "sources": ["agent-tooling/playbooks/liftwing-llm.md"],
-      "access_policy_ref": "liftwing-llm · 100 req/hour anonymous, no tool-calling / JSON mode",
-      "verified": "2026-08"
+      "access_policy_ref": "liftwing-llm · 100 req/hour anonymous, shared by all llm-* models; 15 min pause after a 5xx",
+      "verified": "2026-12-19"
     },
     {
       "id": "wikimedia-enterprise",
