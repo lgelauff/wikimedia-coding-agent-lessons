@@ -23,7 +23,7 @@ LiftWing notes (https://wikitech.wikimedia.org/wiki/Machine_Learning/LiftWing/
 Large_Language_Models, revision of 2026-12-17, read 2026-12-19. The page is a
 DRAFT and says models and endpoints may change without notice):
   * General-purpose models: llm-qwen3-14b (16K context, default here),
-    llm-qwen36-27b (32K, due to be retired), llm-qwen38-27b (262,144 in the
+    llm-qwen36-27b (32K), llm-qwen38-27b (262,144 in the
     model table and in Wikimedia's deployment settings; the page also says 32K
     in two places).
   * Task models: llm-gpt-oss-safeguard-20b (16K; policy classification, works

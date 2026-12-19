@@ -29,8 +29,8 @@ endpoints may change without notice: re-read it before a large run.
 | Model | Context | Use | Through `llm_provider.py`? |
 |---|---|---|---|
 | `llm-qwen3-14b` | 16,384 | general purpose; our default | yes |
-| `llm-qwen36-27b` | 32,768 | general purpose, text only; **due to be retired** (below) | yes |
-| `llm-qwen38-27b` | 262,144 (below) | general purpose, text only; its successor | yes |
+| `llm-qwen36-27b` | 32,768 | general purpose, text only; may be retired (below) | yes |
+| `llm-qwen38-27b` | 262,144 (below) | general purpose, text only; the newer version | yes |
 | `llm-gpt-oss-safeguard-20b` | 16,384 | classifies text against a policy you put in the prompt | yes (one live call, 2026-12-19) |
 | `llm-clef-flash` | 16,384 | decision model, `:predict` endpoint only | no |
 | `llm-clef-omni` | 65,536 | decision model (text, images), `/openai/v1/systemone` only | no |
@@ -40,9 +40,10 @@ the deployment table and under capabilities. Wikimedia's
 [deployment settings](https://github.com/wikimedia/operations-deployment-charts/blob/master/helmfile.d/ml-services/llm/values-ml-serve-eqiad.yaml)
 say 262,144 (read 2026-12-19). We have not tried a long prompt.
 
-**`llm-qwen36-27b` is on its way out.** The citation checker below reports that Wikimedia's ML team
-asked it in October 2026 to move to `llm-qwen38-27b` so the older model can be retired. The wikitech
-page gives no date. Don't start new work on it.
+**`llm-qwen36-27b` may be retired; this is second-hand.** The citation checker below reports that
+Wikimedia's ML team asked it in October 2026 to move to `llm-qwen38-27b` so the older model can be
+retired. We found no statement by Wikimedia itself (checked 2026-12-19): wikitech doesn't mention it,
+and Wikimedia still upgraded the model's server on 2026-11-12. Ask the ML team before relying on it.
 
 ### What each is good at
 
