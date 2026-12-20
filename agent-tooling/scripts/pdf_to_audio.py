@@ -15,7 +15,8 @@ small request.
 
 Provider is whatever AGENT_LLM_PROVIDER selects (default liftwing: free,
 WMF-hosted, 100 req/h anonymous — one request per page, so a 40-page magazine
-fits). Set AGENT_RATE_WAIT=1 to pace instead of failing when the bucket is dry.
+fits). Set AGENT_RATE_WAIT=1 to pace instead of failing when the bucket is dry
+or LiftWing is paused after a server error (15 minutes).
 
 LiftWing has no JSON mode and no tool calling, so the reply is parsed loosely and
 anything unusable falls back to a geometric column sort. A page never fails the
@@ -155,7 +156,9 @@ def order_page(page: dict, use_llm: bool, verbose: bool) -> list[str]:
             )
             parsed = parse_order(reply, len(blocks))
         except Exception as exc:  # noqa: BLE001 — a bad page must not kill the run
-            if verbose:
+            # A refusal (budget used up, service paused) hits every later page
+            # too, so it is never silent.
+            if verbose or getattr(exc, "wait_seconds", None) is not None:
                 print(f"  page {page['n']}: LLM failed ({exc}); using geometry",
                       file=sys.stderr)
             parsed = None

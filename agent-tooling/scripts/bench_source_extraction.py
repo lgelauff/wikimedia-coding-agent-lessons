@@ -232,7 +232,7 @@ def parse(text):
 
 def rate(args):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from llm_provider import query_llm
+    from llm_provider import is_refusal, query_llm
 
     items = [json.loads(l) for l in open(args.items, encoding="utf-8") if l.strip()]
     done = set()
@@ -244,6 +244,7 @@ def rate(args):
                     done.add((r["rater"], r["id"]))
 
     fh = open(args.out, "a", encoding="utf-8")
+    stopped = False
     for spec in args.rater:
         provider, _, model = spec.partition(":")
         todo = [it for it in items if (spec, it["id"]) not in done]
@@ -261,6 +262,10 @@ def rate(args):
                 raw = query_llm(prompt, SYSTEM, timeout=args.timeout)
                 err = None
             except Exception as e:  # noqa: BLE001
+                if is_refusal(e):       # the rest would be refused too
+                    print(f"\n{e}\nstopped {spec}; re-run to resume", file=sys.stderr)
+                    stopped = True
+                    break
                 raw, err = "", f"{type(e).__name__}: {e}"
             fh.write(json.dumps({"rater": spec, "id": it["id"],
                                  "verdict": parse(raw), "error": err,
@@ -269,7 +274,7 @@ def rate(args):
             if i % 20 == 0 or i == len(todo):
                 print(f"  {i}/{len(todo)}", file=sys.stderr)
     fh.close()
-    return 0
+    return 2 if stopped else 0
 
 
 # ---------------------------------------------------------------------------

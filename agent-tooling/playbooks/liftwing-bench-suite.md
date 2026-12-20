@@ -288,7 +288,8 @@ self-tests the result with `HOME` unset before writing, so a bundle that builds
 is provably standalone.
 
 ```bash
-# 1. build locally (already done; rebuild after any edit to liftwing_suite.py)
+# 1. build locally (always rebuild: liftwing_suite.py changed on 2026-12-19,
+#    it now pauses 15 minutes after a 5xx)
 python3 ~/Documents/GitHub/wikimedia-coding-agent-lessons/agent-tooling/scripts/bundle_liftwing_suite.py
 
 # 2. upload once. Absolute path — runnable from any directory, and NOT relative
@@ -296,8 +297,9 @@ python3 ~/Documents/GitHub/wikimedia-coding-agent-lessons/agent-tooling/scripts/
 #    Toolforge login resolves through your ~/.ssh/config alias.
 scp ~/Documents/GitHub/wikimedia-coding-agent-lessons/agent-tooling/scripts/liftwing_suite_standalone.py login.toolforge.org:~/
 
-#    then, once logged in, confirm the upload is intact:
-#      sha256sum liftwing_suite_standalone.py | cut -c1-16    -> 6c0e5dca63bae777
+#    then, once logged in, confirm the upload is intact: the output must equal
+#    that of `shasum -a 256` on the local build (it changes with every rebuild)
+#      sha256sum liftwing_suite_standalone.py
 
 # 3. on Toolforge — verify before committing to the full run (~20 calls, ~30s)
 python3 liftwing_suite_standalone.py --smoke --skip-probes \

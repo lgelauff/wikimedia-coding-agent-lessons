@@ -41,7 +41,8 @@ account to dodge a rate limit is a relationship decision, not a technical one. H
 
 **Check which resource your provider meters — this rule inverts if you get it wrong.**
 
-- **Request-metered** (e.g. WMF LiftWing chat: ~90 req/h anonymous **[platform]**, while the
+- **Request-metered** (e.g. WMF LiftWing chat: 100 req/h anonymous **[platform]**,
+  which our client paces at 90, while the
   same host serves classic ML `:predict` models at ~50,000/h — a 500× gap that is easy to
   conflate). Here, batching 10–20 numbered items per prompt turns a 3-hour job into 20 minutes.
   Number the items and require the number back, so a short or misaligned answer is detectable

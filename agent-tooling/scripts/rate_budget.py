@@ -18,20 +18,25 @@ Mechanism: a token bucket.
             HOUR_CAP (default 95). Cheap, and it catches clock jumps or a
             bucket-math bug against the number that actually matches the docs.
 
+Separately, a service-wide PAUSE: after a server error (5xx) the caller records
+"nobody calls this until T", and every process is refused until then.
+
 A second file — the ledger — records one line per call for attribution, which
 is how you answer "which sessions are using this API":
 
-    {"ts":…, "event":"call"|"429"|"error", "session":…, "project":…,
+    {"ts":…, "event":"call"|"429"|"error"|"pause", "session":…, "project":…,
      "pid":…, "model":…}
 
 Files (override with $AGENT_RATE_STATE_DIR):
     ~/.claude/<name>-bucket.json     enforcement state
     ~/.claude/<name>-usage.jsonl     attribution ledger
+    ~/.claude/<name>-pause.json      pause after a server error, if any
 
 Usage:
     rate_budget.py --status                 # who used what, and headroom now
     rate_budget.py --status --json
-    rate_budget.py --reset                  # clear bucket + ledger (asks first)
+    rate_budget.py --reset                  # clear bucket + ledger (asks first);
+                                            # a running pause is kept
 
 From code:
     from rate_budget import RateBudget, RateBudgetExceeded
@@ -39,6 +44,8 @@ From code:
     b.acquire(model="llm-qwen3-14b")            # raises if no token
     b.acquire(model="…", wait=True)             # or paces automatically
     b.record("429", model="…", retry_after=30)
+    b.pause(900, reason="HTTP 503")             # refuse everyone for 15 min
+    b.check_pause()                             # raises ServicePaused if paused
 """
 import argparse
 import fcntl
@@ -52,6 +59,7 @@ BURST = float(os.environ.get("AGENT_RATE_BURST", 8))
 REFILL_SECONDS = float(os.environ.get("AGENT_RATE_REFILL_SECONDS", 40))
 HOUR_CAP = int(os.environ.get("AGENT_RATE_HOUR_CAP", 95))
 HOUR = 3600.0
+MAX_PAUSE = 24 * HOUR           # a bad header or clock cannot block for longer
 
 
 class RateBudgetExceeded(RuntimeError):
@@ -60,6 +68,14 @@ class RateBudgetExceeded(RuntimeError):
     def __init__(self, msg, wait_seconds):
         super().__init__(msg)
         self.wait_seconds = wait_seconds
+
+
+class ServicePaused(RateBudgetExceeded):
+    """The service returned a server error; nobody calls it until the pause ends.
+
+    A subclass, so a caller that stops its batch on RateBudgetExceeded also
+    stops on this.
+    """
 
 
 def _state_dir():
@@ -97,6 +113,7 @@ class RateBudget:
         d = _state_dir()
         self.bucket_path = os.path.join(d, f"{name}-bucket.json")
         self.ledger_path = os.path.join(d, f"{name}-usage.jsonl")
+        self.pause_path = os.path.join(d, f"{name}-pause.json")
 
     # -- ledger ---------------------------------------------------------
     def _append(self, event, model=None, **extra):
@@ -127,6 +144,53 @@ class RateBudget:
 
     def calls_last_hour(self):
         return sum(1 for r in self.entries(HOUR) if r.get("event") == "call")
+
+    # -- pause after a server error -------------------------------------
+    def _read_pause(self):
+        """-> (seconds left, reason); (0.0, "") when not paused."""
+        now = time.time()
+        try:
+            with open(self.pause_path) as fh:
+                raw = fh.read()
+        except FileNotFoundError:
+            return 0.0, ""
+        try:
+            st = json.loads(raw)
+            until, reason = float(st["until"]), str(st.get("reason", ""))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # Unreadable state: something was paused, so stay paused for 15
+            # minutes from the write rather than call a failing service.
+            until, reason = os.path.getmtime(self.pause_path) + 900, "unreadable pause file"
+        return min(max(0.0, until - now), MAX_PAUSE), reason
+
+    def pause(self, seconds, *, reason="", model=None, **extra):
+        """Refuse calls from every process for `seconds`. Never shortens a pause."""
+        until = time.time() + min(seconds, MAX_PAUSE)
+        with open(self.bucket_path, "a") as lock:       # same lock as _try_take
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if time.time() + self._read_pause()[0] < until:
+                tmp = f"{self.pause_path}.{os.getpid()}.tmp"
+                with open(tmp, "w") as fh:
+                    json.dump({"until": until, "reason": reason}, fh)
+                os.replace(tmp, self.pause_path)        # readers never see half a file
+        self._append("pause", model=model, seconds=round(seconds), reason=reason, **extra)
+
+    def check_pause(self, *, wait=False):
+        """Raise ServicePaused during a pause; wait=True sleeps it out instead."""
+        announced = False
+        while True:
+            left, reason = self._read_pause()
+            if left <= 0:
+                return
+            if not wait:
+                raise ServicePaused(
+                    f"{self.name}: paused for another {left:.0f}s after {reason or 'a server error'}; "
+                    f"no request sent. Try again later, or set AGENT_RATE_WAIT=1 to wait.", left)
+            if not announced:
+                print(f"{self.name}: waiting {left:.0f}s, paused after {reason or 'a server error'}",
+                      file=sys.stderr)
+                announced = True
+            time.sleep(min(left, 5.0))
 
     # -- enforcement ----------------------------------------------------
     def _try_take(self, model):
@@ -175,10 +239,14 @@ class RateBudget:
 
         wait=True paces instead of failing (for scripted/overnight callers);
         interactive callers should fail fast — a silently sleeping agent looks
-        hung.
+        hung. A pause after a server error comes first and consumes no token;
+        waiting it out does not count towards max_wait.
         """
         deadline = time.time() + max_wait
         while True:
+            if self._read_pause()[0] > 0:       # re-read: any process may pause it
+                self.check_pause(wait=wait)
+                deadline = time.time() + max_wait
             ok, delay = self._try_take(model)
             if ok:
                 return True
@@ -208,6 +276,7 @@ class RateBudget:
         except (FileNotFoundError, ValueError, TypeError):
             tokens = self.burst
         recs = self.entries(HOUR)
+        paused, reason = self._read_pause()
         by = {}
         for r in recs:
             if r.get("event") != "call":
@@ -224,6 +293,8 @@ class RateBudget:
             "hour_cap": self.hour_cap,
             "rate_limited_last_hour": sum(1 for r in recs if r.get("event") == "429"),
             "errors_last_hour": sum(1 for r in recs if r.get("event") == "error"),
+            "paused_seconds": round(paused),
+            "pause_reason": reason if paused else "",
             "by_caller": dict(sorted(by.items(), key=lambda kv: -kv[1])),
             "ledger": self.ledger_path,
         }
@@ -263,6 +334,8 @@ def main():
           f"(refill 1 per {s['refill_seconds']:.0f}s)")
     print(f"  calls last hour: {s['calls_last_hour']}/{s['hour_cap']}"
           f"   429s: {s['rate_limited_last_hour']}   errors: {s['errors_last_hour']}")
+    if s["paused_seconds"]:
+        print(f"  PAUSED for another {s['paused_seconds']}s after {s['pause_reason']}")
     if s["by_caller"]:
         print("  by caller:")
         for k, v in s["by_caller"].items():

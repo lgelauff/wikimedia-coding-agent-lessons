@@ -140,7 +140,7 @@ def run(args):
         return 0
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from llm_provider import query_llm
+    from llm_provider import is_refusal, query_llm
 
     fh = open(out_path, "a", encoding="utf-8") if out_path else sys.stdout
     ok = fail = 0
@@ -153,8 +153,8 @@ def run(args):
                 raw = query_llm(prompt, SYSTEM, timeout=args.timeout)
             except Exception as exc:  # noqa: BLE001 — record, never abort the batch
                 err = f"{type(exc).__name__}: {exc}"
-                if type(exc).__name__ == "RateBudgetExceeded":
-                    print(f"\nrate budget exhausted at item {n}; "
+                if is_refusal(exc):
+                    print(f"\nstopped at item {n}: {exc}\n"
                           f"re-run to resume", file=sys.stderr)
                     break
             rec = {

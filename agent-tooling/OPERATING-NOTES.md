@@ -47,6 +47,9 @@ read and write it, the correct way: add via `inbox/` (files, `pending.txt` block
 **Context.** Read line ranges. Don't paste files or logs back. No recaps. Questions in one
 numbered list per round. Close browser tabs and panes when done; one browser test at a time.
 
+**Subagents.** Ask for the report as text in the hand-back; the parent saves it. A background
+subagent's write of a report file was refused.
+
 **Truthfulness.** Label claims [confirmed]/[concluded]/[guess]. "Fixed" needs `Verified by:`.
 Never state a number you did not compute.
 
