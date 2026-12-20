@@ -44,6 +44,11 @@ read and write it, the correct way: add via `inbox/` (files, `pending.txt` block
 `~/agent/notes/paper-wishlist/INBOX.md` (read `WISHLIST.md`); never a separate list. <!-- public-text: ok -->
 
 
+**Disk floor (2026-12-15).** Keep at least **20 GiB free** on the Mac (`/System/Volumes/Data`) and swap under 8 GiB
+(`agent-tooling/scripts/disk_guard.py`). **Below 22 GiB free, stage no data on the laptop.** The app copies main's
+ignored `.claude/` into every new worktree, so run `agent-tooling/scripts/claude_copy_budget.py <repo>` before
+starting a worktree session in a repo with a big `.claude/`; if it says REFUSE, don't start one.
+
 **Context.** Read line ranges. Don't paste files or logs back. No recaps. Questions in one
 numbered list per round. Close browser tabs and panes when done; one browser test at a time.
 

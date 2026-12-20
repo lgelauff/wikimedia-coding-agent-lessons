@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Disk and swap guard (disk_guard.py): every 10 minutes, warns below 20 GiB free or above 8 GiB
+     swap. NOT INSTALLED: installing is Lodewijk's step. Template: @HOME@ and @REPO@ are filled
+     in when staged. Install: copy the filled file to ~/Library/LaunchAgents/, then
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.agent.disk-guard.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.agent.disk-guard</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>@REPO@/agent-tooling/scripts/disk_guard.py</string>
+    <string>--notify</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>600</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>@HOME@/agent/notes/disk-guard.launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/agent/notes/disk-guard.launchd.log</string>
+</dict>
+</plist>
