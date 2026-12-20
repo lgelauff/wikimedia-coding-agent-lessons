@@ -14,6 +14,8 @@ This guard reads `permissions.allow` in each given settings file and flags a
   * it is the bare tool (`Bash`, `Bash(*)`), which allows everything;
   * its command starts with an interpreter or a runner (python, node, bash, npx,
     uv, make, docker run, env, xargs, ...) and the rule contains a wildcard;
+  * it lets an interpreter read its program from stdin (`python3 -`), which is
+    arbitrary code without any wildcard;
   * it allows ssh, scp or sudo at all;
   * it is one of the named high-risk wildcards (`git clone *`, `gh auth *`,
     `gh api *`, `curl *`, `wget *`).
@@ -23,9 +25,10 @@ Exact invocations such as `python3 -m pytest agent-tooling/policies/tests/ -q` o
 sanctioned route.
 
 Usage: audit_allowlist.py [SETTINGS.json ...]
-  With no arguments it audits <repo>/.claude/settings.json and
-  <repo>/.claude/settings.local.json (missing files are skipped, but at least one
-  must exist).
+  With no arguments it audits settings.json and settings.local.json in both
+  <repo>/.claude/ and ~/.claude/ (missing files are skipped, but at least one must
+  exist). The user files apply to every project; until 2026-12 they were not read,
+  and seven forbidden rules sat there unseen (R4, R5).
 
 Contract: exit 0 = clean, exit 1 = risky rule found (each printed with a reason),
 exit 2 = the audit could not complete (no file found, unreadable or invalid JSON,
@@ -39,7 +42,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_FILES = [REPO / ".claude" / "settings.json", REPO / ".claude" / "settings.local.json"]
+DEFAULT_FILES = [base / ".claude" / name for base in (REPO, Path.home())
+                 for name in ("settings.json", "settings.local.json")]
 
 # A wildcard after any of these runs code the rule text never shows.
 INTERPRETERS = {
@@ -50,10 +54,11 @@ INTERPRETERS = {
 RUNNERS = {
     "npx", "uvx", "pipx", "uv", "make", "gmake", "eval", "exec", "xargs", "env",
     "nohup", "time", "timeout", "caffeinate", "nice", "watch", "parallel", "find",
-    "awk", "gawk",
+    "awk", "gawk", "psql",  # psql: backslash-! runs a shell command
 }
 # Multi-word runners: the head must match these words exactly.
-RUNNER_PHRASES = [("docker", "run"), ("docker", "exec"), ("podman", "run"), ("podman", "exec")]
+RUNNER_PHRASES = [("docker", "run"), ("docker", "exec"), ("podman", "run"), ("podman", "exec"),
+                  ("docker", "compose")]  # compose run/exec
 NEVER = {"ssh", "scp", "sftp", "sudo", "su", "doas"}
 # High-risk wildcards by exact rule text (prefix before the first wildcard).
 RISKY_WILDCARDS = {
@@ -96,6 +101,8 @@ def verdict(rule: str) -> str | None:
     if not words:
         return None
     head = _base(words[0])
+    if head in INTERPRETERS and words[-1] == "-":
+        return f"{head!r} reading its program from stdin: runs code the rule never shows"
     if head in NEVER:
         return f"allows {head}, which AGENTS.md forbids allowlisting"
     if wildcard and head in INTERPRETERS:
@@ -104,7 +111,7 @@ def verdict(rule: str) -> str | None:
         return f"wildcard after runner {head!r}: runs any command it is given"
     if wildcard and len(words) >= 2:
         for a, b in RUNNER_PHRASES:
-            if head == a and words[1] == b:
+            if head == a and words[1].split(":", 1)[0] == b:  # `docker exec:*` too
                 return f"wildcard after {a} {b}: runs arbitrary code in a container"
     if wildcard:
         prefix = inner.split("*", 1)[0].strip().rstrip(":")

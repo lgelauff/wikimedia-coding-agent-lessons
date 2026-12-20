@@ -37,6 +37,11 @@ row lies beneath. A build folder (node_modules, .venv, __pycache__, dist, build)
 list of its own: off a data path `rm` passes anyway, and on one it blocks like any other
 target (V4-H2; Lodewijk, 2026-12-08: data-path protection wins).
 
+2026-12-19, after the first log-only day: commands are split by shell_words (shlex hid the command after
+`);`, and read an option after `$(...)` or `\\(` as a program); a variable set once, earlier in the same
+command, to plain text or to `$(mktemp ...)` is filled in; a `cd` in a subshell stays there; a register row
+whose path is a whole checkout does not cover the other worktrees inside it.
+
 Honest limit: it matches command shapes. A script that calls shutil.rmtree, and the app's
 buttons, are not seen (hence M1 and M1b).
 """
@@ -46,14 +51,18 @@ import os
 import re
 import shlex
 import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from shell_words import commands  # noqa: E402
 
 LEASE_FILE = ".custody-lease"
 ROOT_MARKER = ".custody-scratch-root"
 DRIVE = "/Volumes/Research"
+STICK = "/Volumes/Ontheroad"      # the travel copy of the data, since 2026-12-19
 WRAPPERS = {"sudo", "doas", "env", "time", "nohup", "command", "exec", "builtin", "nice", "ionice",
             "stdbuf", "setsid", "timeout", "caffeinate", "gtimeout"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
-SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", "|&", ";;"}
 RESERVED = {"{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "fi", "done"}   # V4-H1
 RM_WORDS = {"rm", "unlink", "grm", "gunlink"}                                                    # V4-H1
 # Wrapper options that take a value (V4-H1: `exec -a NAME rm`, `sudo -u USER rm`, ...).
@@ -69,6 +78,8 @@ DEVICE = re.compile(r"(^|/)(r?disk\d+(s\d+)*)$")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1.*?^\s*\2\s*$", re.M | re.S)
 _HEREDOC_BODY = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\n]*\n(.*?)^\s*\2\s*$", re.M | re.S)
 UNRESOLVED = object()
+MKTEMP = re.compile(r"^\$\((?:/usr/bin/)?mktemp(?: -[dq]+)*(?: -t [\w.-]+)?\)")
+SET_ELSEWHERE = r"\b(?:read|for|local|typeset|declare|unset|getopts|mapfile|select|printf)\b[^;&|\n]*\b%s\b"
 
 
 class Ctx:
@@ -81,6 +92,7 @@ class Ctx:
         self.mac_scratch = os.path.join(home, "agent", "scratch")
         self.scratch_volume = None
         self.drive = DRIVE
+        self.stick = STICK
         self.repo_parents = [os.path.join(home, p) for p in ("dev", "GitHub", os.path.join("Documents", "GitHub"))]
         self._rows = None
         for k, v in kw.items():
@@ -137,6 +149,13 @@ def scratch_root(ctx, path):
     return None
 
 
+def other_worktree(path, row_path):
+    """PATH lies in a worktree and the row's path is the main checkout around it: such a row is about
+    folders of the main checkout. The worktree's own .claude/ and data/ have their own rules."""
+    m = re.match(r"^(.*)/\.claude/worktrees/[^/]+(/|$)", path)
+    return bool(m) and os.path.realpath(row_path) == m.group(1)
+
+
 def data_path(ctx, path):
     """The reason path is a data path, or None."""
     if path is UNRESOLVED:
@@ -147,9 +166,12 @@ def data_path(ctx, path):
             return "register %s not readable; every path is treated as data" % ctx.register
         rows = []
     for r in rows:
+        if other_worktree(path, r["path"]):
+            continue
         if overlaps(path, r["path"]):
             return "registered: %s (%s)" % (r["path"], r.get("dataset_id", ""))
-    for top, what in ((ctx.data_root, "the data root"), (ctx.drive, "the Research drive")):
+    for top, what in ((ctx.data_root, "the data root"), (ctx.drive, "the Research drive"),
+                      (ctx.stick, "the travel stick")):
         if overlaps(path, top):
             return "%s: %s" % (what, top)
     custody = os.path.join(ctx.home, "agent", "notes", "data-locations")
@@ -229,72 +251,15 @@ def allowed_scratch(ctx, path):
     return not any(under(r["path"], job) for r in (ctx.rows() or []))
 
 
-def newlines_to_separators(text):
-    """A newline outside quotes ends a command (V1-A2); a backslash-newline joins lines."""
-    out, quote, i = [], None, 0
-    while i < len(text):
-        c = text[i]
-        if quote == "'":
-            if c == "'":
-                quote = None
-        elif c == "\\" and i + 1 < len(text):
-            if text[i + 1] == "\n" and quote is None:
-                out.append(" ")
-                i += 2
-                continue
-            out.append(text[i:i + 2])
-            i += 2
-            continue
-        elif quote == '"':
-            if c == '"':
-                quote = None
-        elif c in "'\"":
-            quote = c
-        elif c == "\n":
-            out.append(";")
-            i += 1
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
 def segments_ops(command):
-    """Simple commands as (tokens, separator before it); None when the command cannot be parsed.
-    Truncating redirections and herestrings stay in the tokens with their target (V4-H1, H3);
-    other redirections are dropped with their target."""
-    text = newlines_to_separators(_HEREDOC.sub(" ", command))
-    try:
-        lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
-        lex.whitespace_split = True
-        lex.commenters = ""
-        tokens = list(lex)
-    except ValueError:
+    """Simple commands as (tokens, separator before it, subshell); None when the command cannot be
+    parsed. Truncating redirections and herestrings stay in the tokens with their target (V4-H1,
+    H3); other redirections are dropped with their target."""
+    cmds = commands(_HEREDOC.sub(" ", command))
+    if cmds is None:
         return None
-    out, cur, skip, sep = [], [], False, None
-    for t in tokens:
-        if skip:
-            skip = False
-            continue
-        if t in SEPARATORS:
-            if cur:
-                out.append((cur, sep))
-            cur, sep = [], t
-        elif t in KEPT_REDIRS:
-            cur.append(t)
-        elif t and set(t) <= set("<>&"):
-            skip = True                      # another redirection and its target
-        else:
-            cur.append(t)
-    if cur:
-        out.append((cur, sep))
-    return out
-
-
-def segments(command):
-    """Simple commands as token lists; None when the command cannot be parsed."""
-    segs = segments_ops(command)
-    return None if segs is None else [w for w, _ in segs]
+    return [(c.words + [t for op, target in c.redirs if op in KEPT_REDIRS for t in (op, target)], c.sep, c.group)
+            for c in cmds]
 
 
 def split_redirs(words):
@@ -357,6 +322,34 @@ class Judge:
         self.ctx, self.cwd = ctx, cwd
         self.shape = False
         self.rm_vars = set()
+        self.vars = {}
+
+    def learn(self, words, command, certain):
+        """Remember NAME=value words at the start of a command (V4-H1: r=rm; $r -rf X). The value is
+        filled in later only when it is sure to hold: NAME is set once in the whole command, by a
+        command of its own (not `NAME=x rm $NAME`, not after && or ||, not in a subshell), to plain
+        text or a fresh temp folder."""
+        certain = certain and all(w == "export" or re.match(r"^[A-Za-z_]\w*=", w) for w in words)
+        for w in words:
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", w, re.S)
+            if not m:
+                if w == "export":
+                    continue
+                break
+            name, value = m.group(1), m.group(2)
+            if value.rsplit("/", 1)[-1] in RM_WORDS:
+                self.rm_vars.add(name)
+            self.vars.pop(name, None)
+            if (not certain or len(re.findall(r"(?<![\w$])%s\+?=" % name, command)) != 1
+                    or re.search(SET_ELSEWHERE % name, command)):
+                continue
+            value = MKTEMP.sub(lambda _: os.path.join(tempfile.gettempdir(), "mktemp"), self.fill(value))
+            if "$" not in value and "`" not in value and not any(c in value for c in "*?[ \n"):
+                self.vars[name] = self.ctx.home + value[1:] if value == "~" or value.startswith("~/") else value
+
+    def fill(self, token):
+        return re.sub(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))",
+                      lambda m: self.vars.get(m.group(1) or m.group(2), m.group(0)), token)
 
     def overwrite(self, what, tokens):
         """Writing over an existing file or folder on a data path is a delete (V4-H3). A target that
@@ -394,6 +387,7 @@ class Judge:
         return "%s reads a script from a pipe the hook cannot see; treated as a delete" % words[0]
 
     def res(self, tok):
+        tok = self.fill(tok)
         if self.cwd is UNRESOLVED:     # after a cd the hook cannot follow, relative targets are unknown
             if not tok.startswith(("/", "~", "$HOME", "${HOME}")):
                 return UNRESOLVED
@@ -443,8 +437,15 @@ class Judge:
                 return "%s on %s: %s" % (what, t, why)
         return None
 
-    def judge(self, command, all_tokens=None, depth=0):
-        segs = segments(command)
+    def judge(self, command, depth=0):
+        outer, self.vars = self.vars, {}        # an inner shell does not see variables that are not exported
+        try:
+            return self.judge_in(command, depth)
+        finally:
+            self.vars = outer
+
+    def judge_in(self, command, depth):
+        segs = segments_ops(command)
         if segs is None:
             if re.search(r"\b(rm|unlink|find|rsync|xargs|mv|chflags|git|diskutil|newfs\w*|hdiutil|dd)\b", command):
                 self.shape = True
@@ -454,16 +455,14 @@ class Judge:
             why = self.heredoc_shells(command, depth)
             if why:
                 return why
-        every = [t for s in segs for t in s if t not in KEPT_REDIRS]
-        prev = None
-        for seg, sep in segments_ops(command):
+        every = [t for s in segs for t in s[0] if t not in KEPT_REDIRS]
+        prev, cwds = None, {(): self.cwd}
+        for seg, sep, group in segs:
+            if group not in cwds:               # a subshell starts where its parent is now
+                cwds[group] = next(cwds[group[:n]] for n in range(len(group), -1, -1) if group[:n] in cwds)
+            self.cwd = cwds[group]
             seg, redirs = split_redirs(seg)
-            for w in seg:                       # V4-H1: r=rm; $r -rf X
-                m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", w)
-                if not m:
-                    break
-                if m.group(2).rsplit("/", 1)[-1] in RM_WORDS:
-                    self.rm_vars.add(m.group(1))
+            self.learn(seg, command, sep not in ("&&", "||", "|", "|&") and not group)
             for op, target in redirs:           # V4-H3: > onto existing data
                 if op in TRUNCATING:
                     why = self.overwrite("redirection %s" % op, [target])
@@ -473,6 +472,7 @@ class Judge:
             here = [t for op, t in redirs if op == "<<<"]
             if words and words[0].rsplit("/", 1)[-1] in ("cd", "pushd", "popd"):
                 self.change_dir(words)
+                cwds[group] = self.cwd
             elif words and words[0].rsplit("/", 1)[-1] in SHELLS and depth < 5 and not self.shell_c(words[1:]):
                 script = [a for a in words[1:] if not a.startswith(("-", "+"))]
                 if here:                        # V4-H1: bash <<< 'rm -rf X'
@@ -504,7 +504,7 @@ class Judge:
     def simple(self, w, every, depth):
         if not w:
             return None
-        first = w[0]
+        first = w[0] = self.fill(w[0])
         if "$" in first or "`" in first or first.startswith("-"):
             return self.hidden(w)
         cmd = first.rsplit("/", 1)[-1]
@@ -643,7 +643,8 @@ class Judge:
             return self.overwrite("dd of=", [a[3:] for a in args if a.startswith("of=")])
         if cmd == "hdiutil":
             for a in args:
-                if DEVICE.search(a) or under(self.res(a) if not a.startswith("-") else "/-", self.ctx.drive):
+                p = "/-" if a.startswith("-") else self.res(a)
+                if DEVICE.search(a) or p is not UNRESOLVED and under(p, self.ctx.drive):
                     self.shape = True
                     return "hdiutil on the drive or a disk device: erase shape (M1)"
             return None

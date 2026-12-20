@@ -4,15 +4,15 @@ description: >-
   Prepare, rehearse, launch, and report an unattended 8–10 hour overnight run
   (long Python data pipeline or agentic task list) so it survives the night
   with zero permission prompts, zero mid-run questions, and tested
-  crash-recovery. Three modes: PREP (hours before bed — one batch of intake
-  questions, harden the script, anticipate every permission, dress rehearsal +
-  kill-and-resume drill, go/no-go runbook), LAUNCH (bedtime — five-minute gate
-  check, detached start, watch the first minutes), MORNING (report). Use
-  whenever the user says "prepare an overnight run", "run this overnight /
-  tonight / while I sleep", "this will take N hours", "get this ready so I can
-  start it before bed", or asks why last night's run died. Prefer this over
-  just launching a long script in the background — an unrehearsed launch is
-  how runs die 20 minutes in.
+  crash-recovery. Use whenever the user says "prepare an overnight run", "run
+  this overnight / tonight / while I sleep", "this will take N hours", "get this
+  ready so I can start it before bed", or asks why last night's run died. Three
+  modes: PREP (hours before bed — one batch of intake questions, harden the
+  script, anticipate every permission, dress rehearsal + kill-and-resume drill,
+  go/no-go runbook), LAUNCH (bedtime — five-minute gate check, detached start,
+  watch the first minutes), MORNING (report). Prefer this over just launching a
+  long script in the background — an unrehearsed launch is how runs die 20
+  minutes in.
 ---
 
 # overnight-run — Claude Code adapter

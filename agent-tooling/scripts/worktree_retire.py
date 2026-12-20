@@ -202,6 +202,15 @@ def register_paths(cfg):
         raise Refused("register %s not readable (%s): every leftover counts" % (cfg.register, e))
 
 
+def checkout_row(wt, row_path):
+    """True for a register row whose path is the main checkout that WT belongs to. Such a row is
+    about folders of that checkout (it names them in its text), not about the other checkouts
+    that happen to lie inside it under .claude/worktrees/. Without this, one row at a repository
+    root kept every worktree of that repository for its *.pyc files (2026-12-19)."""
+    main, sep, _ = os.path.realpath(wt).rpartition("/.claude/worktrees/")
+    return bool(sep) and os.path.realpath(row_path) == main
+
+
 def never_reason(wt, rel, never, regs, package_content=False):
     """Why rel is never a dependency cache, or None. Folder names and register rows always count.
     File types and the size cap do not count for package content, a file a hash-matching RECORD or
@@ -421,7 +430,8 @@ def trash_caches(cfg, wt, by, repo):
 def leftovers(cfg, wt):
     """{path: reason} for every ignored file outside .claude/ that keeps the worktree: a file on the
     never-cache list, or one no package record accounts for (V4-W1, R4; Lodewijk, 2026-12-08)."""
-    never, regs, caches = load_never(cfg.never_cache, cfg.never_owner), register_paths(cfg), Caches(wt)
+    never, caches = load_never(cfg.never_cache, cfg.never_owner), Caches(wt)
+    regs = [r for r in register_paths(cfg) if not checkout_row(wt, r)]
     left = {}
     for rel in ignored_files(wt):
         acc = caches.accounted(rel)

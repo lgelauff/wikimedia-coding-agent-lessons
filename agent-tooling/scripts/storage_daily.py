@@ -43,6 +43,10 @@ the Mac slot is free, and runs its steps one after another:
      - two backlog counts: live Mac/drive rows without a sha256 manifest (the verify queue), and
        irreplaceable, personal or paper-output datasets without a sealed drive row (the seal
        queue, D50(b)).
+Exit code (R10): 0 when every part ran, also when it has findings; 1 only when a part did not do its
+work (a step crashed or could not start, the register was unreadable, a report section failed, or
+another run held the lock). The report's second line names the parts with findings and the parts
+that failed, so launchd's "last exit" means something.
 The report goes to ~/agent/notes/data-locations/daily/<date>.md; each director's daily report  (public-text: ok)
 reads it. A step that fails is reported and the next step still runs.
 """
@@ -722,6 +726,49 @@ def trash_report(cfg):
     return caches, off + head
 
 
+NO_MARKER = re.compile(r"^refused\s+(\S.*?): scratch root .* has no root marker \S+$")
+
+
+def collapse_no_marker(out):
+    """The reaper refuses every worktree scratch folder that has no root marker, every day, and twice
+    when a folder is reachable by two paths. Nothing is wrong with them: one line with the count and
+    the folders by their real path (R16). Every other refusal keeps its own line."""
+    keep, folders, at = [], {}, None
+    for line in out.split("\n"):
+        m = NO_MARKER.match(line)
+        if not m:
+            keep.append(line)
+            continue
+        at = len(keep) if at is None else at
+        folders[os.path.realpath(m.group(1))] = True
+    if folders:
+        names = ", ".join(p.split("/.claude/worktrees/")[-1].split("/")[0] for p in folders)
+        keep.insert(at, "not looked at: %d worktree scratch folder(s) without a root marker (nothing to do): %s"
+                    % (len(folders), names))
+    return "\n".join(keep)
+
+
+def step_result(code, out):
+    """'ok', 'findings' or 'failed'. The steps exit 1 for findings, but so does a Python crash."""
+    if code == 0:
+        return "ok"
+    return "findings" if code == 1 and "Traceback (most recent call last)" not in out else "failed"
+
+
+def last_full_run(cfg):
+    """When the job last really ran: a job that is put off every morning (travelling, on battery at
+    06:30) must not look like a quiet one. A full run leaves a snapshot in daily/balance/."""
+    try:
+        days = [d for d in (parse_day(n[:-5]) for n in os.listdir(os.path.join(cfg.reports, "balance"))
+                            if SNAPSHOT_NAME.match(n)) if d]
+    except OSError:
+        days = []
+    if not days:
+        return "FLAG: no full run on record."
+    ago = (cfg.today() - max(days)).days
+    return "%sLast full run %d day(s) ago (%s)." % ("FLAG: " if ago > 3 else "", ago, max(days).isoformat())
+
+
 def slot_busy(cfg):
     return os.path.exists(cfg.slot_lock)
 
@@ -737,18 +784,27 @@ def run(cfg):
             return 1, ["another storage_daily run holds the lock; skipped"]
         lines = ["# Storage daily report %s" % today, ""]
         if not cfg.on_power():
-            return 0, write_report(cfg, today, lines + ["Deferred: the Mac is on battery (M9)."])
+            return 0, write_report(cfg, today, lines + ["Deferred: the Mac is on battery (M9). " + last_full_run(cfg)])
         if slot_busy(cfg):
-            return 0, write_report(cfg, today, lines + ["Deferred: the Mac slot is held; the slot holder goes first (M9)."])
-        failed = 0
+            return 0, write_report(cfg, today, lines + ["Deferred: the Mac slot is held; the slot holder goes first (M9). " + last_full_run(cfg)])
+        parts = {"findings": [], "failed": []}
         for name, argv in cfg.steps:
             code, out = cfg.runner(argv)
-            failed += code not in (0, 1)
-            lines += ["## %s (exit %d)" % (name, code), "", "```", out[-20000:], "```", ""]
+            result = step_result(code, out)
+            parts.setdefault(result, []).append(name)
+            lines += ["## %s (%s, exit %d)" % (name, result, code), "", "```", collapse_no_marker(out)[-20000:], "```", ""]
         rf = remote_findings(cfg)
+        if rf:
+            parts["failed" if rf[0].startswith(("register not readable", "remote baseline not readable"))
+                  else "findings"].append("remote check")
         lines += ["## remote check", ""] + (["- " + f for f in rf] or ["nothing to report"]) + [""]
-        lines += balance_report(cfg)
-        return (1 if failed or rf else 0), write_report(cfg, today, lines)
+        balance = balance_report(cfg)
+        if any(l.startswith(("section failed: ", "register not readable: ")) for l in balance):
+            parts["failed"].append("balance report")
+        lines += balance
+        lines.insert(1, "Findings: %s. Failed: %s." % (", ".join(parts["findings"]) or "none",
+                                                      ", ".join(parts["failed"]) or "none"))
+        return (1 if parts["failed"] else 0), write_report(cfg, today, lines)
     finally:
         os.close(fd)
 

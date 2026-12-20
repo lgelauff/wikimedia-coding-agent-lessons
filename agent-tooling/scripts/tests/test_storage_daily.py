@@ -22,9 +22,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "storage_daily.py"
-_STAGED = os.path.expanduser("~/agent/staging/storage-policy/test-roots")  # public-text: ok (documented agent hub, AGENTS.md)
-TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or (
-    _STAGED if os.path.isdir(_STAGED) else tempfile.gettempdir()))
+TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or tempfile.gettempdir())
 COLS = ["dataset_id", "project", "owner", "what", "class", "location", "path", "bytes", "sha256_manifest",
         "verified_at", "verified_how", "keep_register", "rebuild", "status", "updated_at", "updated_by", "note"]
 TODAY = date(2026, 12, 20)
@@ -147,6 +145,19 @@ class TestM9(Base):
         self.assertEqual(self.ran, [])
         self.assertIn("battery", "\n".join(lines))
 
+    def test_a_job_put_off_for_days_says_so(self):
+        self.power = False
+        os.makedirs(os.path.join(self.cfg.reports, "balance"))
+        for day, text in (("2026-12-18", "Last full run 2 day(s) ago"), (None, "FLAG: no full run")):
+            snap = os.path.join(self.cfg.reports, "balance", "%s.json" % day)
+            if day:
+                Path(snap).write_text("{}")
+            self.assertIn(text, self.M.run(self.cfg)[1][-1])
+            if day:
+                os.rename(snap, snap.replace("12-18", "12-11"))
+                self.assertIn("FLAG: Last full run 9 day(s) ago", self.M.run(self.cfg)[1][-1])
+                os.remove(snap.replace("12-18", "12-11"))
+
     def test_M9_the_slot_holder_goes_first(self):
         os.makedirs(os.path.dirname(self.cfg.slot_lock), exist_ok=True)
         Path(self.cfg.slot_lock).write_text("{}")
@@ -169,6 +180,45 @@ class TestM9(Base):
         code, lines = self.M.run(self.cfg)
         self.assertEqual(self.ran, ["a", "b"])
         self.assertTrue(os.path.exists(os.path.join(self.cfg.reports, "2026-12-20.md")))
+
+    def run_with(self, rows=(), **codes):
+        """run() with the named steps answering (exit code, output)."""
+        Path(self.cfg.register).write_text("\t".join(COLS) + "\n" + "".join(
+            "\t".join(r.get(c, "") for c in COLS) + "\n" for r in rows))
+        self.cfg.runner = lambda argv: codes.get(argv[0], (0, "ok"))
+        return self.M.run(self.cfg)
+
+    def test_R10_findings_exit_0_and_are_named_on_the_second_line(self):
+        old = drow("p/x", "hague", updated="2026-10-01")              # a stale remote receipt: a finding
+        code, lines = self.run_with([old], a=(1, "refused 3"))
+        self.assertEqual((code, lines[1]), (0, "Findings: a, remote check. Failed: none."))
+
+    def test_R10_a_part_that_did_not_do_its_work_exits_1(self):
+        crash = "Traceback (most recent call last):\n  ...\nTypeError: x"
+        for answer in ((1, crash), (2, "usage"), (127, "no such file")):
+            code, lines = self.run_with(a=(1, "refused 3"), b=answer)
+            self.assertEqual((code, lines[1]), (1, "Findings: a. Failed: b."), answer)
+        os.remove(self.cfg.register)
+        self.cfg.runner = lambda argv: (0, "ok")
+        code, lines = self.M.run(self.cfg)
+        self.assertEqual((code, lines[1]), (1, "Findings: none. Failed: remote check, balance report."))
+
+    def test_R16_scratch_folders_without_a_marker_become_one_line(self):
+        real = os.path.join(self.tmp, "repos", "r", ".claude", "worktrees")
+        for n in ("w1", "w2"):
+            os.makedirs(os.path.join(real, n, ".claude", "scratch"))
+        os.symlink(os.path.join(self.tmp, "repos"), os.path.join(self.tmp, "same"))
+        out = ["custody.py sha256 x"]
+        for top in ("repos", "same"):
+            for n in ("w1", "w2"):
+                p = os.path.join(self.tmp, top, "r", ".claude", "worktrees", n, ".claude", "scratch")
+                out.append("refused  %s: scratch root %s has no root marker .custody-scratch-root" % (p, p))
+        out.append("refused  /x/job: a register row lies at or under it")
+        _, lines = self.run_with(a=(0, "\n".join(out)))
+        text = "\n".join(lines)
+        self.assertEqual(text.count("no root marker"), 0)
+        self.assertIn("not looked at: 2 worktree scratch folder(s) without a root marker (nothing to do): w1, w2", text)
+        self.assertIn("refused  /x/job: a register row lies at or under it", text)
 
 
 NOW = 1797163200.0          # 2026-12-13 12:00 UTC; fixtures only use differences
@@ -630,6 +680,14 @@ class TestInvocation(unittest.TestCase):
 
 
 MUTANTS = [
+    ("TestM9.test_a_job_put_off_for_days_says_so", '"FLAG: " if ago > 3 else ""', '""'),
+    ("TestM9.test_R10_findings_exit_0_and_are_named_on_the_second_line",
+     "        return (1 if parts[\"failed\"] else 0), write_report(cfg, today, lines)",
+     "        return (1 if parts[\"failed\"] or rf else 0), write_report(cfg, today, lines)"),
+    ("TestM9.test_R10_a_part_that_did_not_do_its_work_exits_1",
+     " and \"Traceback (most recent call last)\" not in out", ""),
+    ("TestM9.test_R16_scratch_folders_without_a_marker_become_one_line",
+     "        folders[os.path.realpath(m.group(1))] = True", "        folders[m.group(1)] = True"),
     ("TestBalance.test_E3001_the_daily_run_has_no_purge_step",
      '            ("reaper", [custody, "reaper"]),',
      '            ("purge", [custody, "purge"]),\n            ("reaper", [custody, "reaper"]),'),

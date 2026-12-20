@@ -4,6 +4,11 @@
 > DOCUMENT, not memory. If an event isn't covered here and isn't reversible,
 > it goes to QUESTIONS.md — never to the user at 3am.
 
+## Contents
+
+1 Goal · 2 Scope edges · 3 The run (night queue, agentic tasks) · 3b Wave schedule · 4 Failure policy ·
+5 Standing orders · 5b Doubt policy · 6 Permissions · 7 Go/no-go gate · 8 Launch log
+
 ## 1. Goal & acceptance
 
 - **Goal:** <one sentence>

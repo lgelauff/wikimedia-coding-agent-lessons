@@ -380,6 +380,50 @@ class TestBuildProfileDenyOrdering(unittest.TestCase):
             self.assertEqual(bash.get(pat), "deny", pat)
 
 
+def decide(bash: dict, command: str) -> str | None:
+    """OpenCode's own rule: the last matching pattern wins; '*' is '.*' over the whole command, and
+    a trailing ' *' is optional (wildcard.ts)."""
+    out = None
+    for pat, action in bash.items():
+        rx = re.escape(pat).replace(r"\*", ".*").replace(r"\ ", " ")
+        if rx.endswith(" .*"):
+            rx = rx[:-3] + "( .*)?"
+        if re.fullmatch(rx, command, re.S):
+            out = action
+    return out
+
+
+class TestReadOnlyAllowsRunNoCode(unittest.TestCase):
+    """R22: `rg *` and `git ... diff|log|show *` are allowed as reading, but an option can start any
+    program. Judged with the build profile's rules after the global ones, as OpenCode merges them."""
+
+    def setUp(self):
+        _, owned = M.compute_merged(MACHINE)
+        self.bash = dict(owned["permission"]["bash"])
+        self.build = dict(self.bash)
+        for k, v in owned["agent"]["build"]["permission"]["bash"].items():
+            self.build.pop(k, None)
+            self.build[k] = v
+
+    def test_options_that_start_a_program_are_not_allowed(self):
+        for c in ("rg --pre ./evil x", "rg x --pre=./evil .", "rg --hostname-bin=./evil x",
+                  "git -c core.pager=./evil log", "git -C /r -c core.pager=./evil log -1",
+                  "git -C /r --config-env=core.pager=X log -1", "git -C /r --exec-path=/evil log -1",
+                  "git diff --ext-diff", "git log -p --ext-diff", "git -C /r show --ext-diff HEAD",
+                  "git -C /r config core.pager ./evil log ", "git -C /r rebase -x ./evil log ",
+                  "git -C /r bisect run ./evil log ", "git -C /r submodule foreach ./evil log ",
+                  "git diff --output=/r/file", "git -C /r log --output /r/file"):
+            for name, rules in (("global", self.bash), ("build", self.build)):
+                with self.subTest(command=c, rules=name):
+                    self.assertIn(decide(rules, c), ("deny", "ask"))
+
+    def test_plain_reading_stays_allowed(self):
+        for c in ("rg foo", "rg --pretty foo src", "rg -n 'a b' .", "git diff", "git log --oneline -5",
+                  "git -C /r log -1", "git -C /r/foo-c log -1", "git -C /r show HEAD:a.py", "git status"):
+            with self.subTest(command=c):
+                self.assertEqual(decide(self.bash, c), "allow")
+
+
 class TestNoWildcardBashAllow(unittest.TestCase):
     """A bash allow whose pattern begins with '*' compiles to '.*…' over the whole
     sub-command and matches any command containing that substring, overriding the deny it

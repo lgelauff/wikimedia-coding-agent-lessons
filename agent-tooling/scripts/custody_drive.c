@@ -9,7 +9,7 @@
  *     /usr/bin/python3 -I /usr/local/bin/custody.py trash-offload
  * Both files are root-owned; this binary is installed root:wheel 755 in /usr/local/bin. Their
  * output and both exit codes are appended, with times, to
- *     ~/agent/notes/data-locations/custody/custody-drive.log
+ *     ~/agent/notes/data-locations/custody/custody-drive.log  (public-text: ok)
  * which storage_daily.py reads for its "caches in the trash" and "trash offload" sections.
  * Exit 0 when both steps exit 0, else 1; 2 when refused (arguments, wrong user, no log).
  * No shell, no PATH lookup: absolute paths only.

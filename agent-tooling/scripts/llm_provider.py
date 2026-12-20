@@ -75,6 +75,7 @@ LIFTWING_BASE = ("https://api.wikimedia.org/service/lw/inference/v1/models/"
                  "{model}/openai/v1/chat/completions")
 LIFTWING_DEFAULT_MODEL = "llm-qwen3-14b"
 SERVER_ERROR_PAUSE = 900.0      # seconds; the robot policy's minimum after a 5xx
+LONG_WAIT = 120.0            # a 429 asking for more than this pauses the service instead of blocking here
 
 _THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 
@@ -215,16 +216,17 @@ def _liftwing_budget():
     return RateBudget("liftwing")
 
 
-def _pause_after_server_error(budget, err, model: str):
-    """Pause the service for every process, and return the exception to raise."""
+def _pause_service(budget, err, model: str, least: float, event: str = "error"):
+    """Pause the service for every process, for what Retry-After asks but at least LEAST seconds,
+    and return the exception to raise."""
     from rate_budget import MAX_PAUSE, ServicePaused    # on sys.path: budget came from it
     try:
         asked = float(err.headers.get("Retry-After") or 0)
     except (AttributeError, TypeError, ValueError):
         asked = 0.0
-    seconds = max(SERVER_ERROR_PAUSE, min(asked, MAX_PAUSE))
+    seconds = max(least, min(asked, MAX_PAUSE))
     try:
-        budget.record("error", model=model, status=err.code)
+        budget.record(event, model=model, status=err.code, retry_after=seconds)
         budget.pause(seconds, reason=f"HTTP {err.code}", model=model)
         scope = "all LiftWing calls on this machine are refused until then"
     except OSError as e:
@@ -242,7 +244,8 @@ def _http_chat(url: str, key_env: str | None, model: str, prompt: str,
     which case no Authorization header is sent at all — an empty Bearer is
     worse than none.
 
-    `budget` is given for LiftWing only. With it, a 5xx pauses the service.
+    `budget` is given for LiftWing only. With it, a 5xx pauses the service, and so does a 429
+    that asks for more than LONG_WAIT seconds.
     """
     headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
     if key_env is not None:
@@ -277,14 +280,18 @@ def _http_chat(url: str, key_env: str | None, model: str, prompt: str,
             except (TypeError, ValueError):
                 wait = 30.0
             if budget is not None:
+                # Asked for longer than we are willing to sleep here (LiftWing has asked for 1,347 s):
+                # sleeping 120 s and trying again would call while told not to. Pause instead.
+                if wait > LONG_WAIT:
+                    raise _pause_service(budget, e, model, LONG_WAIT, "429") from e
                 budget.record("429", model=model, retry_after=wait)
-            time.sleep(min(wait, 120.0))
+            time.sleep(min(wait, LONG_WAIT))
             raise RuntimeError(
-                f"rate limited (429) by {url.split('/')[2]}; waited {min(wait, 120.0):.0f}s. "
+                f"rate limited (429) by {url.split('/')[2]}; waited {min(wait, LONG_WAIT):.0f}s. "
                 "The anonymous pool is shared — for bulk work run from Toolforge.") from e
         if budget is not None:
             if e.code >= 500:
-                raise _pause_after_server_error(budget, e, model) from e
+                raise _pause_service(budget, e, model, SERVER_ERROR_PAUSE) from e
             budget.record("error", model=model, status=e.code)
         raise
     try:

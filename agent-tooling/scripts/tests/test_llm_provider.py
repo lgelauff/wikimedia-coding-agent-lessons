@@ -229,6 +229,20 @@ class LiftwingServerError(Base):
         self.urlopen.side_effect = [http_error(404), reply("fine")]
         self.assertEqual(lp.query_llm("x"), "fine")
 
+    def test_a_429_that_asks_for_a_long_wait_pauses_the_service(self):
+        exc = self.fail_once(429, {"Retry-After": "1347"})       # what LiftWing has really asked for
+        self.assertEqual((exc.wait_seconds, self.slept, self.urlopen.call_count), (1347, [], 1))
+        self.now += 1346
+        with self.assertRaisesRegex(RuntimeError, "paused"):
+            lp.query_llm("y")
+        self.now += 2
+        self.assertEqual(lp.query_llm("y"), "late")
+
+    def test_a_429_with_a_short_wait_still_waits_here(self):
+        self.urlopen.side_effect = [http_error(429, {"Retry-After": "20"}), reply("ok")]
+        self.assertEqual(lp.query_llm("x"), "ok")
+        self.assertEqual(self.slept[0], 20)
+
     def test_other_providers_keep_the_quick_retry(self):
         os.environ.update(AGENT_LLM_PROVIDER="mistral", MISTRAL_API_KEY="test")  # pragma: allowlist secret
         self.urlopen.side_effect = [http_error(503), reply("ok")]

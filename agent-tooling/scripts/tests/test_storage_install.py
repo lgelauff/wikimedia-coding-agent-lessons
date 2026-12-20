@@ -26,9 +26,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT_SCRIPT = HERE.parent / "storage_root_install"
 USER_SCRIPT = HERE.parent / "storage_user_install.py"
-_STAGED = os.path.expanduser("~/agent/staging/storage-policy/test-roots")  # public-text: ok (documented agent hub, AGENTS.md)
-TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or (
-    _STAGED if os.path.isdir(_STAGED) else tempfile.gettempdir()))
+TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or tempfile.gettempdir())
 HEADER = ["path", "sha256", "destination", "owner", "mode", "note", "base_sha256"]
 
 

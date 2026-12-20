@@ -6,9 +6,8 @@ every test here errors (run with CUSTODY_SCRIPT pointing at an empty file). (2) 
 for each guard, a copy of the tool with exactly that guard removed is loaded, and the test that
 covers the guard must fail against it. A guard whose mutant survives is a finding.
 
-Fixtures live under CUSTODY_TEST_ROOT. The default, while the D48 build's staging folder exists:
-~/agent/staging/storage-policy/test-roots  (public-text: ok, documented agent hub)
-and otherwise the system temp folder. A 30 MB APFS disk image is attached once as "the drive", so
+Fixtures live under CUSTODY_TEST_ROOT, by default the user's own temp folder. Not under /tmp: every
+folder above the root state must be closed to others, and /tmp is not. A 30 MB APFS disk image is attached once as "the drive", so
 the UUID and mount checks run on a real volume. The system-immutable flag needs root, so seals
 are made with the user flag (uchg) through the same code (as in test_cold_seal).
 
@@ -37,9 +36,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = Path(os.environ.get("CUSTODY_SCRIPT") or HERE.parent / "custody.py")
-_STAGED = os.path.expanduser("~/agent/staging/storage-policy/test-roots")  # public-text: ok (documented agent hub, AGENTS.md)
-TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or (
-    _STAGED if os.path.isdir(_STAGED) else tempfile.gettempdir()))
+TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or tempfile.gettempdir())
 
 
 def load(path, name):
@@ -1959,6 +1956,36 @@ class TestRound5(Base):
         self.assertEqual((r["where"], r["files"]), ("mac", 4))
 
 
+    def test_purge_cli_without_the_drive_says_so(self):
+        # 2026-12-19; naive: "free %d" % None, a TypeError after the purge had already run
+        self.addCleanup(setattr, self.M, "caller", self.M.caller)
+        self.M.caller = lambda: (os.getuid(), os.getgid(), self.home, False)
+        self.addCleanup(setattr, self.M, "Cfg", self.M.Cfg)
+        self.M.Cfg = lambda home: self.cfg
+        self.drive_away()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = self.M.main(["purge"])
+        self.assertEqual(rc, 0)
+        self.assertIn("purged 0, skipped 0; drive not mounted", out.getvalue())
+        self.drive_back()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.M.main(["purge"]), 0)
+        self.assertRegex(out.getvalue(), r"free \d+ -> \d+ bytes")
+
+    def test_a_row_at_the_main_checkout_does_not_stop_a_worktree_cache(self):
+        # 2026-12-19: rows with a whole repository as path refused every cache of its worktrees
+        v, main = self.venv(self.wt()), self.wt().split("/.claude/worktrees/")[0]
+        self.row("proj/x", "mac", "/not/there")
+        text = Path(self.cfg.register).read_text()
+        for path in (os.path.dirname(main), self.wt(), v):              # every other row still counts
+            Path(self.cfg.register).write_text(text.replace("\t/not/there\t", "\t%s\t" % path))
+            with self.assertRaises(self.M.Refused):
+                self.M.trash_cache(self.cfg, v, self.wt())
+        Path(self.cfg.register).write_text(text.replace("\t/not/there\t", "\t%s\t" % main))
+        self.assertEqual(self.M.trash_cache(self.cfg, v, self.wt())["where"], "mac")
+
+
 class TestRound6(Base):
     """V4 re-check part 5 (N5-1 to N5-4). Naive: custody.py 284ddeb."""
     wt, venv, drive_away, drive_back = TestRound5.wt, TestRound5.venv, TestRound5.drive_away, TestRound5.drive_back
@@ -2474,6 +2501,11 @@ MUTANTS = [
 
 
 MUTANTS += [
+    ("TestRound5.test_purge_cli_without_the_drive_says_so",
+     "                    if rep[\"df_before\"] is not None and rep[\"df_after\"] is not None",
+     "                    if True"),
+    ("TestRound5.test_a_row_at_the_main_checkout_does_not_stop_a_worktree_cache",
+     " and os.path.realpath(r[\"path\"]) != main\n", "\n"),
     ("TestRound5.test_trash_cache_always_goes_to_staging_and_restores_from_either_place",
      "    bad = [rel for rel, why in sorted(reasons.items()) if not why]",
      "    bad = []"),

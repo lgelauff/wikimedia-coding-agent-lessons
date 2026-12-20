@@ -39,6 +39,20 @@ def test_bash_reading_real_secret_file_flags():
     assert _bash("cp research-vault/.env /tmp/x")
 
 
+def test_program_text_is_not_a_secret_file():
+    # 2026-12-19: writing a script with `self.env` in it asked a question nobody was awake to answer
+    assert _bash("cat > a.py <<'EOF'\nr = run(code, env=self.env)\nEOF\npython3 a.py") is None
+    assert _bash("python3 - <<'EOF'\ncode = self.env\nEOF") is None
+    assert _bash("cat > notes.md <<'EOF'\nnever cat prod.env\nEOF") is None
+
+
+def test_a_real_read_beside_a_heredoc_still_flags():
+    assert _bash("cat > a.py <<'EOF'\nx\nEOF\ncat prod.env")
+    assert _bash("cat prod.env - <<'EOF'\nx\nEOF")
+    assert _bash("cat <<'EOF' > b; cat a/.env\nx\nEOF")
+    assert _bash("bash <<'EOF'\ncat prod.env\nEOF")
+
+
 def test_env_dump_narrowed_no_bare_key_or_token():
     assert _bash("printenv IA_ACCESS_KEY")
     assert _bash("env | grep OPENROUTER_API_KEY")

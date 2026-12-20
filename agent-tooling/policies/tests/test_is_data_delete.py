@@ -27,9 +27,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "is_data_delete.py"
-_STAGED = os.path.expanduser("~/agent/staging/storage-policy/test-roots")  # public-text: ok (documented agent hub, AGENTS.md)
-TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or (
-    _STAGED if os.path.isdir(_STAGED) else tempfile.gettempdir()))
+TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or tempfile.gettempdir())
 
 
 def load(path, name):
@@ -388,6 +386,62 @@ class TestStep9(Base):
         self.assertIn("older than", why)
 
 
+    # 2026-12-19: what the first log-only day showed.
+    def test_L1_a_command_after_a_closing_bracket_is_seen(self):
+        d = self.data + "/set"
+        for cmd in ("echo $(date);rm -rf %s", "(true);rm -rf %s", "true&&(rm -rf %s)", "x=$((1+2));rm -rf %s",
+                    "echo $(rm -rf %s)", 'echo "$(rm -rf %s)"', "ls # it's\nrm -rf %s"):
+            self.blocks(cmd % d)
+
+    def test_L1_options_after_a_bracket_are_not_a_program(self):
+        for cmd in ("find . \\( -name '*.md' -o -iname 'x*' \\) -print", "[ $(ls | wc -l) -ge 3 ] && echo y",
+                    "tail -1 $(ls -t | head -1) -n 2 .", "pgrep -g $(cat pid) -fl x", "awk -F ';' '{print}' src/a"):
+            self.passes(cmd, cwd=self.repo)
+        self.blocks("find . \\( -name a -o -name b \\) -delete", cwd=self.repo)
+
+    def test_L1_a_variable_set_in_the_same_command_is_filled_in(self):
+        for cmd in ("S=%s/x; rm -rf $S/home", "S=%s; mkdir -p $S; rm -rf ${S}/a $S/b", "export S=%s/x\nrm -rf $S",
+                    "T=$(mktemp -d); rm -rf $T # %s", "T=$(mktemp -d); I=$T/idx; rm -f $I # %s"):
+            self.passes(cmd % self.outside)
+        self.blocks("S=%s; rm -rf $S/set" % self.data)
+        for cmd in ("S=%s; S=$1; rm -rf $S", "S=%s rm -rf $S/set", "true && S=%s; rm -rf $S/set",
+                    "(S=%s); rm -rf $S/set", "S=%s; read S; rm -rf $S", "S=%s; bash -c 'rm -rf $S/set'",
+                    "S=$(cat %s); rm -rf $S", "S=$(mktemp -d -p %s); rm -rf $S"):
+            self.blocks(cmd % self.outside)                          # the value is not sure to hold
+
+    def test_L1_a_program_in_a_known_variable_is_that_program(self):
+        self.passes("P=/usr/bin/grep; $P -n x data", cwd=self.repo)
+        self.blocks("G=git; $G clean -fd", cwd=self.repo)
+        self.blocks("$UNKNOWN -n x data", cwd=self.repo)
+
+    def test_L1_cd_in_a_subshell_stays_there(self):
+        self.blocks("(cd %s); rm -rf set" % self.outside, cwd=self.data)
+        self.passes("(cd %s && ls); rm -rf y" % self.data)
+
+    def test_L1_a_row_at_the_main_checkout_does_not_cover_its_worktrees(self):
+        self.rows.append(self.row("repo/root", "mac", self.repo))
+        self.save()
+        os.makedirs(self.wt + "/src")
+        os.makedirs(self.wt + "/data")
+        self.passes("rm -f src/a.py", cwd=self.wt)
+        self.blocks("rm -f src/a.py", cwd=self.repo)
+        self.blocks("rm -rf data/x", cwd=self.wt)                     # its data/ and .claude/ stay protected
+        self.blocks("rm -rf .claude", cwd=self.wt)
+        self.blocks("rm -rf %s" % self.wt)
+
+    def test_L1_the_travel_stick_is_a_data_path_also_through_a_link(self):
+        stick = os.path.join(self.tmp, "Ontheroad")
+        os.makedirs(stick + "/datasets/x")
+        os.symlink(stick + "/datasets/x", self.repo + "/data/linked")
+        ctx = self.P.Ctx(self.home, drive=self.drive, stick=stick)
+        for cmd in ("rm -rf %s/datasets/x" % stick, "rm -rf data/linked/a.tsv"):
+            self.assertIn("travel stick", self.P.judge(cmd, self.repo, ctx)[0] or "", cmd)
+
+    def test_L1_hdiutil_with_an_unknown_path_is_judged(self):
+        self.passes("hdiutil create $X/a.dmg")                        # was a TypeError
+        self.blocks("hdiutil attach $X/a.dmg /dev/disk4")
+
+
 class TestInvocation(Base):
     def test_cli_exit_codes(self):
         env = dict(os.environ, HOME=self.home)
@@ -402,13 +456,28 @@ class TestInvocation(Base):
 
 
 MUTANTS = [
+    ("test_L1_a_command_after_a_closing_bracket_is_seen", '    cmds = commands(_HEREDOC.sub(" ", command))',
+     '    cmds = commands(_HEREDOC.sub(" ", command).replace(");", ")_"))'),
+    ("test_L1_options_after_a_bracket_are_not_a_program", '    cmds = commands(_HEREDOC.sub(" ", command))',
+     '    cmds = commands(_HEREDOC.sub(" ", command).replace("\\\\(", "("))'),
+    ("test_L1_a_variable_set_in_the_same_command_is_filled_in", "        tok = self.fill(tok)\n", ""),
+    ("test_L1_a_variable_set_in_the_same_command_is_filled_in", "            if (not certain or len(", "            if (len("),
+    ("test_L1_a_variable_set_in_the_same_command_is_filled_in", "        outer, self.vars = self.vars, {} ",
+     "        outer = self.vars "),
+    ("test_L1_a_program_in_a_known_variable_is_that_program", "        first = w[0] = self.fill(w[0])", "        first = w[0]"),
+    ("test_L1_cd_in_a_subshell_stays_there", "            self.cwd = cwds[group]\n", ""),
+    ("test_L1_a_row_at_the_main_checkout_does_not_cover_its_worktrees",
+     "        if other_worktree(path, r[\"path\"]):", "        if False:"),
+    ("test_L1_the_travel_stick_is_a_data_path_also_through_a_link",
+     ',\n                      (ctx.stick, "the travel stick")):', "):"),
+    ("test_L1_hdiutil_with_an_unknown_path_is_judged", "or p is not UNRESOLVED and under(p,", "or under(p,"),
     ("test_S9_rm_r_on_the_data_root_blocks", '        if cmd in RM_WORDS:', "        if False:"),
     ("test_S9_find_exec_rm_blocks", 'deleting = "-delete" in args or any(', 'deleting = "-delete" in args or False and any('),
     ("test_S9_find_delete_blocks", 'deleting = "-delete" in args or any(', "deleting = False or any("),
     ("test_S9_xargs_rm_blocks", '            if removes or any(a.rsplit("/", 1)[-1] in RM_WORDS for a in args):', "            if False:"),
-    ("test_V1A2_a_newline_separates_commands", '    text = newlines_to_separators(_HEREDOC.sub(" ", command))',
-     '    text = _HEREDOC.sub(" ", command)'),
-    ("test_V1A3_cd_is_followed", "                self.change_dir(words)\n            elif", "                pass\n            elif"),
+    ("test_V1A2_a_newline_separates_commands", '    cmds = commands(_HEREDOC.sub(" ", command))',
+     '    cmds = commands(_HEREDOC.sub(" ", command).replace("\\n", " "))'),
+    ("test_V1A3_cd_is_followed", "                self.change_dir(words)\n", "                pass\n"),
     ("test_V1A4_xargs_options_with_values_do_not_hide_rm",
      '            if removes or any(a.rsplit("/", 1)[-1] in RM_WORDS for a in args):',
      '            rest = [a for a in args if not a.startswith("-")]\n            if removes or rest and rest[0] in ("rm", "unlink"):'),
@@ -501,6 +570,7 @@ def run_mutant(meth, old, new):
     d = tempfile.mkdtemp(prefix="mutant-", dir=TEST_ROOT)
     try:
         p = os.path.join(d, "is_data_delete.py")
+        shutil.copy(HERE.parent / "shell_words.py", d)
         Path(p).write_text(src.replace(old, new))
         mod = load(p, "deleteguard_mutant_%d" % abs(hash(meth)))
         mutant_cls = type("MutantStep9", (TestStep9,), {"P": mod})

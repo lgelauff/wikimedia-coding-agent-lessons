@@ -29,7 +29,8 @@ from pathlib import Path
 HOOKS = Path(__file__).resolve().parent.parent
 ROOT = HOOKS.parent
 WRAPPER = HOOKS / "fail_closed.sh"
-GATES = ["block_ssh", "webfetch_registry_gate", "github_write_permission", "block_secret_read"]
+GATES = ["block_ssh", "webfetch_registry_gate", "github_write_permission", "block_secret_read",
+         "block_protected_paths"]
 
 
 def gate(tmp: Path, body: str) -> Path:

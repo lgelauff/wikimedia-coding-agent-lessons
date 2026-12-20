@@ -2385,7 +2385,8 @@ def trash_cache(cfg, path, worktree, by=None):
     if any_flag(path, cfg.seal_flag | REAPER_FLAGS):
         raise Refused("%s carries a protection flag; kept" % path)
     rows = load_register(cfg)
-    hit = [r for r in live(rows) if os.path.isabs(r["path"])
+    main = wt.rpartition("/.claude/worktrees/")[0]  # a row at the main checkout is not about its worktrees
+    hit = [r for r in live(rows) if os.path.isabs(r["path"]) and os.path.realpath(r["path"]) != main
            and (under(r["path"], path) or under(path, r["path"]))]
     if hit:
         raise Refused("register row %s %s:%s covers this path; caches only (retire handles data)"
@@ -3641,8 +3642,11 @@ def main(argv):
             if args and not sudo:
                 raise Refused("naming entries lifts the minimum: that is Lodewijk's sudo run")
             rep = purge(cfg, sudo=sudo, lift_entries=args)
-            print("purged %d, skipped %d; free %d -> %d bytes%s" % (
-                len(rep["purged"]), len(rep["skipped"]), rep["df_before"], rep["df_after"],
+            free = ("free %d -> %d bytes" % (rep["df_before"], rep["df_after"])
+                    if rep["df_before"] is not None and rep["df_after"] is not None
+                    else "drive not mounted, only the Mac staging looked at")
+            print("purged %d, skipped %d; %s%s" % (
+                len(rep["purged"]), len(rep["skipped"]), free,
                 "; STOPPED: " + rep["stopped"] if rep["stopped"] else ""))
             for e, why in rep["skipped"]:
                 print("  skipped %s: %s" % (e, why))

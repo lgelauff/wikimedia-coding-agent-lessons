@@ -29,6 +29,12 @@ _ALLOW_SUFFIX = re.compile(r"\.(example|sample|template|dist)$", re.IGNORECASE)
 _PATHISH = re.compile(r"^[A-Za-z0-9._/~-]+$")
 
 _ENV = re.compile(r"\.env(\.[\w-]+)?$", re.IGNORECASE)               # .env .env.local prod.env
+# An attribute in program text, not a file. On 2026-12-19 one of these, in a script that was being
+# written, raised a question at night and stopped an unattended run for eight hours.
+_ENV_ATTRIBUTE = re.compile(r"^(self|cls|process|import\.meta)\.env$")
+# Text that cat/tee only writes to a file; quoted delimiter, so the shell expands nothing in it.
+_WRITTEN_HEREDOC = re.compile(r"(^|[;&|\n])([ \t]*(?:cat|tee)\b[^\n;|&]*)<<-?[ \t]*(['\"])(\w+)\3([^\n]*)\n.*?\n[ \t]*\4[ \t]*(?=\n|$)",
+                              re.DOTALL)
 _KEYFILE = re.compile(r"^(id_rsa|id_ed25519|id_dsa)(\.pub)?$", re.IGNORECASE)
 _CERT_EXT = re.compile(r"\.(pem|p12|pfx|keystore)$", re.IGNORECASE)  # NOT .key (Keynote)
 _SECRET_WORD = re.compile(r"secret|credential", re.IGNORECASE)
@@ -53,6 +59,8 @@ def _is_secret_path(tok: str) -> bool:
     """True only for a plausible PATH whose basename is an unambiguous secret file."""
     if not tok or "..." in tok or "*" in tok or not _PATHISH.match(tok):
         return False
+    if _ENV_ATTRIBUTE.match(tok):
+        return False
     base = os.path.basename(tok.rstrip("/"))
     if not base or _ALLOW_SUFFIX.search(base):
         return False
@@ -74,7 +82,7 @@ def verdict(tool_name: str, tool_input: dict) -> str | None:
                     "central secrets store instead (.env.example shows the structure).")
         return None
     if tool_name == "Bash":
-        cmd = str(tool_input.get("command", ""))
+        cmd = _WRITTEN_HEREDOC.sub(r"\1\2\5", str(tool_input.get("command", "")))
         if _READ_VERB.search(cmd) and any(
                 _is_secret_path(t) for t in re.split(r"[\s'\"=]+", cmd)):
             return ("This reads a secret file; its values would reach the agent. Let a "

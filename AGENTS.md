@@ -107,6 +107,7 @@ python3 agent-tooling/scripts/audit_skills.py       # cross-skill contradictions
 python3 agent-tooling/scripts/lint_skills.py        # per-skill limits (description ≤1024) and smells
 python3 agent-tooling/scripts/mandated_services.py  # webfetch registry vs connector library drift
 python3 agent-tooling/scripts/audit_allowlist.py    # no allow rule may permit arbitrary code
+python3 agent-tooling/scripts/harness_check.py      # is this Mac running the harness in this repo
 python3 agent-tooling/scripts/check_public_text.py --range origin/main..HEAD   # private identifiers in what you would push
 python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_check_skill_vars \
@@ -144,7 +145,12 @@ python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_mw_agent \
                     agent-tooling.scripts.tests.test_data_skill_ua \
                     agent-tooling.scripts.tests.test_session_login \
+                    agent-tooling.scripts.tests.test_llm_provider \
+                    agent-tooling.scripts.tests.test_harness_check \
                     agent-tooling.hooks.tests.test_fail_closed \
+                    agent-tooling.hooks.tests.test_block_protected_paths \
+                    agent-tooling.policies.tests.test_is_protected_path \
+                    agent-tooling.policies.tests.test_shell_words \
                     agent-tooling.policies.tests.test_webfetch_mandated
 ```
 

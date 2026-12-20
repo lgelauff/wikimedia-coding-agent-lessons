@@ -8,6 +8,7 @@ The three rules found on 2026-11-02 are the first fixtures.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,12 @@ class Verdicts(unittest.TestCase):
         "Bash(env *)",
         "Bash(gh api *)",
         "Bash(curl *)",
+        # live on 2026-12-19, and passed by the audit of that day
+        "Bash(docker exec:*)",
+        "Bash(docker compose:*)",
+        "Bash(python3 -)",
+        "Bash(python3 -I -)",
+        "Bash(PGPASSWORD=x psql *)",
     ]
     PASSES = [
         "Bash(python3 -m pytest agent-tooling/policies/tests/ -q)",
@@ -77,6 +84,27 @@ class Verdicts(unittest.TestCase):
         for rule in self.PASSES:
             with self.subTest(rule=rule):
                 self.assertIsNone(audit_allowlist.verdict(rule), rule)
+
+
+class DefaultFiles(unittest.TestCase):
+    """R5: seven forbidden rules sat in the user settings, which the audit did not read."""
+
+    def run_home(self, home: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True,
+                              env=dict(os.environ, HOME=home))
+
+    def test_user_settings_are_audited_by_default(self):
+        for name in ("settings.json", "settings.local.json"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                (Path(d) / ".claude").mkdir()
+                p = settings(Path(d) / ".claude", ["Bash(uv run *)"], name)
+                r = self.run_home(d)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(str(p), r.stdout)
+
+    def test_missing_user_files_are_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertNotIn(d, self.run_home(d).stdout)
 
 
 class Cli(unittest.TestCase):

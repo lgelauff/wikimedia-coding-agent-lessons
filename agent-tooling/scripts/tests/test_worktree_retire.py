@@ -21,9 +21,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "worktree_retire.py"
-_STAGED = os.path.expanduser("~/agent/staging/storage-policy/test-roots")  # public-text: ok (documented agent hub, AGENTS.md)
-TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or (
-    _STAGED if os.path.isdir(_STAGED) else tempfile.gettempdir()))
+TEST_ROOT = os.path.realpath(os.environ.get("CUSTODY_TEST_ROOT") or tempfile.gettempdir())
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.hooksPath=/dev/null",
        "-c", "init.defaultBranch=main"]
 
@@ -544,6 +542,22 @@ class TestStep7b(Base):
         left = self.left()
         self.assertIn("register", left.get(".venv/lib/python3.9/site-packages/pkg/__init__.py", ""))
 
+    def test_a_row_at_the_main_checkout_does_not_cover_its_worktrees(self):
+        # 2026-12-19: two rows with wikipedia-drop-2026 itself as path kept every worktree for its pyc files
+        self.exclude("__pycache__/", "*.bin")
+        write(os.path.join(self.wt, "pkg", "a.py"), b"x = 1\n")
+        write(os.path.join(self.wt, "pkg", "__pycache__", "a.cpython-39.pyc"), PYC_MAGIC + b"\0" * 12 + b"\xe3" + b"x")
+        pyc = "pkg/__pycache__/a.cpython-39.pyc"
+        reg = os.path.join(self.home, "agent", "notes", "data-locations", "DATA-LOCATIONS.tsv")
+        head = "dataset_id\tpath\tstatus\n"
+        write(reg, (head + "p/root\t%s\tpresent\n" % self.main).encode())
+        self.assertNotIn(pyc, self.left())
+        write(os.path.join(self.wt, "result.bin"), b"data")            # anything else still keeps it
+        self.assertIn("result.bin", self.left())
+        for path in (self.wt, os.path.join(self.wt, "pkg"), os.path.dirname(self.main)):
+            write(reg, (head + "p/x\t%s\tpresent\n" % path).encode())   # every other row still counts
+            self.assertIn("register", self.left().get(pyc, ""), path)
+
     def test_V4N_node_modules_entries_not_in_the_lock_and_pycache_non_pyc_are_kept(self):
         self.exclude("node_modules/", "__pycache__/")
         nm = self.npm()
@@ -672,6 +686,10 @@ MUTANTS = [
      '        if os.lstat(full).st_size > never["max_file_bytes"]:', "        if False:"),
     ("TestStep7b.test_V4N_a_path_with_a_live_register_row_is_kept",
      "        if under(full, r):", "        if False:"),
+    ("TestStep7b.test_a_row_at_the_main_checkout_does_not_cover_its_worktrees",
+     "if not checkout_row(wt, r)]", "]"),
+    ("TestStep7b.test_a_row_at_the_main_checkout_does_not_cover_its_worktrees",
+     "os.path.realpath(row_path) == main", "under(main, os.path.realpath(row_path))"),
     ("TestStep7b.test_V4N_node_modules_entries_not_in_the_lock_and_pycache_non_pyc_are_kept",
      '        return self.npm_package_ok(nm, entry)', '        return True'),
     ("TestStep7b.test_D53_2_a_node_modules_folder_with_one_unrecorded_file_is_kept",

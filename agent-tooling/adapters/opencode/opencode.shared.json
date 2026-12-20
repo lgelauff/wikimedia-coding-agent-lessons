@@ -14,7 +14,11 @@
     "they match literal path strings only, so a variable, a glob, or an encoding evades",
     "them, and OpenCode does not path-scan most bash commands at all. The real control",
     "for the crown jewels is the OS (~/Data_pii root-owned mode 700) and, on hague,",
-    "data_root being null. Do not read these rules as a path jail."
+    "data_root being null. Do not read these rules as a path jail.",
+    "The read-only allows for rg and git can start a program through an option (rg --pre,",
+    "git -c core.pager=..., --ext-diff), and the middle '*' of 'git -C * log *' also matches",
+    "another verb with 'log' later on the line. The rg/git denies and asks below close these;",
+    "they must stay after the allows (R22)."
   ],
 
   "opencode_version": "1.18.30",
@@ -80,6 +84,24 @@
         "git -C * push *": "ask",
         "git -C * commit *": "ask",
         "gh pr create *": "ask",
+
+        "git -C * config *": "ask",
+        "git -C * rebase *": "ask",
+        "git -C * bisect *": "ask",
+        "git -C * submodule *": "ask",
+        "git -C * difftool *": "ask",
+        "git -C * mergetool *": "ask",
+        "git -C * filter-branch *": "ask",
+        "git *--output=*": "ask",
+        "git *--output *": "ask",
+
+        "rg *--pre *": "deny",
+        "rg *--pre=*": "deny",
+        "rg *--hostname-bin*": "deny",
+        "git * -c *": "deny",
+        "git *--config-env*": "deny",
+        "git *--exec-path*": "deny",
+        "git *--ext-diff*": "deny",
 
         "gh pr merge *": "deny",
         "gh pr close *": "deny",

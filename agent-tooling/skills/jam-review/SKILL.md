@@ -7,8 +7,8 @@ description: >-
   shares a `jam.dev/c/...` link or says "look at this jam", "check this recording", "why did this
   break, here's the jam" — even without saying "review". Use it INSTEAD of watching the video and
   describing it: the video is the obvious move and the weakest evidence, because what went wrong
-  is in the console and the network log, and a recording watched first sends you after what the
-  person thought rather than what the tab did. This reads the data first (console errors, failed
+  is in the console and the network log, and a recording watched first leads to what the person
+  thought rather than what the tab did. This reads the data first (console errors, failed
   and suspicious requests, the action timeline) and uses the video only to confirm. Handles Jams
   outside the connected workspace by falling back to the public share page.
 ---

@@ -40,8 +40,8 @@ Each of these is a separate location:
 - **Copies between hague and the Mac:** a director triggers `/usr/local/bin/hague_pull.py`,
   run from the Mac. It pulls or pushes and verifies by hash (D28, D44). Personal data moves
   only if the data card says so.
-- On the Mac, kept data, caches and job outputs live in `~/agent/data/`, never in a checkout's
-  `.claude/`. Temporary data lives in a leased scratch folder (`~/agent/scratch/<job>/`, or
+- On the Mac, kept data, caches and job outputs live in `~/agent/data/`, never in a checkout's <!-- public-text: ok -->
+  `.claude/`. Temporary data lives in a leased scratch folder (`~/agent/scratch/<job>/`, or <!-- public-text: ok -->
   `.claude/scratch/<job>/` inside a worktree): at most 1 GiB per session and 5 GiB in total on
   the home disk (D23).
 
@@ -148,7 +148,7 @@ Each of these is a separate location:
   than 7 days, re-runs the gate for each first, and stops at 200 GiB a week; more needs
   Lodewijk's yes.
 - **Mac trash moves to the drive as soon as possible (D55).** Trash made on the Mac waits in
-  `~/agent/trash-staging/`; an hourly job (`custody.py trash-offload`) moves it to the drive
+  `~/agent/trash-staging/`; an hourly job (`custody.py trash-offload`) moves it to the drive <!-- public-text: ok -->
   and keeps each entry's first trash day. With the drive away it waits, and the daily report
   says how much.
 - **Worktrees.** The owning director decides to remove one (D6), and someone other than the
