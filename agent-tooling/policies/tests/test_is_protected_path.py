@@ -84,6 +84,20 @@ class NoAccess(Base):
         self.blocked("cat ~/Data_pii/x 'unclosed")
 
 
+class FindPatterns(Base):
+    def test_a_pattern_is_not_a_path_below_the_current_folder(self):
+        # 2026-12-20: 5 of 1,368 replayed commands were blocked wrongly, all of this kind
+        self.allowed("find /tmp -path '*/.git' -prune -o -print", "find . -name x -not -path '*/node_modules/*'",
+                     "find . -iname '*' -maxdepth 1", "find dev -regex '.*/x' -delete", "find dev -name '*' -delete",
+                     cwd=self.home)
+
+    def test_what_find_really_reaches_stays_blocked(self):
+        self.blocked("find ~/Data_pii -name '*.csv'", "find Data_pii -name x", "find ~ -path '*/Data_pii/*' -exec cat {} +",
+                     "find . -ipath '*/voice-samples/*'", "find . -name x -exec cat ~/Data_pii/x \\;",
+                     "find . -newer ~/Data_pii/x", "find .claude/hooks -name '*.py' -delete", "ls *", "du -sh *",
+                     cwd=self.home)
+
+
 class OnlyTalkedAbout(Base):
     def test_mentions_pass(self):
         self.allowed("grep -rn 'Data_pii' docs", "grep -n '~/Data_pii' AGENTS.md", "rg -e '~/Data_pii' AGENTS.md",
