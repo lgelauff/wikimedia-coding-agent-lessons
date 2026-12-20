@@ -44,6 +44,7 @@ SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 INTERPRETERS = re.compile(r"^(python[\d.]*|pypy\d*|perl|ruby|node|deno|bun|osascript|awk|gawk|sed|gsed|php|lua)$")
 PATTERN_FIRST = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}
 TEXT_ONLY = {"echo", "printf"}
+FIND_PATTERNS = {"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"}
 PROSE = {"git", "gh"}                   # an argument with a space in it is a sentence, not a path
 HEREDOC_TEXT = {"cat", "tee", "git", "gh"}
 WRITES_ALL = {"rm", "unlink", "mv", "touch", "chmod", "chown", "chflags", "mkdir", "rmdir", "truncate",
@@ -240,6 +241,8 @@ class Judge:
         looked = list(args)
         if cmd in PATTERN_FIRST:
             looked = self.without_pattern(args)
+        elif cmd == "find":
+            looked = self.without_find_patterns(args)
         elif cmd in PROSE:
             looked = [a for a in args if not re.search(r"\s", a)]
         for a in looked:
@@ -271,7 +274,7 @@ class Judge:
         elif cmd in ("curl", "wget"):
             targets = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-o", "-O", "--output")]
         elif cmd == "find" and any(a == "-delete" or a.rsplit("/", 1)[-1] in WRITES_ALL | {"sed"} for a in args):
-            targets = ops
+            targets = [a for a in looked if not a.startswith("-")]
         for a in targets:
             top = self.hit(a, self.no_write) or self.parent_of_config(cmd, a)
             if top:
@@ -287,6 +290,20 @@ class Judge:
                 if top.lower().startswith(p.lower().rstrip("/") + "/"):
                     return top
         return None
+
+    def without_find_patterns(self, args):
+        """find's arguments without the values of -name, -path and the like: a pattern to compare names
+        with, not a path below the current folder. From the home folder, `-path '*/.git'` was read as
+        ~/*/.git and blocked (2026-12-20). A pattern that names an off-limits folder itself stays."""
+        out = []
+        for i, a in enumerate(args):
+            if i and args[i - 1] in FIND_PATTERNS:
+                named = [top for top in self.no_access if os.path.basename(top).lower() in a.lower()]
+                if not named:
+                    continue
+                a = named[0] if any(self.holds(x) for x in args[:i] if not x.startswith("-")) else a
+            out.append(a)
+        return out
 
     @staticmethod
     def without_pattern(args):
