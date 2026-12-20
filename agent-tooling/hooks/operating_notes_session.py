@@ -17,7 +17,7 @@ import os
 import sys
 
 NOTES = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "OPERATING-NOTES.md")
-MAX_BYTES = 4000
+MAX_BYTES = 5000  # raised from 4000 on 2026-12-20 for the waiting rule; about 250 tokens per session start
 
 
 def context(path: str = NOTES) -> str | None:

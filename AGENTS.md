@@ -147,6 +147,7 @@ python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_session_login \
                     agent-tooling.scripts.tests.test_llm_provider \
                     agent-tooling.scripts.tests.test_harness_check \
+                    agent-tooling.scripts.tests.test_open_waits \
                     agent-tooling.hooks.tests.test_fail_closed \
                     agent-tooling.hooks.tests.test_block_protected_paths \
                     agent-tooling.policies.tests.test_is_protected_path \
