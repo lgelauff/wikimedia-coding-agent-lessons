@@ -1,0 +1,11 @@
+{
+  "queue": "overnight",
+  "model": "claude-opus-5-5",
+  "killGraceSeconds": 20,
+  "usdPerMillionIfUnknown": 16,
+  "packages": {
+    "REHEARSAL": { "tokens": 150000, "usd": 2, "hours": 0.5 },
+    "REHEARSAL-STOP": { "tokens": 2000, "usd": 1, "hours": 0.25 },
+    "H1": { "tokens": 5000000, "usd": 75, "hours": 8 }
+  }
+}
