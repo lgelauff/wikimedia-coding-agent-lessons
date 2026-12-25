@@ -134,6 +134,15 @@ Everything below applies to all three.
   and a robots.txt that names no AI bot at all.
 - **Open-access links that 403 non-browser clients.** A DOI's "open" PDF often sits behind a
   publisher/Cloudflare gate that `403`s `curl` — fall back to DOI/metadata lookup or a human fetch.
+- **A failed collect is a class, not a retry.** The research vault records most failed collects
+  as `no cache output`; the reason is in source-collection's `fetch_errors.txt`.
+  `${AGENT_TOOLING_ROOT}/scripts/fetch_failures.py` joins the two and gives each failure a class
+  and a next step. On 2026-12-25 the 485 failed blocks were mostly a publisher `403` on a
+  `doi.org` link, robots-disallowed hosts and requests with no DOI or URL. Re-queueing the same
+  `doi.org` link fails the same way: give an open copy on another host (repository, author page,
+  arXiv) as the `url`, or hand the item to a human. Wikimedia hosts that are not wikis
+  (`phabricator.`, `diff.`, `dumps.`, `analytics.`, `doc.wikimedia.org`) are not MediaWiki API
+  routes: Conduit for Phabricator, the Internet Archive for the rest.
 - **Front-end flaky, artifact path stable.** The user-facing page 504s while the canonical
   manifestation returns 200 — always take the URL the API record gives you.
 - **`explain` / `$metadata` first.** The same standard uses different index/field names per
