@@ -109,6 +109,7 @@ python3 agent-tooling/scripts/mandated_services.py  # webfetch registry vs conne
 python3 agent-tooling/scripts/audit_allowlist.py    # no allow rule may permit arbitrary code
 python3 agent-tooling/scripts/harness_check.py      # is this Mac running the harness in this repo
 python3 agent-tooling/scripts/check_public_text.py --range origin/main..HEAD   # private identifiers in what you would push
+python3 agent-tooling/scripts/check_rc_capture.py <dir>   # $? read after a $(...) ran: failures logged as rc=0
 python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.scripts.tests.test_check_skill_vars \
                     agent-tooling.scripts.tests.test_lint_skills \
@@ -135,6 +136,7 @@ python3 -m unittest agent-tooling.scripts.tests.test_audit_skills \
                     agent-tooling.hooks.tests.test_data_delete_guard \
                     agent-tooling.scripts.tests.test_cold_seal \
                     agent-tooling.scripts.tests.test_check_public_text \
+                    agent-tooling.scripts.tests.test_check_rc_capture \
                     agent-tooling.scripts.tests.test_pre_archive_check \
                     agent-tooling.scripts.tests.test_commit_msg_hook \
                     agent-tooling.scripts.tests.test_focus_guard \
